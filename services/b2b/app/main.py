@@ -28,11 +28,12 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     path = request.url.path.rstrip("/")
     # Canon/DoD: product/SKU create field issues → 400 INVALID_REQUEST.
     if request.method == "POST" and path.endswith("/api/v1/products"):
-        if fields & {"category_id", "images", "title", "description"}:
+        # Missing/invalid description stays a plain 422 (mentor feedback on US-B2B-01).
+        if "description" not in fields and fields & {"category_id", "images", "title"}:
             if "category_id" in fields:
                 message = "category_id must be a valid UUID"
             elif "images" in fields:
-                message = "At least one image is required"
+                message = "Invalid images"
             else:
                 message = "Invalid request"
             return JSONResponse(

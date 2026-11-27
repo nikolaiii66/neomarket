@@ -28,9 +28,9 @@ class ImageIn(BaseModel):
 class ProductCreate(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     description: str = Field(min_length=1, max_length=5000)
-    # Optional at schema level so missing fields become canon 400 in service, not FastAPI 422.
+    # Optional at schema level so a missing category_id becomes canon 400 in service, not FastAPI 422.
     category_id: UUID | None = None
-    images: list[ImageIn] | None = None
+    images: list[ImageIn] = Field(default_factory=list)
     characteristics: list[CharacteristicIn] = Field(default_factory=list)
     slug: str | None = None
 
@@ -41,6 +41,12 @@ class ProductUpdate(BaseModel):
 
 
 class CharacteristicOut(BaseModel):
+    id: UUID
+    name: str
+    value: str
+
+
+class PublicCharacteristicOut(BaseModel):
     name: str
     value: str
 
@@ -159,7 +165,7 @@ class ProductPublicOut(BaseModel):
     description: str
     category_id: UUID
     images: list[ImageOut]
-    characteristics: list[CharacteristicOut]
+    characteristics: list[PublicCharacteristicOut]
     skus: list[dict]
     min_price: int | None = None
 

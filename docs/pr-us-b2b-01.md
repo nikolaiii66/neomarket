@@ -3,7 +3,9 @@
 Реализация канон-flow `create-product` (`POST /api/v1/products`):
 
 - happy: `201`, `status=CREATED`, `skus=[]`; `seller_id` только из JWT (защита от IDOR)
-- unhappy: отсутствие `images` / `category_id` / несуществующий `category_id` → `400 INVALID_REQUEST`
+- `characteristics[]` в ответе содержат `id` (сохранённый UUID) + `name` + `value`
+- `images` необязательны: запрос без `images` и с `images: []` → `201`
+- unhappy: отсутствие `category_id` / несуществующий `category_id` → `400 INVALID_REQUEST`; отсутствие `description` → `422`
 - товар без SKU не уходит на модерацию (это US-B2B-02)
 
 ### DoD tests
@@ -12,9 +14,12 @@
 
 - `create_product_returns_201_with_created_status`
 - `seller_id_taken_from_jwt`
-- `missing_images_returns_400`
+- `characteristic_id_matches_saved_and_seller_read`
+- `missing_images_returns_201`
+- `empty_images_returns_201`
+- `missing_description_returns_422`
 - `missing_category_returns_400`
-- `invalid_category_id_returns_400`
+- `unknown_category_returns_400`
 
 GHA: workflow `b2b-tests` на push/PR по `services/b2b/**`.
 
