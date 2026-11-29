@@ -23,7 +23,7 @@ def create_sku(client, auth_headers, product_id, stock=10, price=1000):
         headers=auth_headers,
         json={
             "product_id": product_id,
-            "title": "SKU",
+            "name": "SKU",
             "price": price,
             "cost_price": 500,
             "stock_quantity": stock,

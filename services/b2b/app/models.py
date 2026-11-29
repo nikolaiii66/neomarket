@@ -98,13 +98,16 @@ class SKU(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     product_id: Mapped[str] = mapped_column(String(36), ForeignKey("products.id"), nullable=False)
-    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
     price: Mapped[int] = mapped_column(Integer, nullable=False)
-    cost_price: Mapped[int] = mapped_column(Integer, default=0)
+    discount: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    cost_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    article: Mapped[str | None] = mapped_column(String(255), nullable=True)
     stock_quantity: Mapped[int] = mapped_column(Integer, default=0)
     reserved_quantity: Mapped[int] = mapped_column(Integer, default=0)
     deleted: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
 
     product: Mapped[Product] = relationship(back_populates="skus")
     images: Mapped[list[SKUImage]] = relationship(back_populates="sku", cascade="all, delete-orphan")
@@ -154,6 +157,9 @@ class OutboxEvent(Base):
     topic: Mapped[str] = mapped_column(String(64), nullable=False)
     payload_json: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class IdempotencyRecord(Base):

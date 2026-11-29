@@ -59,9 +59,11 @@ class ImageOut(BaseModel):
 
 class SKUCreate(BaseModel):
     product_id: UUID
-    title: str = Field(min_length=1, max_length=255)
+    name: str = Field(min_length=1, max_length=255)
     price: int = Field(ge=0)
-    cost_price: int = Field(default=0, ge=0)
+    discount: int = Field(default=0, ge=0)
+    cost_price: int | None = None
+    article: str | None = Field(default=None, max_length=255)
     stock_quantity: int = Field(default=0, ge=0)
     # Optional at schema so empty/missing images become canon 400 in service, not FastAPI 422.
     images: list[ImageIn] | None = None
@@ -71,14 +73,19 @@ class SKUCreate(BaseModel):
 class SKUOut(BaseModel):
     id: UUID
     product_id: UUID
-    title: str
+    name: str
     price: int
-    cost_price: int
+    discount: int
+    cost_price: int | None
     stock_quantity: int
+    active_quantity: int
     reserved_quantity: int
+    article: str | None
     deleted: bool
     images: list[ImageOut]
     characteristics: list[CharacteristicOut]
+    created_at: datetime
+    updated_at: datetime
 
 
 class FieldReportIn(BaseModel):

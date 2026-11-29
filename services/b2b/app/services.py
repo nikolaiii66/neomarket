@@ -31,6 +31,7 @@ from app.schemas import (
     SKUCreate,
     UnreserveRequest,
 )
+from app.outbox import enqueue_moderation_event, moderation_snapshot, safe_dispatch_pending_moderation_events
 from app.serializers import is_visible_for_b2c, serialize_product, serialize_public_product
 
 
@@ -98,43 +99,45 @@ def create_sku(db: Session, seller_id: str, payload: SKUCreate) -> tuple[SKU, Pr
     if payload.images is None or len(payload.images) < 1:
         raise _err(400, "INVALID_REQUEST", "At least one image is required")
 
-    # Canon US-B2B-02: only the first SKU on a CREATED product transitions + emits CREATED.
-    # Subsequent SKUs do not change status and do not emit moderation events.
+    # US-B2B-02 state machine:
+    #   CREATED (first SKU)    -> ON_MODERATION + PRODUCT_CREATED
+    #   MODERATED / BLOCKED    -> ON_MODERATION + PRODUCT_EDITED (re-moderation)
+    #   ON_MODERATION          -> no status change, no event
     was_first = not any(not s.deleted for s in product.skus)
+    previous_status = product.status
+    json_before = moderation_snapshot(product) if previous_status in {"MODERATED", "BLOCKED"} else None
+
     sku = SKU(
-        product_id=product.id,
-        title=payload.title,
+        name=payload.name,
         price=payload.price,
+        discount=payload.discount,
         cost_price=payload.cost_price,
+        article=payload.article,
         stock_quantity=payload.stock_quantity,
     )
     for img in payload.images:
         sku.images.append(SKUImage(url=img.url, ordering=img.ordering))
     for ch in payload.characteristics:
         sku.characteristics.append(SKUCharacteristic(name=ch.name, value=ch.value))
+    sku.product = product
     db.add(sku)
 
-    if was_first and product.status == "CREATED":
+    event_type: str | None = None
+    if previous_status == "CREATED" and was_first:
+        event_type = "PRODUCT_CREATED"
+    elif previous_status in {"MODERATED", "BLOCKED"}:
+        event_type = "PRODUCT_EDITED"
+
+    if event_type:
         product.status = "ON_MODERATION"
         product.blocking_reason_id = None
         product.moderator_comment = None
         product.field_reports.clear()
-        idempotency_key = str(uuid4())
-        db.add(
-            OutboxEvent(
-                topic="moderation",
-                payload_json=json.dumps(
-                    {
-                        "event_type": "CREATED",
-                        "product_id": product.id,
-                        "seller_id": product.seller_id,
-                        "idempotency_key": idempotency_key,
-                        "headers": {"X-Service-Key": "b2b-service-key"},
-                    }
-                ),
-            )
-        )
+        db.flush()
+        enqueue_moderation_event(db, event_type, product, json_before=json_before)
     db.commit()
+    if event_type:
+        safe_dispatch_pending_moderation_events(db)
     product = _load_product(db, product.id)  # type: ignore[assignment]
     sku = next(s for s in product.skus if s.id == sku.id)
     return sku, product

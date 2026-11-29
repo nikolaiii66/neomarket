@@ -9,6 +9,10 @@ class Settings(BaseSettings):
         "moderation": "moderation-service-key",
         "b2c": "b2c-service-key",
     }
+    # Empty base URL disables outbound delivery: events stay pending in the outbox.
+    moderation_base_url: str = ""
+    moderation_service_key: str = "dev-service-key"
+    moderation_timeout_seconds: float = 3.0
 
 
 settings = Settings()
