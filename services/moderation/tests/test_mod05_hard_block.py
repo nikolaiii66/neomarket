@@ -305,3 +305,177 @@ def test_b2b_event_path_accepts_product_deleted_for_hard_blocked(client, db_sess
     assert response.status_code == 202
     assert response.json()["status"] == "archived"
     assert db_session.get(ModerationCard, card_id) is None
+
+
+def _threaded_post(client, results, key, path, **kwargs):
+    import threading
+
+    def run():
+        results[key] = client.post(path, **kwargs)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread
+
+
+def test_concurrent_approve_cannot_overwrite_hard_block(concurrent_env, monkeypatch) -> None:
+    """Approve passes its pre-checks while the hard block is still being delivered; it must lose."""
+    import time
+
+    client, Session, recipient = concurrent_env
+    moderator_id = str(uuid.uuid4())
+    with Session() as db:
+        card = make_card(db, moderator_id=moderator_id)
+        card_id, product_id = card.id, card.product_id
+        reason_id = _reason(db, "COUNTERFEIT").id
+    moderator = moderator_headers(moderator_id)
+    results: dict = {}
+    approve_thread: list = []
+
+    original_post = recipient.post
+
+    def slow_delivery(url, json=None, headers=None, timeout=None, **kwargs):
+        if json["event_type"] == "BLOCKED" and not approve_thread:
+            # The hard block is in flight (written, not committed): fire the competing approve now.
+            approve_thread.append(
+                _threaded_post(client, results, "approve", f"/api/v1/tickets/{card_id}/approve", json={}, headers=moderator)
+            )
+            time.sleep(0.5)
+        return original_post(url, json=json, headers=headers, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr("app.services.httpx.post", slow_delivery)
+    block = client.post(
+        f"/api/v1/products/{product_id}/decline",
+        json={"blocking_reason_id": reason_id, "moderator_comment": "fake", "field_reports": []},
+        headers=moderator,
+    )
+    approve_thread[0].join(timeout=20)
+
+    assert block.status_code == 200 and block.json()["status"] == "HARD_BLOCKED"
+    assert results["approve"].status_code == 409
+    assert results["approve"].json()["code"] == "HARD_BLOCKED"
+    with Session() as db:
+        final = db.get(ModerationCard, card_id)
+        assert final.status == ModerationCard.Status.HARD_BLOCKED
+        assert final.blocking_reason_id == reason_id
+    assert [c["json"]["event_type"] for c in recipient.calls] == ["BLOCKED"]  # B2B never saw a MODERATED
+
+
+def test_parallel_decisions_have_exactly_one_winner(concurrent_env, monkeypatch) -> None:
+    import time
+
+    client, Session, recipient = concurrent_env
+    original_post = recipient.post
+
+    def slow(url, json=None, headers=None, timeout=None, **kwargs):
+        time.sleep(0.05)
+        return original_post(url, json=json, headers=headers, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr("app.services.httpx.post", slow)
+    for _ in range(4):
+        moderator_id = str(uuid.uuid4())
+        with Session() as db:
+            card = make_card(db, moderator_id=moderator_id)
+            card_id = card.id
+            reason_id = _reason(db, "COPYRIGHT_VIOLATION").id
+        headers = moderator_headers(moderator_id)
+        recipient.calls.clear()
+        results: dict = {}
+        threads = [
+            _threaded_post(client, results, "approve", f"/api/v1/tickets/{card_id}/approve", json={}, headers=headers),
+            _threaded_post(
+                client,
+                results,
+                "block",
+                f"/api/v1/tickets/{card_id}/block",
+                json={"blocking_reason_ids": [reason_id], "field_reports": []},
+                headers=headers,
+            ),
+        ]
+        for t in threads:
+            t.join(timeout=30)
+
+        codes = sorted(r.status_code for r in results.values())
+        assert codes[0] == 200 and codes[1] in (403, 409)  # one winner, the loser sees a state conflict
+        with Session() as db:
+            final = db.get(ModerationCard, card_id).status
+        delivered = [c["json"]["event_type"] for c in recipient.calls]
+        assert len(delivered) == 1
+        if results["block"].status_code == 200:
+            assert final == ModerationCard.Status.HARD_BLOCKED and delivered == ["BLOCKED"]
+        else:
+            assert final == ModerationCard.Status.MODERATED and delivered == ["MODERATED"]
+
+
+def test_hard_block_not_finalized_without_b2b_delivery(client, db_session, b2b_recipient) -> None:
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    reason = _reason(db_session, "COUNTERFEIT")
+    headers = moderator_headers(moderator_id)
+    body = {"blocking_reason_id": reason.id, "moderator_comment": "fake", "field_reports": []}
+
+    settings.b2b_base_url = ""
+    no_url = client.post(f"/api/v1/products/{card.product_id}/decline", json=body, headers=headers)
+    assert no_url.status_code >= 500 and no_url.json()["code"] == "B2B_EVENT_FAILED"
+
+    settings.b2b_base_url = "http://b2b.test"
+    b2b_recipient.status_code = 503
+    rejected = client.post(f"/api/v1/products/{card.product_id}/decline", json=body, headers=headers)
+    assert rejected.status_code >= 500
+
+    db_session.expire_all()
+    db_session.refresh(card)
+    assert card.status == ModerationCard.Status.IN_REVIEW
+    assert card.blocking_reason_id is None and card.decision_at is None
+    undelivered = db_session.scalars(
+        select(OutgoingModerationEvent).where(OutgoingModerationEvent.card_id == card.id)
+    ).all()
+    assert undelivered == []
+
+    b2b_recipient.status_code = 200  # B2B is back: the same moderator finalizes
+    ok = client.post(f"/api/v1/products/{card.product_id}/decline", json=body, headers=headers)
+    assert ok.status_code == 200 and ok.json()["status"] == "HARD_BLOCKED"
+    assert b2b_recipient.calls[-1]["json"]["hard_block"] is True
+
+
+def test_late_edited_event_does_not_reset_a_hard_block_committed_meanwhile(client, db_session) -> None:
+    card = make_card(db_session, status=ModerationCard.Status.HARD_BLOCKED)
+    first = client.post(
+        "/api/v1/events/product",
+        headers=service_headers(),
+        json={"event_type": "EDITED", "idempotency_key": str(uuid.uuid4()), "product_id": card.product_id,
+              "payload": {"product_id": card.product_id, "json_after": {"title": "x"}}},
+    )
+    assert first.json()["status"] == "ignored_hard_blocked"
+    db_session.refresh(card)
+    assert card.status == ModerationCard.Status.HARD_BLOCKED
+
+
+def test_any_hard_reason_among_several_makes_the_block_hard(client, db_session, b2b_recipient) -> None:
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    soft = _reason(db_session, "INVALID_PRICE")
+    hard = _reason(db_session, "COUNTERFEIT")
+
+    response = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        json={"blocking_reason_ids": [soft.id, hard.id], "field_reports": []},
+        headers=moderator_headers(moderator_id),
+    )
+
+    assert response.status_code == 200 and response.json()["status"] == "HARD_BLOCKED"
+    sent = b2b_recipient.calls[-1]["json"]
+    assert sent["hard_block"] is True and sent["blocking_reason_id"] == hard.id
+
+
+def test_unknown_reason_among_several_is_400(client, db_session) -> None:
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    response = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        json={"blocking_reason_ids": [_reason(db_session, "INVALID_PRICE").id, str(uuid.uuid4())]},
+        headers=moderator_headers(moderator_id),
+    )
+    assert response.status_code == 400
+    db_session.expire_all()
+    assert db_session.get(ModerationCard, card.id).status == ModerationCard.Status.IN_REVIEW

@@ -6,7 +6,7 @@ from uuid import UUID
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -63,6 +63,35 @@ def _assert_decision_preconditions(card: ModerationCard, moderator_id: str, *, a
         raise _http_error(409, "INVALID_STATUS", "Product is not in review status")
     if card.assigned_moderator_id != moderator_id:
         raise _http_error(403, "NOT_ASSIGNED", "This moderation card is not assigned to you")
+
+
+def _claim_decision(
+    db: Session, card: ModerationCard, moderator_id: str, new_status: str, *, approve: bool = False
+) -> None:
+    """Atomically moves IN_REVIEW -> new_status for the assigned moderator (compare-and-set).
+
+    The precondition checks above are only a fast path: between them and the write another request may have
+    finished a decision (e.g. a hard block). The conditional UPDATE is what guarantees that exactly one decision
+    wins and that a parallel approve can never overwrite HARD_BLOCKED. The write also takes the row/db lock,
+    so a competing decision waits until this one is delivered and committed (or rolled back), then fails the
+    WHERE clause and is answered with the 403/409 for the state it finds.
+    """
+    claimed = db.execute(
+        update(ModerationCard)
+        .where(
+            ModerationCard.id == card.id,
+            ModerationCard.status == ModerationCard.Status.IN_REVIEW,
+            ModerationCard.assigned_moderator_id == moderator_id,
+        )
+        .values(status=new_status, updated_at=_now())
+        .execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
+        db.rollback()
+        db.refresh(card)
+        _assert_decision_preconditions(card, moderator_id, approve=approve)
+        raise _http_error(409, "INVALID_STATUS", "Product is not in review status")
+    db.refresh(card)
 
 
 def normalize_field_reports(raw: list[Any] | None) -> list[dict]:
@@ -164,7 +193,7 @@ def approve_card(
     if not has_skus(card.json_after or {}):
         raise _http_error(409, "NO_SKUS", "Product has no SKUs, cannot approve")
 
-    card.status = ModerationCard.Status.MODERATED
+    _claim_decision(db, card, moderator_id, ModerationCard.Status.MODERATED, approve=True)
     card.decision_at = _now()
     card.decision_comment = (comment or "").strip()
     card.blocking_reason_id = None
@@ -186,20 +215,24 @@ def approve_card(
 
 
 def resolve_blocking_reason(db: Session, payload: dict) -> BlockingReason:
+    """Picks the deciding reason among all selected ones: any hard-block reason makes the block hard."""
     reason_ids = payload.get("blocking_reason_ids")
     if isinstance(reason_ids, list) and reason_ids:
-        reason_id = str(reason_ids[0])
+        ids = [str(r) for r in reason_ids]
     elif payload.get("blocking_reason_id"):
-        reason_id = str(payload["blocking_reason_id"])
+        ids = [str(payload["blocking_reason_id"])]
     else:
         raise _http_error(400, "UNKNOWN_REASON", "Blocking reason not found")
 
-    reason = db.scalar(
-        select(BlockingReason).where(BlockingReason.id == reason_id, BlockingReason.is_active.is_(True))
-    )
-    if reason is None:
-        raise _http_error(400, "UNKNOWN_REASON", "Blocking reason not found")
-    return reason
+    reasons = []
+    for reason_id in dict.fromkeys(ids):
+        reason = db.scalar(
+            select(BlockingReason).where(BlockingReason.id == reason_id, BlockingReason.is_active.is_(True))
+        )
+        if reason is None:
+            raise _http_error(400, "UNKNOWN_REASON", "Blocking reason not found")
+        reasons.append(reason)
+    return next((r for r in reasons if r.hard_block), reasons[0])
 
 
 def decline_card(
@@ -219,7 +252,12 @@ def decline_card(
     reason = resolve_blocking_reason(db, payload)
     field_reports = normalize_field_reports(payload.get("field_reports"))
 
-    card.status = ModerationCard.Status.HARD_BLOCKED if reason.hard_block else ModerationCard.Status.BLOCKED
+    _claim_decision(
+        db,
+        card,
+        moderator_id,
+        ModerationCard.Status.HARD_BLOCKED if reason.hard_block else ModerationCard.Status.BLOCKED,
+    )
     card.decision_at = _now()
     card.decision_comment = str(payload.get("moderator_comment") or payload.get("comment") or "").strip()
     card.blocking_reason_id = reason.id
@@ -350,14 +388,29 @@ def handle_product_event(db: Session, payload: dict) -> dict:
         return {"status": "accepted"}
 
     if event_type == "EDITED" and card is not None:
-        card.status = ModerationCard.Status.PENDING
-        card.assigned_moderator_id = None
-        card.claimed_at = None
-        card.claim_expires_at = None
+        # Conditional write: a hard block committed in the meantime is never reset by a late EDITED.
+        reset = db.execute(
+            update(ModerationCard)
+            .where(
+                ModerationCard.id == card.id,
+                ModerationCard.status != ModerationCard.Status.HARD_BLOCKED,
+            )
+            .values(
+                status=ModerationCard.Status.PENDING,
+                assigned_moderator_id=None,
+                claimed_at=None,
+                claim_expires_at=None,
+                updated_at=_now(),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if reset.rowcount != 1:
+            db.commit()
+            return {"status": "ignored_hard_blocked"}
+        db.refresh(card)
         card.json_before = card.json_after
         card.json_after = event_payload.get("json_after") or event_payload.get("product") or card.json_after
         card.kind = ModerationCard.Kind.EDIT
-        card.updated_at = _now()
         db.commit()
         return {"status": "accepted"}
 

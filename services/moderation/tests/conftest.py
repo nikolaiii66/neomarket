@@ -74,3 +74,31 @@ def client(db_session, b2b_recipient):
     settings.b2b_base_url = original_b2b_url
     settings.service_key = original_service_key
     settings.b2b_service_key = original_b2b_key
+
+
+@pytest.fixture()
+def concurrent_env(tmp_path, b2b_recipient):
+    """File-backed DB with one session per request, so parallel requests really contend like in production."""
+    engine = create_engine(
+        f"sqlite+pysqlite:///{tmp_path}/mod.db",
+        connect_args={"check_same_thread": False, "timeout": 10},
+    )
+    Session = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    Base.metadata.create_all(bind=engine)
+    with Session() as seed:
+        seed_blocking_reasons(seed)
+
+    def _override():
+        session = Session()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app.dependency_overrides[get_db] = _override
+    original = settings.b2b_base_url
+    settings.b2b_base_url = "http://b2b.test"
+    with TestClient(app) as c:
+        yield c, Session, b2b_recipient
+    app.dependency_overrides.clear()
+    settings.b2b_base_url = original
