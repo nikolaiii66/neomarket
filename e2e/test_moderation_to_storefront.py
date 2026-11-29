@@ -76,7 +76,7 @@ def stack(tmp_path_factory):
             )
             procs.append(proc)
             _wait_ready(url[name] + "/openapi.json", proc)
-        stack_info = {**url, "b2b_db": str(tmp / "b2b.db")}
+        stack_info = {**url, "b2b_db": str(tmp / "b2b.db"), "b2b_proc": procs[0]}
         yield stack_info
     finally:
         for proc in procs:
@@ -177,3 +177,81 @@ def test_moderator_approval_reaches_storefront_and_seller_edit_resets_the_ticket
     assert any(s["in_stock"] and s["available_quantity"] == 5 for s in body["skus"])
     seller_view = httpx.get(b2b + f"/api/v1/products/{product_id}", headers=seller_headers).json()
     assert seller_view["status"] == "MODERATED"
+
+
+COUNTERFEIT_REASON_ID = "b4c5d6e7-8901-2345-5678-567890123456"
+
+
+def _seller_product_in_review(stack, moderator: str) -> tuple[str, dict[str, str], dict]:
+    seller = str(uuid.uuid4())
+    headers = _seller_headers(seller)
+    category_id = str(uuid.uuid4())
+    with sqlite3.connect(stack["b2b_db"]) as conn:
+        conn.execute("INSERT INTO categories (id, name) VALUES (?, ?)", (category_id, "E2E block"))
+    product = httpx.post(
+        stack["b2b"] + "/api/v1/products",
+        headers=headers,
+        json={
+            "title": f"Fake {uuid.uuid4().hex[:6]}",
+            "description": "Desc",
+            "category_id": category_id,
+            "images": [{"url": "/s3/p.jpg", "ordering": 0}],
+        },
+    ).json()
+    sku = httpx.post(
+        stack["b2b"] + "/api/v1/skus",
+        headers=headers,
+        json={
+            "product_id": product["id"],
+            "name": "Std",
+            "price": 1000,
+            "cost_price": 500,
+            "stock_quantity": 3,
+            "images": [{"url": "/s3/s.jpg", "ordering": 0}],
+        },
+    )
+    assert sku.status_code == 201, sku.text
+    ticket = _claim(stack, moderator)
+    assert ticket["product_id"] == product["id"]
+    return product["id"], headers, ticket
+
+
+def test_hard_block_is_visible_to_the_seller_in_b2b_and_cannot_be_approved(stack):
+    moderator = str(uuid.uuid4())
+    product_id, seller_headers, ticket = _seller_product_in_review(stack, moderator)
+
+    blocked = httpx.post(
+        stack["moderation"] + f"/api/v1/tickets/{ticket['id']}/block",
+        headers={"X-Moderator-Id": moderator},
+        json={"blocking_reason_ids": [COUNTERFEIT_REASON_ID], "moderator_comment": "fake", "field_reports": []},
+    )
+    assert blocked.status_code == 200, blocked.text
+    assert blocked.json()["status"] == "HARD_BLOCKED"
+
+    seller_view = httpx.get(stack["b2b"] + f"/api/v1/products/{product_id}", headers=seller_headers).json()
+    assert seller_view["status"] == "HARD_BLOCKED"
+    assert product_id not in _storefront_ids(stack)
+    approve = httpx.post(
+        stack["moderation"] + f"/api/v1/tickets/{ticket['id']}/approve",
+        headers={"X-Moderator-Id": moderator},
+        json={},
+    )
+    assert approve.status_code == 409
+    assert httpx.get(stack["b2b"] + f"/api/v1/products/{product_id}", headers=seller_headers).json()["status"] == "HARD_BLOCKED"
+
+
+def test_hard_block_is_not_finalized_while_b2b_is_down(stack):
+    """Runs last: it stops B2B. Moderation must answer an error and keep the ticket in review."""
+    moderator = str(uuid.uuid4())
+    product_id, _headers, ticket = _seller_product_in_review(stack, moderator)
+
+    stack["b2b_proc"].terminate()
+    stack["b2b_proc"].wait(timeout=10)
+    blocked = httpx.post(
+        stack["moderation"] + f"/api/v1/tickets/{ticket['id']}/block",
+        headers={"X-Moderator-Id": moderator},
+        json={"blocking_reason_ids": [COUNTERFEIT_REASON_ID], "field_reports": []},
+    )
+    assert blocked.status_code >= 500, blocked.text
+    detail = httpx.get(stack["moderation"] + f"/api/v1/tickets/{ticket['id']}", headers={"X-Moderator-Id": moderator})
+    assert detail.json()["status"] == "IN_REVIEW"
