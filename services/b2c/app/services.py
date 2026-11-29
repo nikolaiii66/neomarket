@@ -19,18 +19,14 @@ from app.models import (
     Address,
     Buyer,
     CartItem,
-    Category,
-    CategoryFilter,
     Order,
     OrderItem,
     PaymentMethod,
     Product,
     SKU,
 )
-from app.schemas import ALLOWED_SORTS, ALLOWED_SORTS_MESSAGE
 from app.serializers import (
     append_status_history,
-    is_visible,
     serialize_order,
     serialize_product_card,
     serialize_product_detail,
@@ -42,104 +38,6 @@ def _err(status: int, code: str, message: str, details: Any = None) -> HTTPExcep
     if details is not None:
         body["details"] = details
     return HTTPException(status_code=status, detail=body)
-
-
-def _load_products_query(category_id: str | None = None):
-    q = (
-        select(Product)
-        .where(Product.deleted.is_(False), Product.status == "MODERATED")
-        .options(
-            selectinload(Product.images),
-            selectinload(Product.category),
-            selectinload(Product.skus),
-            selectinload(Product.filter_links),
-        )
-    )
-    if category_id:
-        q = q.where(Product.category_id == category_id)
-    return q
-
-
-def _visible_products(db: Session, category_id: str | None = None) -> list[Product]:
-    products = list(db.scalars(_load_products_query(category_id)).unique().all())
-    return [p for p in products if is_visible(p)]
-
-
-def list_catalog_products(
-    db: Session,
-    *,
-    category_id: str | None,
-    sort: str | None,
-    search: str | None,
-    limit: int,
-    offset: int,
-    filters: dict[str, Any] | None = None,
-    b2b: B2BClient | None = None,
-) -> dict:
-    # Validate sort before hitting B2B so bad clients never waste upstream calls.
-    if sort and sort not in ALLOWED_SORTS:
-        raise _err(400, "INVALID_REQUEST", ALLOWED_SORTS_MESSAGE)
-    if b2b is not None:
-        b2b.raise_if_unavailable()
-    if search is not None:
-        trimmed = search.strip()
-        if len(trimmed) < 4:
-            raise _err(400, "INVALID_REQUEST", "Search query must be at least 3 characters")
-        search = trimmed
-
-    # Visibility (MODERATED + in stock) is applied here as the B2B public-catalog proxy.
-    products = _visible_products(db, category_id)
-
-    if search:
-        needle = search.lower()
-        products = [
-            p
-            for p in products
-            if needle in p.title.lower() or needle in (p.description or "").lower()
-        ]
-
-    if filters:
-        attr_filters = {k: v for k, v in filters.items() if k not in {"price_min", "price_max", "category_id", "seller_id"}}
-        price_min = filters.get("price_min")
-        price_max = filters.get("price_max")
-        if price_min is not None:
-            products = [p for p in products if min((s.price for s in p.skus if not s.deleted), default=0) >= int(price_min)]
-        if price_max is not None:
-            products = [p for p in products if min((s.price for s in p.skus if not s.deleted), default=0) <= int(price_max)]
-        for key, value in attr_filters.items():
-            wanted = value if isinstance(value, list) else [value]
-            products = [
-                p
-                for p in products
-                if any(link.value in wanted and (link.filter_id == key or True) for link in p.filter_links)
-                or any(
-                    c.name.lower() == key.lower() and c.value in wanted
-                    for c in p.characteristics
-                )
-            ]
-
-    sort_key = sort or "rating"
-    if sort_key == "price_asc":
-        products.sort(key=lambda p: min((s.price for s in p.skus if not s.deleted), default=0))
-    elif sort_key == "price_desc":
-        products.sort(key=lambda p: min((s.price for s in p.skus if not s.deleted), default=0), reverse=True)
-    elif sort_key in {"date_desc", "new"}:
-        products.sort(key=lambda p: p.created_at, reverse=True)
-    elif sort_key == "discount_desc":
-        products.sort(key=lambda p: p.discount, reverse=True)
-    elif sort_key == "popularity":
-        products.sort(key=lambda p: p.popularity, reverse=True)
-    else:
-        products.sort(key=lambda p: p.rating, reverse=True)
-
-    total = len(products)
-    page = products[offset : offset + limit]
-    return {
-        "items": [serialize_product_card(p) for p in page],
-        "total_count": total,
-        "limit": limit,
-        "offset": offset,
-    }
 
 
 def get_product_card(db: Session, product_id: str) -> dict:
@@ -159,47 +57,6 @@ def get_product_card(db: Session, product_id: str) -> dict:
     if product.status != "MODERATED":
         raise _err(404, "NOT_FOUND", "Product not found")
     return serialize_product_detail(product)
-
-
-def get_facets(db: Session, category_id: str, b2b: B2BClient | None = None) -> dict:
-    if b2b is not None:
-        b2b.raise_if_unavailable()
-    category = db.get(Category, category_id)
-    if not category:
-        raise _err(404, "NOT_FOUND", f"Category with id {category_id} not found")
-
-    filters = list(
-        db.scalars(
-            select(CategoryFilter)
-            .where(CategoryFilter.category_id == category_id)
-            .options(selectinload(CategoryFilter.values))
-        ).all()
-    )
-    products = _visible_products(db, category_id)
-    facets: list[dict] = []
-    filter_meta: list[dict] = []
-
-    for filt in filters:
-        values = [v.value for v in filt.values]
-        filter_meta.append(
-            {
-                "id": filt.id,
-                "name": filt.name,
-                "type": filt.filter_type,
-                "value": values,
-            }
-        )
-        facet_values = []
-        for value in values:
-            count = sum(
-                1
-                for p in products
-                if any(link.filter_id == filt.id and link.value == value for link in p.filter_links)
-            )
-            facet_values.append({"value": value, "count": count})
-        facets.append({"name": filt.slug or filt.name, "values": facet_values})
-
-    return {"category_id": category_id, "filters": filter_meta, "facets": facets}
 
 
 def resolve_cart_identity(

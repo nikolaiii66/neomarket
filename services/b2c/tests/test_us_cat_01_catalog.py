@@ -1,8 +1,21 @@
 """US-CAT-01: catalog with filters, sort, facets; B2B proxy unhappy paths."""
 
+import uuid
+
+import httpx
 import pytest
 
+from app.b2b_client import B2BClient, HttpB2BCatalogApi, set_b2b_client
+from app.config import settings
+from app.models import (
+    Category,
+    CategoryFilter,
+    FilterValue,
+    ProductCharacteristic,
+    SKU,
+)
 from app.schemas import ALLOWED_SORTS
+from tests.conftest import _make_product
 
 
 def test_catalog_returns_filtered_sorted_products(client, seeded_catalog):
@@ -174,3 +187,283 @@ def test_price_filter_applies(client, seeded_catalog):
     items = response.json()["items"]
     assert len(items) == 1
     assert items[0]["id"] == seeded_catalog["products"][0].id
+
+
+SELLER_1 = str(uuid.uuid4())
+SELLER_2 = str(uuid.uuid4())
+
+
+@pytest.fixture()
+def rich_catalog(db_session, category):
+    """Four products where every filter excludes at least one, and popularity order != rating order."""
+    brand = CategoryFilter(id=str(uuid.uuid4()), category_id=category.id, name="Brand", slug="brand")
+    brand.values.extend(FilterValue(id=str(uuid.uuid4()), value=v) for v in ("Apple", "Samsung", "Xiaomi"))
+    color = CategoryFilter(id=str(uuid.uuid4()), category_id=category.id, name="Color", slug="color")
+    color.values.extend(FilterValue(id=str(uuid.uuid4()), value=v) for v in ("Black", "White"))
+    db_session.add_all([brand, color])
+
+    spec = {
+        # key: (brand, color, price, seller, rating, reserved)
+        "A": ("Apple", "Black", 30000, SELLER_1, 1.0, 1),
+        "B": ("Apple", "White", 50000, SELLER_1, 3.0, 9),
+        "C": ("Samsung", "Black", 20000, SELLER_2, 5.0, 5),
+        "D": ("Xiaomi", "Black", 10000, SELLER_2, 2.0, 0),
+    }
+    products = {}
+    for key, (b, c, price, seller, rating, reserved) in spec.items():
+        product, sku = _make_product(
+            db_session, category_id=category.id, title=f"Phone {key}", price=price, stock=5
+        )
+        product.seller_id = seller
+        product.rating = rating
+        sku.reserved_quantity = reserved
+        db_session.add_all(
+            [
+                ProductCharacteristic(product_id=product.id, name="Brand", value=b),
+                ProductCharacteristic(product_id=product.id, name="Color", value=c),
+            ]
+        )
+        products[key] = product
+    db_session.commit()
+    return {"category": category, "products": products}
+
+
+def _ids(response, catalog):
+    names = {p.id: key for key, p in catalog["products"].items()}
+    return [names[item["id"]] for item in response.json()["items"]]
+
+
+def _list(client, catalog, *params, **kwargs):
+    return client.get(
+        "/api/v1/catalog/products",
+        params=[("filter[category_id]", catalog["category"].id), *params],
+    )
+
+
+def test_default_sort_is_popularity_not_rating(client, rich_catalog):
+    default = client.get("/api/v1/catalog/products", params={"category_id": rich_catalog["category"].id})
+    assert _ids(default, rich_catalog) == ["B", "C", "A", "D"]  # by popularity
+    explicit = client.get(
+        "/api/v1/catalog/products",
+        params={"category_id": rich_catalog["category"].id, "sort": "popularity"},
+    )
+    assert _ids(explicit, rich_catalog) == ["B", "C", "A", "D"]
+    by_rating = client.get(
+        "/api/v1/catalog/products",
+        params={"category_id": rich_catalog["category"].id, "sort": "rating"},
+    )
+    assert _ids(by_rating, rich_catalog) == ["C", "B", "D", "A"]  # rating is still available explicitly
+
+
+def test_rating_sort_paginates_over_whole_selection(client, rich_catalog):
+    page = client.get(
+        "/api/v1/catalog/products",
+        params={"category_id": rich_catalog["category"].id, "sort": "rating", "limit": 2, "offset": 1},
+    )
+    assert page.json()["total_count"] == 4
+    assert _ids(page, rich_catalog) == ["B", "D"]
+
+
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        ([("filter[price_min]", "15000"), ("filter[price_max]", "40000")], {"A", "C"}),
+        ([("filter[price_min]", "35000")], {"B"}),
+        ([("filter[seller_id]", SELLER_1)], {"A", "B"}),
+        ([("filter[attributes][brand]", "Apple")], {"A", "B"}),
+        ([("filter[attributes][brand]", "Apple"), ("filter[attributes][brand]", "Samsung")], {"A", "B", "C"}),
+        ([("filter[attributes][brand][]", "Samsung"), ("filter[attributes][brand][]", "Xiaomi")], {"C", "D"}),
+        ([("filter[attributes][brand]", "apple"), ("filter[attributes][color]", "Black")], {"A"}),
+        (
+            [("filter[seller_id]", SELLER_2), ("filter[price_max]", "15000"), ("filter[attributes][color]", "Black")],
+            {"D"},
+        ),
+    ],
+)
+def test_published_catalog_filter_object_is_applied(client, rich_catalog, b2b_catalog, params, expected):
+    response = _list(client, rich_catalog, *params)
+    assert response.status_code == 200
+    assert set(_ids(response, rich_catalog)) == expected
+    assert response.json()["total_count"] == len(expected)
+    # the selection is executed by B2B, not by B2C
+    sent = dict(b2b_catalog.list_calls[-1])
+    assert sent["category_id"] == rich_catalog["category"].id
+
+
+def test_filter_object_overrides_flat_shortcuts_and_still_accepts_them(client, rich_catalog):
+    flat = client.get(
+        "/api/v1/catalog/products",
+        params={"category_id": rich_catalog["category"].id, "price_max": 15000},
+    )
+    assert set(_ids(flat, rich_catalog)) == {"D"}
+    mixed = client.get(
+        "/api/v1/catalog/products",
+        params={"category_id": rich_catalog["category"].id, "price_max": 15000, "filter[price_max]": 25000},
+    )
+    assert set(_ids(mixed, rich_catalog)) == {"C", "D"}
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        [("filter[price_min]", "abc")],
+        [("filter[price_max]", "-5")],
+        [("filter[seller_id]", "not-a-uuid")],
+        [("filter[category_id]", "not-a-uuid")],
+        [("filter[unknown]", "1")],
+        [("filter[attributes]", "red")],
+    ],
+)
+def test_invalid_catalog_filter_returns_400(client, rich_catalog, params):
+    response = client.get("/api/v1/catalog/products", params=params)
+    assert response.status_code == 400
+    assert response.json()["code"] == "INVALID_REQUEST"
+
+
+def _facet_counts(response):
+    return {
+        facet["name"]: {v["value"]: v["count"] for v in facet["values"]}
+        for facet in response.json()["facets"]
+    }
+
+
+def test_facets_are_recomputed_from_the_filtered_selection(client, rich_catalog):
+    url, base = "/api/v1/catalog/facets", [("category_id", rich_catalog["category"].id)]
+    unfiltered = _facet_counts(client.get(url, params=base))
+    assert unfiltered == {
+        "brand": {"Apple": 2, "Samsung": 1, "Xiaomi": 1},
+        "color": {"Black": 3, "White": 1},
+    }
+
+    black = _facet_counts(client.get(url, params=[*base, ("filter[attributes][color]", "Black")]))
+    assert black == {
+        "brand": {"Apple": 1, "Samsung": 1, "Xiaomi": 1},
+        "color": {"Black": 3, "White": 0},
+    }
+
+    cheap = _facet_counts(client.get(url, params=[*base, ("filter[price_max]", "25000")]))
+    assert cheap == {
+        "brand": {"Apple": 0, "Samsung": 1, "Xiaomi": 1},
+        "color": {"Black": 2, "White": 0},
+    }
+
+    seller = _facet_counts(client.get(url, params=[*base, ("filter[seller_id]", SELLER_1)]))
+    assert seller["brand"] == {"Apple": 2, "Samsung": 0, "Xiaomi": 0}
+
+
+def test_facets_ignore_products_b2b_does_not_show(client, rich_catalog, b2b_catalog):
+    b2b_catalog.stock.update({s.id: 0 for s in rich_catalog["products"]["B"].skus})
+    counts = _facet_counts(
+        client.get("/api/v1/catalog/facets", params={"category_id": rich_catalog["category"].id})
+    )
+    assert counts["brand"]["Apple"] == 1
+    assert counts["color"]["White"] == 0
+
+
+def test_catalog_reads_live_b2b_data_not_b2c_tables(client, rich_catalog, b2b_catalog, db_session):
+    products = rich_catalog["products"]
+    sku_c = products["C"].skus[0]
+    b2b_catalog.prices[sku_c.id] = 99000
+    b2b_catalog.stock.update({s.id: 0 for s in products["D"].skus})
+    response = client.get(
+        "/api/v1/catalog/products",
+        params={"category_id": rich_catalog["category"].id, "sort": "price_desc"},
+    )
+    assert _ids(response, rich_catalog) == ["C", "B", "A"]
+    assert response.json()["items"][0]["min_price"] == 99000
+    db_session.refresh(sku_c)
+    assert sku_c.price == 20000 and products["D"].skus[0].active_quantity == 5
+
+
+def test_price_comes_only_from_available_variants(client, db_session, category):
+    product, cheap_sold_out = _make_product(
+        db_session, category_id=category.id, title="Mixed phone", price=100, stock=0, sku_name="sold out"
+    )
+    db_session.add(SKU(id=str(uuid.uuid4()), product_id=product.id, name="in stock", price=40000, active_quantity=3))
+    other, _ = _make_product(db_session, category_id=category.id, title="Other phone", price=25000, stock=2)
+    db_session.commit()
+
+    def query(**params):
+        response = client.get(
+            "/api/v1/catalog/products", params={"category_id": category.id, **params}
+        )
+        assert response.status_code == 200
+        return response.json()["items"]
+
+    by_id = {i["id"]: i for i in query(sort="price_asc")}
+    assert by_id[product.id]["min_price"] == 40000  # not 100 from the sold-out SKU
+    assert [i["id"] for i in query(sort="price_asc")] == [other.id, product.id]
+    assert [i["id"] for i in query(sort="price_desc")] == [product.id, other.id]
+    assert [i["id"] for i in query(price_max=1000)] == []
+    assert [i["id"] for i in query(price_min=30000)] == [product.id]
+
+
+def test_b2b_failure_is_an_error_not_an_empty_catalog(client, rich_catalog, b2b_catalog):
+    b2b_catalog.unavailable = True
+    for url, params in [
+        ("/api/v1/catalog/products", {"category_id": rich_catalog["category"].id}),
+        ("/api/v1/products", {"category_id": rich_catalog["category"].id, "sort": "rating"}),
+        ("/api/v1/catalog/facets", {"category_id": rich_catalog["category"].id}),
+    ]:
+        response = client.get(url, params=params)
+        assert response.status_code == 503, url
+        assert response.json()["code"] == "B2B_UNAVAILABLE"
+        assert "items" not in response.json()
+
+
+@pytest.mark.parametrize("failure", ["status", "network"])
+def test_http_failure_of_b2b_list_is_unavailable_not_empty(client, rich_catalog, monkeypatch, failure):
+    def fake_get(url, params=None, headers=None, timeout=None):
+        if failure == "network":
+            raise httpx.ConnectError("down")
+        return httpx.Response(500)
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    set_b2b_client(B2BClient())
+    response = client.get("/api/v1/catalog/products", params={"category_id": rich_catalog["category"].id})
+    assert response.status_code == 503
+    assert response.json()["code"] == "B2B_UNAVAILABLE"
+
+
+def test_http_catalog_client_calls_b2b_public_list(monkeypatch):
+    sent = {}
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        sent.update(url=url, params=params, headers=headers)
+        return httpx.Response(200, json={"items": [], "total_count": 0, "limit": 5, "offset": 0})
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
+    monkeypatch.setattr(settings, "b2b_service_key", "svc-key")
+    result = HttpB2BCatalogApi().list_products([("sort", "popular"), ("limit", "5")])
+    assert result["total_count"] == 0
+    assert sent["url"] == "http://b2b.test/api/v1/public/products"
+    assert sent["headers"] == {"X-Service-Key": "svc-key"}
+    assert sent["params"] == [("sort", "popular"), ("limit", "5")]
+
+
+def test_empty_existing_category_is_200_and_nonexistent_is_404(client, db_session):
+    empty = Category(id=str(uuid.uuid4()), name="Empty", slug="empty-cat")
+    db_session.add(empty)
+    db_session.commit()
+    missing = str(uuid.uuid4())
+
+    for url in ("/api/v1/catalog/products", "/api/v1/products"):
+        ok = client.get(url, params={"category_id": empty.id})
+        assert ok.status_code == 200
+        assert ok.json() == {"items": [], "total_count": 0, "limit": 20, "offset": 0}
+        by_filter = client.get(url, params={"filter[category_id]": empty.id})
+        assert by_filter.status_code == 200
+        for params in ({"category_id": missing}, {"filter[category_id]": missing}):
+            not_found = client.get(url, params=params)
+            assert not_found.status_code == 404
+            assert not_found.json()["code"] == "NOT_FOUND"
+
+    assert client.get("/api/v1/catalog/facets", params={"category_id": missing}).status_code == 404
+
+
+def test_category_with_only_hidden_products_is_still_200(client, db_session, category):
+    _make_product(db_session, category_id=category.id, title="Sold out", stock=0)
+    response = client.get("/api/v1/catalog/products", params={"category_id": category.id})
+    assert response.status_code == 200
+    assert response.json()["items"] == []

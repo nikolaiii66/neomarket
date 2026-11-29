@@ -25,6 +25,9 @@ class B2BCatalogApi(Protocol):
     def batch_products(self, product_ids: list[str]) -> list[dict[str, Any]]:
         """Returns ProductPublicResponse cards (b2b/openapi.yaml) for the visible subset of product ids."""
 
+    def list_products(self, params: list[tuple[str, str]]) -> dict[str, Any]:
+        """GET /api/v1/public/products: {items, total_count, limit, offset} over visible products."""
+
 
 class HttpB2BCatalogApi:
     """POST {B2B_BASE_URL}/api/v1/public/products/batch with the B2C service key."""
@@ -48,7 +51,23 @@ class HttpB2BCatalogApi:
         return cards
 
 
+    def list_products(self, params: list[tuple[str, str]]) -> dict[str, Any]:
+        try:
+            response = httpx.get(
+                settings.b2b_base_url.rstrip("/") + "/api/v1/public/products",
+                params=params,
+                headers={"X-Service-Key": settings.b2b_service_key},
+                timeout=settings.b2b_timeout_seconds,
+            )
+        except httpx.HTTPError as exc:
+            raise _b2b_unavailable() from exc
+        if response.status_code != 200:
+            raise _b2b_unavailable()
+        return response.json()
+
+
 MAX_BATCH = 100
+LIST_PAGE_SIZE = 100
 
 
 def _b2b_unavailable() -> HTTPException:
@@ -96,6 +115,31 @@ class B2BClient:
 
     def catalog(self) -> B2BCatalogApi:
         return self.catalog_api or HttpB2BCatalogApi()
+
+    def list_public_products(self, params: list[tuple[str, str]]) -> dict[str, Any]:
+        self.raise_if_unavailable()
+        return self.catalog().list_products(params)
+
+    def list_all_public_product_ids(self, params: list[tuple[str, str]]) -> list[str]:
+        """Walks every page of the B2B public list for one filter set; the order is B2B's."""
+        self.raise_if_unavailable()
+        ids: list[str] = []
+        offset = 0
+        while True:
+            page = self.catalog().list_products(
+                [*params, ("limit", str(LIST_PAGE_SIZE)), ("offset", str(offset))]
+            )
+            ids.extend(item["id"] for item in page["items"])
+            offset += LIST_PAGE_SIZE
+            if not page["items"] or offset >= page["total_count"]:
+                return ids
+
+    def batch_public_products(self, product_ids: list[str]) -> dict[str, dict[str, Any]]:
+        self.raise_if_unavailable()
+        unique = list(dict.fromkeys(product_ids))
+        if not unique:
+            return {}
+        return {card["id"]: card for card in self.catalog().batch_products(unique)}
 
     def enrich_skus(self, db: Session, sku_ids: list[str]) -> dict[str, dict[str, Any]]:
         """Live view of SKUs for the cart: price, stock and status come from B2B at call time.

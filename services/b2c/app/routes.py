@@ -3,13 +3,13 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Query, Response
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from sqlalchemy.orm import Session
 
 from app.auth import optional_buyer, require_buyer
 from app.b2b_client import B2BClient, get_b2b_client
 from app.db import get_db
-from app import services
+from app import catalog, services
 from app.schemas import (
     CartItemAddRequest,
     CartItemQuantityUpdate,
@@ -28,33 +28,23 @@ def b2b_dep() -> B2BClient:
 @router.get("/api/v1/catalog/products")
 @router.get("/api/v1/products")
 def catalog_products(
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     b2b: Annotated[B2BClient, Depends(b2b_dep)],
-    category_id: str | None = None,
     sort: str | None = None,
     search: str | None = Query(default=None),
     q: str | None = None,
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
-    price_min: int | None = Query(default=None),
-    price_max: int | None = Query(default=None),
 ):
-    filters: dict | None = None
-    if price_min is not None or price_max is not None:
-        filters = {}
-        if price_min is not None:
-            filters["price_min"] = price_min
-        if price_max is not None:
-            filters["price_max"] = price_max
-    return services.list_catalog_products(
+    return catalog.list_catalog_products(
         db,
-        category_id=category_id,
+        b2b,
+        catalog_filter=catalog.parse_catalog_filter(request.query_params.multi_items()),
         sort=sort,
         search=search or q,
         limit=limit,
         offset=offset,
-        filters=filters,
-        b2b=b2b,
     )
 
 
@@ -72,11 +62,20 @@ def product_card(
 @router.get("/api/v1/catalog/facets")
 @router.get("/api/v1/catalog/facets/")
 def catalog_facets(
+    request: Request,
     category_id: UUID,
     db: Annotated[Session, Depends(get_db)],
     b2b: Annotated[B2BClient, Depends(b2b_dep)],
+    search: str | None = Query(default=None),
+    q: str | None = None,
 ):
-    return services.get_facets(db, str(category_id), b2b=b2b)
+    return catalog.get_facets(
+        db,
+        b2b,
+        category_id=str(category_id),
+        catalog_filter=catalog.parse_catalog_filter(request.query_params.multi_items()),
+        search=search or q,
+    )
 
 
 @router.get("/api/v1/cart")
