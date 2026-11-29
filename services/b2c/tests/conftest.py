@@ -64,6 +64,7 @@ class FakeB2BCatalog:
         self.expose_hidden = False
         self.calls: list[list[str]] = []
         self.list_calls: list[list[tuple[str, str]]] = []
+        self.card_calls: list[str] = []
 
     def _card(self, product):
         status = self.statuses.get(product.id, product.status)
@@ -77,7 +78,7 @@ class FakeB2BCatalog:
                 "stock_quantity": self.stock.get(sku.id, sku.active_quantity),
                 "active_quantity": self.stock.get(sku.id, sku.active_quantity),
                 "article": sku.sku_code,
-                "images": [{"url": i.url, "ordering": i.ordering} for i in sku.images],
+                "images": [{"id": i.id, "url": i.url, "ordering": i.ordering} for i in sku.images],
                 "characteristics": [
                     {"id": c.id, "name": c.name, "value": c.value} for c in sku.characteristics
                 ],
@@ -98,7 +99,7 @@ class FakeB2BCatalog:
             "slug": product.slug,
             "description": product.description,
             "status": status,
-            "images": [{"url": i.url, "ordering": i.ordering} for i in product.images],
+            "images": [{"id": i.id, "url": i.url, "ordering": i.ordering} for i in product.images],
             "characteristics": [
                 {"id": c.id, "name": c.name, "value": c.value} for c in product.characteristics
             ],
@@ -107,6 +108,17 @@ class FakeB2BCatalog:
             "updated_at": product.updated_at.isoformat(),
         }
         return card, visible
+
+    def get_product(self, product_id):
+        """Mirrors B2B GET /public/products/{id}: the card of a visible product, else None (404)."""
+        self.card_calls.append(product_id)
+        self._fail_if_unavailable()
+        self.db.expire_all()
+        product = self.db.get(Product, product_id)
+        if product is None:
+            return None
+        card, visible = self._card(product)
+        return card if visible else None
 
     def _fail_if_unavailable(self):
         from fastapi import HTTPException
@@ -369,6 +381,7 @@ def product_card_data(db_session, category):
         price=12999000,
         active_quantity=2,
     )
+    sku2.images.append(SKUImage(url="https://cdn.example/iphone-15-white.jpg", ordering=0, is_main=True))
     db_session.add(sku2)
     db_session.commit()
     return {"base_product": product, "skus": (sku1, sku2)}

@@ -28,8 +28,6 @@ from app.models import (
 from app.serializers import (
     append_status_history,
     serialize_order,
-    serialize_product_card,
-    serialize_product_detail,
 )
 
 
@@ -38,25 +36,6 @@ def _err(status: int, code: str, message: str, details: Any = None) -> HTTPExcep
     if details is not None:
         body["details"] = details
     return HTTPException(status_code=status, detail=body)
-
-
-def get_product_card(db: Session, product_id: str) -> dict:
-    product = db.scalar(
-        select(Product)
-        .where(Product.id == product_id)
-        .options(
-            selectinload(Product.images),
-            selectinload(Product.characteristics),
-            selectinload(Product.category),
-            selectinload(Product.skus).selectinload(SKU.images),
-            selectinload(Product.skus).selectinload(SKU.characteristics),
-        )
-    )
-    if not product or product.deleted or product.status in {"BLOCKED", "HARD_BLOCKED"}:
-        raise _err(404, "NOT_FOUND", "Product not found")
-    if product.status != "MODERATED":
-        raise _err(404, "NOT_FOUND", "Product not found")
-    return serialize_product_detail(product)
 
 
 def resolve_cart_identity(

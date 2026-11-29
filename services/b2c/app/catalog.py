@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.b2b_client import B2BClient, _image_ref
 from app.models import Category, CategoryFilter, Product
+from app.serializers import FORBIDDEN_BUYER_SKU_FIELDS
 from app.schemas import ALLOWED_SORTS, ALLOWED_SORTS_MESSAGE
 
 DEFAULT_SORT = "popularity"
@@ -193,6 +194,65 @@ def _serialize_card(card: dict[str, Any], category: Category | None, rating: flo
             "path": [category.name] if category else [],
         },
         "seller": {"id": card["seller_id"], "display_name": "Seller"},
+    }
+
+
+def _sku_out(sku: dict[str, Any]) -> dict[str, Any]:
+    """CatalogSku (b2c/openapi.yaml) from a B2B SKU; seller-internal fields are never copied."""
+    images = [
+        _image_ref([{"url": i["url"], "ordering": i.get("ordering", 0), "id": i.get("id")}])
+        for i in sorted(sku.get("images", []), key=lambda i: i.get("ordering", 0))
+    ]
+    images = [i for i in images if i]
+    price = int(sku["price"])
+    discount = int(sku.get("discount") or 0)
+    available = max(int(sku.get("active_quantity") or 0), 0)
+    characteristics = [{"name": c["name"], "value": c["value"]} for c in sku.get("characteristics", [])]
+    payload = {
+        "id": sku["id"],
+        "name": sku["name"],
+        "sku_code": sku.get("article") or sku["id"],
+        "price": price,
+        "old_price": price + discount if discount > 0 else None,
+        "discount": discount,
+        "available_quantity": available,
+        "active_quantity": available,
+        "in_stock": available > 0,
+        "attributes": {c["name"]: c["value"] for c in characteristics},
+        "characteristics": characteristics,
+        "images": images,
+        "image": images[0]["url"] if images else None,
+    }
+    assert FORBIDDEN_BUYER_SKU_FIELDS.isdisjoint(payload)
+    return payload
+
+
+def get_product_card(db: Session, b2b: B2BClient, product_id: str) -> dict[str, Any]:
+    """Buyer product card built from the live B2B card (not from B2C tables)."""
+    card = b2b.get_public_product(product_id)
+    if card is None or card.get("status") != "MODERATED":
+        raise HTTPException(
+            status_code=404, detail={"code": "NOT_FOUND", "message": "Product not found"}
+        )
+    category = _categories(db, {card["category_id"]}).get(card["category_id"])
+    base = _serialize_card(card, category, _ratings(db, [card["id"]]).get(card["id"], 0.0))
+    if base is None:
+        raise HTTPException(
+            status_code=404, detail={"code": "NOT_FOUND", "message": "Product not found"}
+        )
+    # Unavailable SKUs stay in the card (marked in_stock=false); only available ones define min_price.
+    skus = [_sku_out(s) for s in card.get("skus", [])]
+    old_prices = [s["old_price"] for s in skus if s["old_price"] and s["in_stock"]]
+    characteristics = [{"name": c["name"], "value": c["value"]} for c in card.get("characteristics", [])]
+    return {
+        **base,
+        "description": card["description"],
+        "status": card["status"],
+        "discount": max((s["discount"] for s in skus if s["in_stock"]), default=0),
+        "old_price": min(old_prices) if old_prices else None,
+        "attributes": {c["name"]: c["value"] for c in characteristics},
+        "characteristics": characteristics,
+        "skus": skus,
     }
 
 

@@ -28,6 +28,9 @@ class B2BCatalogApi(Protocol):
     def list_products(self, params: list[tuple[str, str]]) -> dict[str, Any]:
         """GET /api/v1/public/products: {items, total_count, limit, offset} over visible products."""
 
+    def get_product(self, product_id: str) -> dict[str, Any] | None:
+        """GET /api/v1/public/products/{id}: the card, or None when B2B does not show the product (404)."""
+
 
 class HttpB2BCatalogApi:
     """POST {B2B_BASE_URL}/api/v1/public/products/batch with the B2C service key."""
@@ -61,6 +64,22 @@ class HttpB2BCatalogApi:
             )
         except httpx.HTTPError as exc:
             raise _b2b_unavailable() from exc
+        if response.status_code != 200:
+            raise _b2b_unavailable()
+        return response.json()
+
+
+    def get_product(self, product_id: str) -> dict[str, Any] | None:
+        try:
+            response = httpx.get(
+                settings.b2b_base_url.rstrip("/") + f"/api/v1/public/products/{product_id}",
+                headers={"X-Service-Key": settings.b2b_service_key},
+                timeout=settings.b2b_timeout_seconds,
+            )
+        except httpx.HTTPError as exc:
+            raise _b2b_unavailable() from exc
+        if response.status_code == 404:
+            return None
         if response.status_code != 200:
             raise _b2b_unavailable()
         return response.json()
@@ -119,6 +138,10 @@ class B2BClient:
     def list_public_products(self, params: list[tuple[str, str]]) -> dict[str, Any]:
         self.raise_if_unavailable()
         return self.catalog().list_products(params)
+
+    def get_public_product(self, product_id: str) -> dict[str, Any] | None:
+        self.raise_if_unavailable()
+        return self.catalog().get_product(product_id)
 
     def list_all_public_product_ids(self, params: list[tuple[str, str]]) -> list[str]:
         """Walks every page of the B2B public list for one filter set; the order is B2B's."""

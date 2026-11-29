@@ -55,8 +55,7 @@ def product_card(
     db: Annotated[Session, Depends(get_db)],
     b2b: Annotated[B2BClient, Depends(b2b_dep)],
 ):
-    b2b.raise_if_unavailable()
-    return services.get_product_card(db, str(product_id))
+    return catalog.get_product_card(db, b2b, str(product_id))
 
 
 @router.get("/api/v1/catalog/facets")
