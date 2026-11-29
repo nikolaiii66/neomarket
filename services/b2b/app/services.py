@@ -3,11 +3,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
+from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import settings
@@ -33,10 +36,17 @@ from app.schemas import (
     SKUCreate,
     UnreserveRequest,
 )
-from app.outbox import enqueue_moderation_event, moderation_snapshot, safe_dispatch_pending_moderation_events
+from app.outbox import (
+    enqueue_moderation_event,
+    enqueue_sku_out_of_stock,
+    moderation_snapshot,
+    safe_dispatch_pending_b2c_events,
+    safe_dispatch_pending_moderation_events,
+)
 from app.serializers import catalog_min_price, is_visible_for_b2c, serialize_product
 
 DEFAULT_REASON_TITLE = "Blocking reason"
+BLOCKED_STATUSES = ("BLOCKED", "HARD_BLOCKED")
 
 
 def _slugify(title: str) -> str:
@@ -321,18 +331,46 @@ def _hash_payload(data: dict) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def _idempotent(
-    db: Session, scope: str, key: str, request_hash: str, compute
-):
-    existing = db.scalar(
+def _find_idempotency(db: Session, scope: str, key: str) -> IdempotencyRecord | None:
+    return db.scalar(
         select(IdempotencyRecord).where(IdempotencyRecord.scope == scope, IdempotencyRecord.key == key)
     )
-    if existing:
-        if existing.request_hash != request_hash:
-            raise _err(409, "idempotency_conflict", "Idempotency key reused with different payload")
-        return json.loads(existing.response_json), existing.status_code
 
-    body, status = compute()
+
+def _is_expired(record: IdempotencyRecord, ttl_seconds: int) -> bool:
+    created = record.created_at
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - created > timedelta(seconds=ttl_seconds)
+
+
+def _replay(record: IdempotencyRecord, request_hash: str):
+    if record.request_hash != request_hash:
+        raise _err(409, "idempotency_conflict", "Idempotency key reused with different payload")
+    return json.loads(record.response_json), record.status_code
+
+
+def _idempotent(
+    db: Session,
+    scope: str,
+    key: str,
+    request_hash: str,
+    compute,
+    ttl_seconds: int | None = None,
+):
+    existing = _find_idempotency(db, scope, key)
+    if existing is not None and ttl_seconds is not None and _is_expired(existing, ttl_seconds):
+        db.delete(existing)
+        db.flush()
+        existing = None
+    if existing is not None:
+        return _replay(existing, request_hash)
+
+    try:
+        body, status = compute()
+    except HTTPException:
+        db.rollback()
+        raise
     db.add(
         IdempotencyRecord(
             scope=scope,
@@ -342,109 +380,193 @@ def _idempotent(
             status_code=status,
         )
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # A concurrent request with the same key committed first. Our whole transaction (including the
+        # stock mutation) is rolled back, so the stored successful result is the single source of truth.
+        db.rollback()
+        winner = _find_idempotency(db, scope, key)
+        if winner is None:
+            raise
+        return _replay(winner, request_hash)
     return body, status
 
 
+# Serializes read-check-write sections on stock inside one process. SELECT ... FOR UPDATE is a no-op on SQLite,
+# so the conditional UPDATEs below (stock guard in the WHERE clause) are what keeps counters correct across
+# processes; FOR UPDATE additionally serializes writers on databases that support it.
+_INVENTORY_LOCK = threading.RLock()
+
+
+def _aggregate_items(items: list[InventoryItem]) -> dict[str, int]:
+    totals: dict[str, int] = {}
+    for item in items:
+        sku_id = str(item.sku_id)
+        totals[sku_id] = totals.get(sku_id, 0) + item.quantity
+    return totals
+
+
+def _lock_skus(db: Session, sku_ids: list[str]) -> dict[str, SKU]:
+    rows = db.scalars(
+        select(SKU).where(SKU.id.in_(sku_ids)).order_by(SKU.id).with_for_update()
+    ).all()
+    return {sku.id: sku for sku in rows}
+
+
+def _inventory_problem(sku_id: str, reason: str, requested: int, available: int) -> dict:
+    return {"sku_id": sku_id, "reason": reason, "requested": requested, "available": available}
+
+
+def _reserve_conflict(problems: list[dict]) -> HTTPException:
+    reasons = {p["reason"] for p in problems}
+    code = reasons.pop() if len(reasons) == 1 else "RESERVE_CONFLICT"
+    message = {
+        "INSUFFICIENT_STOCK": "Not enough stock for one or more SKUs",
+        "PRODUCT_BLOCKED": "One or more SKUs belong to a blocked product",
+    }.get(code, "Some SKUs cannot be reserved")
+    return HTTPException(
+        status_code=409,
+        detail={"code": code, "message": message, "details": {"skus": problems}},
+    )
+
+
 def reserve(db: Session, payload: ReserveRequest) -> dict:
-    """All-or-nothing reserve with row locks (SELECT FOR UPDATE) + outbox OOS event."""
+    """All-or-nothing reserve: quantities are summed per SKU and checked against one available balance."""
     req_hash = _hash_payload(payload.model_dump(mode="json"))
+    requested = _aggregate_items(payload.items)
+    order_id = str(payload.order_id)
 
     def compute():
-        # Phase 1: lock + validate every SKU before mutating (all-or-nothing).
-        locked: list[tuple[SKU, int]] = []
-        for item in payload.items:
-            sku = db.scalar(
-                select(SKU).where(SKU.id == str(item.sku_id)).with_for_update()
+        skus = _lock_skus(db, sorted(requested))
+        missing = [sku_id for sku_id in requested if sku_id not in skus or skus[sku_id].deleted]
+        if missing:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "code": "NOT_FOUND",
+                    "message": f"SKU {missing[0]} not found",
+                    "details": {"sku_ids": missing},
+                },
             )
-            if not sku or sku.deleted:
-                raise _err(404, "NOT_FOUND", f"SKU {item.sku_id} not found")
-            available = sku.stock_quantity - sku.reserved_quantity  # active_quantity
-            if available < item.quantity:
-                raise _err(
-                    409,
-                    "INSUFFICIENT_STOCK",
-                    "Not enough stock for one or more SKUs",
-                )
-            locked.append((sku, item.quantity))
 
-        # Phase 2: apply reservations only after all checks pass.
-        for sku, qty in locked:
-            sku.reserved_quantity += qty
-            existing = db.scalar(
-                select(Reservation).where(
-                    Reservation.order_id == str(payload.order_id),
-                    Reservation.sku_id == sku.id,
-                )
+        problems = []
+        for sku_id, quantity in requested.items():
+            sku = skus[sku_id]
+            available = sku.stock_quantity - sku.reserved_quantity
+            if sku.product.deleted or sku.product.status in BLOCKED_STATUSES:
+                problems.append(_inventory_problem(sku_id, "PRODUCT_BLOCKED", quantity, available))
+            elif available < quantity:
+                problems.append(_inventory_problem(sku_id, "INSUFFICIENT_STOCK", quantity, available))
+        if problems:
+            raise _reserve_conflict(problems)
+
+        for sku_id, quantity in requested.items():
+            guarded = db.execute(
+                update(SKU)
+                .where(SKU.id == sku_id, SKU.stock_quantity - SKU.reserved_quantity >= quantity)
+                .values(reserved_quantity=SKU.reserved_quantity + quantity)
+                .execution_options(synchronize_session=False)
             )
-            if existing:
-                existing.quantity += qty
-                existing.active = True
+            if guarded.rowcount != 1:
+                sku = skus[sku_id]
+                db.refresh(sku)
+                raise _reserve_conflict(
+                    [
+                        _inventory_problem(
+                            sku_id, "INSUFFICIENT_STOCK", quantity, sku.stock_quantity - sku.reserved_quantity
+                        )
+                    ]
+                )
+            reservation = db.scalar(
+                select(Reservation).where(Reservation.order_id == order_id, Reservation.sku_id == sku_id)
+            )
+            if reservation:
+                reservation.quantity += quantity
+                reservation.active = True
             else:
-                db.add(
-                    Reservation(
-                        order_id=str(payload.order_id),
-                        sku_id=sku.id,
-                        quantity=qty,
-                        active=True,
-                    )
-                )
-            # active_quantity == stock - reserved; emit when it hits zero.
-            if sku.stock_quantity - sku.reserved_quantity <= 0:
-                db.add(
-                    OutboxEvent(
-                        topic="b2c",
-                        payload_json=json.dumps(
-                            {
-                                "event_type": "SKU_OUT_OF_STOCK",
-                                "sku_id": sku.id,
-                                "product_id": sku.product_id,
-                            }
-                        ),
-                    )
-                )
-        db.flush()
-        body = {
-            "order_id": str(payload.order_id),
-            "items": [{"sku_id": str(i.sku_id), "quantity": i.quantity} for i in payload.items],
-        }
-        return body, 200
+                db.add(Reservation(order_id=order_id, sku_id=sku_id, quantity=quantity, active=True))
 
-    body, status = _idempotent(db, "reserve", str(payload.idempotency_key), req_hash, compute)
-    if status != 200:
-        raise _err(status, "reserve_failed", "Reserve failed")
+        for sku_id in requested:
+            sku = skus[sku_id]
+            db.refresh(sku)
+            if sku.stock_quantity - sku.reserved_quantity <= 0:
+                enqueue_sku_out_of_stock(db, sku)
+        db.flush()
+        return {
+            "order_id": order_id,
+            "status": "RESERVED",
+            "reserved_at": datetime.now(timezone.utc).isoformat(),
+        }, 200
+
+    with _INVENTORY_LOCK:
+        body, _ = _idempotent(
+            db,
+            "reserve",
+            str(payload.idempotency_key),
+            req_hash,
+            compute,
+            ttl_seconds=settings.reserve_idempotency_ttl_seconds,
+        )
+    safe_dispatch_pending_b2c_events(db)
     return body
 
 
 def unreserve(db: Session, payload: UnreserveRequest) -> dict:
-    # Use order_id as idempotency scope key
+    """Releases reserved quantities; idempotent per order_id. Quantities are summed per SKU."""
     req_hash = _hash_payload(payload.model_dump(mode="json"))
+    requested = _aggregate_items(payload.items)
+    order_id = str(payload.order_id)
 
     def compute():
-        for item in payload.items:
+        skus = _lock_skus(db, sorted(requested))
+        problems = []
+        reservations: dict[str, Reservation] = {}
+        for sku_id, quantity in requested.items():
             reservation = db.scalar(
                 select(Reservation).where(
-                    Reservation.order_id == str(payload.order_id),
-                    Reservation.sku_id == str(item.sku_id),
+                    Reservation.order_id == order_id,
+                    Reservation.sku_id == sku_id,
                     Reservation.active.is_(True),
                 )
             )
-            sku = db.get(SKU, str(item.sku_id))
-            if not reservation or not sku:
-                raise _err(409, "unreserve_conflict", "Active reservation not found")
-            if reservation.quantity < item.quantity:
-                raise _err(409, "unreserve_conflict", "Cannot unreserve more than reserved")
-            sku.reserved_quantity = max(sku.reserved_quantity - item.quantity, 0)
-            reservation.quantity -= item.quantity
+            held = reservation.quantity if reservation else 0
+            if sku_id not in skus or reservation is None or held < quantity:
+                problems.append(_inventory_problem(sku_id, "RESERVATION_NOT_FOUND", quantity, held))
+            else:
+                reservations[sku_id] = reservation
+        if problems:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "unreserve_conflict",
+                    "message": "Active reservation not found or smaller than requested",
+                    "details": {"skus": problems},
+                },
+            )
+
+        for sku_id, quantity in requested.items():
+            guarded = db.execute(
+                update(SKU)
+                .where(SKU.id == sku_id, SKU.reserved_quantity >= quantity)
+                .values(reserved_quantity=SKU.reserved_quantity - quantity)
+                .execution_options(synchronize_session=False)
+            )
+            if guarded.rowcount != 1:
+                raise _err(409, "unreserve_conflict", f"Reserved stock of SKU {sku_id} is lower than requested")
+            reservation = reservations[sku_id]
+            reservation.quantity -= quantity
             if reservation.quantity == 0:
                 reservation.active = False
         db.flush()
         return {
-            "order_id": str(payload.order_id),
-            "items": [{"sku_id": str(i.sku_id), "quantity": i.quantity} for i in payload.items],
+            "order_id": order_id,
+            "status": "UNRESERVED",
+            "processed_at": datetime.now(timezone.utc).isoformat(),
         }, 200
 
-    body, status = _idempotent(db, "unreserve", str(payload.order_id), req_hash, compute)
+    with _INVENTORY_LOCK:
+        body, _ = _idempotent(db, "unreserve", order_id, req_hash, compute)
     return body
 
 

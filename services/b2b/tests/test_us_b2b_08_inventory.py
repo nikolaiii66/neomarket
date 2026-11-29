@@ -1,8 +1,14 @@
-from uuid import uuid4
+import json
+from datetime import datetime, timedelta, timezone
+from uuid import UUID, uuid4
 
+import httpx
+import pytest
 from sqlalchemy import select
 
-from app.models import OutboxEvent
+from app import services
+from app.config import settings
+from app.models import IdempotencyRecord, OutboxEvent
 from tests.helpers import create_product, create_sku, moderate_product
 
 
@@ -11,6 +17,46 @@ def _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=
     sku = create_sku(client, auth_headers, product["id"], stock=stock)
     moderate_product(client, moderation_headers, product["id"], "MODERATED")
     return sku
+
+
+RESERVE = "/api/v1/inventory/reserve"
+UNRESERVE = "/api/v1/inventory/unreserve"
+B2C_URL = "http://b2c.test"
+
+
+def _reserve(client, headers, items, *, order_id=None, key=None):
+    return client.post(
+        RESERVE,
+        headers=headers,
+        json={
+            "idempotency_key": key or str(uuid4()),
+            "order_id": order_id or str(uuid4()),
+            "items": [{"sku_id": sku_id, "quantity": qty} for sku_id, qty in items],
+        },
+    )
+
+
+class _B2CCalls:
+    """Live view over the recorded outbound POSTs that went to B2C."""
+
+    def __init__(self, recorded):
+        self._recorded = recorded
+
+    def _calls(self):
+        return [c for c in self._recorded if c["url"].startswith(B2C_URL)]
+
+    def __len__(self):
+        return len(self._calls())
+
+    def __getitem__(self, index):
+        return self._calls()[index]
+
+
+@pytest.fixture()
+def b2c_calls(monkeypatch, moderation_calls):
+    monkeypatch.setattr(settings, "b2c_base_url", B2C_URL)
+    monkeypatch.setattr(settings, "b2c_service_key", "test-b2c-key")
+    return _B2CCalls(moderation_calls)
 
 
 def _sku_state(client, auth_headers, product_id, sku_id):
@@ -35,7 +81,10 @@ def test_reserve_all_skus_succeeds(
         },
     )
     assert response.status_code == 200
-    assert response.json()["order_id"] == order_id
+    body = response.json()
+    assert body["order_id"] == order_id
+    assert body["status"] == "RESERVED"
+    assert datetime.fromisoformat(body["reserved_at"]).tzinfo is not None
     stock, reserved, active = _sku_state(client, auth_headers, sku["product_id"], sku["id"])
     assert stock == 5
     assert reserved == 2
@@ -60,7 +109,11 @@ def test_partial_insufficient_stock_returns_409_all_rollback(
         },
     )
     assert response.status_code == 409
-    assert response.json()["code"] == "INSUFFICIENT_STOCK"
+    body = response.json()
+    assert body["code"] == "INSUFFICIENT_STOCK"
+    assert body["details"]["skus"] == [
+        {"sku_id": sku_short["id"], "reason": "INSUFFICIENT_STOCK", "requested": 5, "available": 1}
+    ]
     _, reserved_ok, _ = _sku_state(client, auth_headers, sku_ok["product_id"], sku_ok["id"])
     _, reserved_short, _ = _sku_state(
         client, auth_headers, sku_short["product_id"], sku_short["id"]
@@ -80,8 +133,10 @@ def test_idempotent_reserve_returns_200_without_double_deduction(
         "order_id": order_id,
         "items": [{"sku_id": sku["id"], "quantity": 2}],
     }
-    assert client.post("/api/v1/inventory/reserve", headers=b2c_headers, json=body).status_code == 200
-    assert client.post("/api/v1/inventory/reserve", headers=b2c_headers, json=body).status_code == 200
+    first = client.post("/api/v1/inventory/reserve", headers=b2c_headers, json=body)
+    second = client.post("/api/v1/inventory/reserve", headers=b2c_headers, json=body)
+    assert first.status_code == 200 and second.status_code == 200
+    assert first.json() == second.json()  # stored result incl. reserved_at
     _, reserved, active = _sku_state(client, auth_headers, sku["product_id"], sku["id"])
     assert reserved == 2
     assert active == 3
@@ -108,9 +163,14 @@ def test_sku_out_of_stock_event_emitted(
     db_session.expire_all()
     events = db_session.scalars(select(OutboxEvent)).all()
     assert len(events) == before + 1
-    payload = events[-1].payload_json
-    assert '"event_type": "SKU_OUT_OF_STOCK"' in payload
-    assert f'"sku_id": "{sku["id"]}"' in payload
+    event = json.loads(events[-1].payload_json)
+    assert event["event_type"] == "SKU_OUT_OF_STOCK"
+    UUID(event["idempotency_key"])
+    assert event["payload"] == {
+        "sku_id": sku["id"],
+        "product_id": sku["product_id"],
+        "available_quantity": 0,
+    }
 
 
 def test_unreserve_restores_quantities(
@@ -136,6 +196,10 @@ def test_unreserve_restores_quantities(
         json={"order_id": order_id, "items": [{"sku_id": sku["id"], "quantity": 2}]},
     )
     assert response.status_code == 200
+    body = response.json()
+    assert body["order_id"] == order_id
+    assert body["status"] == "UNRESERVED"
+    assert datetime.fromisoformat(body["processed_at"]).tzinfo is not None
     _, reserved, active = _sku_state(client, auth_headers, sku["product_id"], sku["id"])
     assert reserved == 0
     assert active == 5
@@ -151,3 +215,191 @@ def test_reserve_missing_service_key_returns_401(client):
         },
     )
     assert response.status_code == 401
+
+
+def test_reserve_sums_duplicate_sku_quantities(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    sku = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=3)
+    response = _reserve(client, b2c_headers, [(sku["id"], 2), (sku["id"], 2)])
+    assert response.status_code == 409
+    body = response.json()
+    assert body["code"] == "INSUFFICIENT_STOCK"
+    assert body["details"]["skus"] == [
+        {"sku_id": sku["id"], "reason": "INSUFFICIENT_STOCK", "requested": 4, "available": 3}
+    ]
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (3, 0, 3)
+
+    # the same duplicates that fit are applied as one summed reservation
+    ok = _reserve(client, b2c_headers, [(sku["id"], 1), (sku["id"], 2)])
+    assert ok.status_code == 200
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (3, 3, 0)
+
+
+@pytest.mark.parametrize("hard_block", [False, True])
+def test_reserve_blocked_product_returns_409_even_with_stock(
+    client, auth_headers, category_id, moderation_headers, b2c_headers, hard_block
+):
+    blocked = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=10)
+    moderate_product(client, moderation_headers, blocked["product_id"], "BLOCKED", hard_block=hard_block)
+    response = _reserve(client, b2c_headers, [(blocked["id"], 1)])
+    assert response.status_code == 409
+    body = response.json()
+    assert body["code"] == "PRODUCT_BLOCKED"
+    assert body["details"]["skus"] == [
+        {"sku_id": blocked["id"], "reason": "PRODUCT_BLOCKED", "requested": 1, "available": 10}
+    ]
+    assert _sku_state(client, auth_headers, blocked["product_id"], blocked["id"]) == (10, 0, 10)
+
+
+def test_reserve_conflict_lists_all_problem_skus_and_reserves_nothing(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    fine = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    short = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=1)
+    blocked = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    moderate_product(client, moderation_headers, blocked["product_id"], "BLOCKED")
+
+    response = _reserve(client, b2c_headers, [(fine["id"], 1), (short["id"], 2), (blocked["id"], 1)])
+    assert response.status_code == 409
+    body = response.json()
+    assert body["code"] == "RESERVE_CONFLICT"
+    by_sku = {p["sku_id"]: p for p in body["details"]["skus"]}
+    assert set(by_sku) == {short["id"], blocked["id"]}
+    assert by_sku[short["id"]]["reason"] == "INSUFFICIENT_STOCK"
+    assert by_sku[blocked["id"]]["reason"] == "PRODUCT_BLOCKED"
+    for sku in (fine, short, blocked):
+        assert _sku_state(client, auth_headers, sku["product_id"], sku["id"])[1] == 0
+
+
+def test_reserve_unknown_sku_returns_404(client, b2c_headers):
+    response = _reserve(client, b2c_headers, [(str(uuid4()), 1)])
+    assert response.status_code == 404
+    assert response.json()["code"] == "NOT_FOUND"
+
+
+def test_unreserve_conflict_lists_problem_skus(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    sku = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    order_id = str(uuid4())
+    assert _reserve(client, b2c_headers, [(sku["id"], 2)], order_id=order_id).status_code == 200
+    # duplicates are summed: 2 + 1 > 2 reserved
+    response = client.post(
+        UNRESERVE,
+        headers=b2c_headers,
+        json={
+            "order_id": order_id,
+            "items": [{"sku_id": sku["id"], "quantity": 2}, {"sku_id": sku["id"], "quantity": 1}],
+        },
+    )
+    assert response.status_code == 409
+    body = response.json()
+    assert body["code"] == "unreserve_conflict"
+    assert body["details"]["skus"] == [
+        {"sku_id": sku["id"], "reason": "RESERVATION_NOT_FOUND", "requested": 3, "available": 2}
+    ]
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 2, 3)
+
+
+def test_sku_out_of_stock_is_delivered_to_b2c(
+    client, auth_headers, category_id, moderation_headers, b2c_headers, db_session, b2c_calls
+):
+    sku = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=2)
+    assert _reserve(client, b2c_headers, [(sku["id"], 1)]).status_code == 200
+    assert len(b2c_calls) == 0  # stock remains: no event
+
+    assert _reserve(client, b2c_headers, [(sku["id"], 1)]).status_code == 200
+    assert len(b2c_calls) == 1
+    call = b2c_calls[0]
+    assert call["url"] == f"{B2C_URL}/api/v1/b2b/events"
+    assert call["headers"]["X-Service-Key"] == "test-b2c-key"
+    body = call["json"]
+    assert body["event_type"] == "SKU_OUT_OF_STOCK"
+    UUID(body["idempotency_key"])
+    assert datetime.fromisoformat(body["occurred_at"]).tzinfo is not None
+    assert body["payload"] == {
+        "sku_id": sku["id"],
+        "product_id": sku["product_id"],
+        "available_quantity": 0,
+    }
+    row = next(
+        e for e in db_session.scalars(select(OutboxEvent)).all()
+        if json.loads(e.payload_json)["event_type"] == "SKU_OUT_OF_STOCK"
+    )
+    assert row.delivered_at is not None
+
+
+def test_sku_out_of_stock_delivery_retries_with_same_idempotency_key(
+    client, auth_headers, category_id, moderation_headers, b2c_headers, db_session, monkeypatch
+):
+    monkeypatch.setattr(settings, "b2c_base_url", B2C_URL)
+    sent = []
+    statuses = iter([503, 202])
+
+    def flaky_post(url, json=None, headers=None, timeout=None):
+        if url.startswith(B2C_URL):
+            sent.append(json)
+            return httpx.Response(next(statuses))
+        return httpx.Response(202)
+
+    monkeypatch.setattr(httpx, "post", flaky_post)
+    sku = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=1)
+    # the reserve itself succeeds even though delivery fails
+    assert _reserve(client, b2c_headers, [(sku["id"], 1)]).status_code == 200
+    from app.outbox import dispatch_pending_b2c_events
+
+    assert dispatch_pending_b2c_events(db_session) == 1
+    assert len(sent) == 2
+    assert sent[0]["idempotency_key"] == sent[1]["idempotency_key"]
+
+
+def test_reserve_idempotency_key_expires_after_ttl(
+    client, auth_headers, category_id, moderation_headers, b2c_headers, db_session
+):
+    sku = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    key, order_id = str(uuid4()), str(uuid4())
+    assert _reserve(client, b2c_headers, [(sku["id"], 1)], order_id=order_id, key=key).status_code == 200
+    assert _reserve(client, b2c_headers, [(sku["id"], 1)], order_id=order_id, key=key).status_code == 200
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"])[1] == 1  # replay within TTL
+
+    record = db_session.scalar(select(IdempotencyRecord).where(IdempotencyRecord.key == key))
+    record.created_at = datetime.now(timezone.utc) - timedelta(hours=2)
+    db_session.commit()
+    assert _reserve(client, b2c_headers, [(sku["id"], 1)], order_id=order_id, key=key).status_code == 200
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"])[1] == 2  # expired key is a new request
+
+
+def test_reserve_same_key_different_payload_returns_409(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    sku = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    key = str(uuid4())
+    assert _reserve(client, b2c_headers, [(sku["id"], 1)], key=key).status_code == 200
+    other = _reserve(client, b2c_headers, [(sku["id"], 2)], key=key)
+    assert other.status_code == 409
+    assert other.json()["code"] == "idempotency_conflict"
+
+
+def test_reserve_unique_key_conflict_returns_stored_success(
+    client, auth_headers, category_id, moderation_headers, b2c_headers, monkeypatch
+):
+    """A concurrent twin commits first: this request must roll back and return the stored 200, not an error."""
+    sku = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    key, order_id = str(uuid4()), str(uuid4())
+    winner = _reserve(client, b2c_headers, [(sku["id"], 2)], order_id=order_id, key=key)
+    assert winner.status_code == 200
+
+    real_find = services._find_idempotency
+    calls = {"n": 0}
+
+    def blind_first_lookup(db, scope, k):
+        calls["n"] += 1
+        return None if calls["n"] == 1 else real_find(db, scope, k)
+
+    monkeypatch.setattr(services, "_find_idempotency", blind_first_lookup)
+    loser = _reserve(client, b2c_headers, [(sku["id"], 2)], order_id=order_id, key=key)
+    assert loser.status_code == 200
+    assert loser.json() == winner.json()
+    assert calls["n"] == 2
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 2, 3)

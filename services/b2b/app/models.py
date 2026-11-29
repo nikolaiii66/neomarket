@@ -173,6 +173,7 @@ class IdempotencyRecord(Base):
     request_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     response_json: Mapped[str] = mapped_column(Text, nullable=False)
     status_code: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
 class Reservation(Base):

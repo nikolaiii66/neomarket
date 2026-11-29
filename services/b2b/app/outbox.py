@@ -10,12 +10,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import OutboxEvent, Product
+from app.models import OutboxEvent, Product, SKU
 
 logger = logging.getLogger(__name__)
 
 MODERATION_TOPIC = "moderation"
 MODERATION_EVENTS_PATH = "/api/v1/b2b/events"
+B2C_TOPIC = "b2c_events"
+B2C_EVENTS_PATH = "/api/v1/b2b/events"
 DEFAULT_QUEUE_PRIORITY = 3
 
 
@@ -76,33 +78,50 @@ def enqueue_moderation_event(
     return event
 
 
-def _post(body: dict) -> httpx.Response:
+def enqueue_sku_out_of_stock(db: Session, sku: SKU) -> OutboxEvent:
+    """Writes a B2BEvent (b2c/openapi.yaml) SKU_OUT_OF_STOCK with an EventSkuStock payload."""
+    body = {
+        "event_type": "SKU_OUT_OF_STOCK",
+        "idempotency_key": str(uuid4()),
+        "occurred_at": datetime.now(timezone.utc).isoformat(),
+        "payload": {
+            "sku_id": sku.id,
+            "product_id": sku.product_id,
+            "available_quantity": max(sku.stock_quantity - sku.reserved_quantity, 0),
+        },
+    }
+    event = OutboxEvent(topic=B2C_TOPIC, payload_json=json.dumps(body))
+    db.add(event)
+    return event
+
+
+def _post(base_url: str, path: str, service_key: str, timeout: float, body: dict) -> httpx.Response:
     return httpx.post(
-        settings.moderation_base_url.rstrip("/") + MODERATION_EVENTS_PATH,
+        base_url.rstrip("/") + path,
         json=body,
-        headers={"X-Service-Key": settings.moderation_service_key},
-        timeout=settings.moderation_timeout_seconds,
+        headers={"X-Service-Key": service_key},
+        timeout=timeout,
     )
 
 
-def dispatch_pending_moderation_events(db: Session) -> int:
-    """Delivers pending events in creation order; stops at the first failure to keep per-product ordering.
+def _dispatch(db: Session, topic: str, base_url: str, path: str, service_key: str, timeout: float) -> int:
+    """Delivers pending events in creation order; stops at the first failure to keep ordering.
 
     202 (accepted) and 409 (duplicate idempotency_key) both count as delivered. Failed events stay
     pending and are retried with the same idempotency_key on the next dispatch.
     """
-    if not settings.moderation_base_url:
+    if not base_url:
         return 0
     pending = db.scalars(
         select(OutboxEvent)
-        .where(OutboxEvent.topic == MODERATION_TOPIC, OutboxEvent.delivered_at.is_(None))
+        .where(OutboxEvent.topic == topic, OutboxEvent.delivered_at.is_(None))
         .order_by(OutboxEvent.created_at, OutboxEvent.id)
     ).all()
     delivered = 0
     for event in pending:
         event.attempts += 1
         try:
-            response = _post(json.loads(event.payload_json))
+            response = _post(base_url, path, service_key, timeout, json.loads(event.payload_json))
         except httpx.HTTPError as exc:
             event.last_error = f"{type(exc).__name__}: {exc}"
             break
@@ -117,9 +136,39 @@ def dispatch_pending_moderation_events(db: Session) -> int:
     return delivered
 
 
+def dispatch_pending_moderation_events(db: Session) -> int:
+    return _dispatch(
+        db,
+        MODERATION_TOPIC,
+        settings.moderation_base_url,
+        MODERATION_EVENTS_PATH,
+        settings.moderation_service_key,
+        settings.moderation_timeout_seconds,
+    )
+
+
+def dispatch_pending_b2c_events(db: Session) -> int:
+    return _dispatch(
+        db,
+        B2C_TOPIC,
+        settings.b2c_base_url,
+        B2C_EVENTS_PATH,
+        settings.b2c_service_key,
+        settings.b2c_timeout_seconds,
+    )
+
+
 def safe_dispatch_pending_moderation_events(db: Session) -> None:
     try:
         dispatch_pending_moderation_events(db)
     except Exception:  # noqa: BLE001 - delivery must never fail the seller's request
         logger.exception("moderation outbox dispatch failed")
+        db.rollback()
+
+
+def safe_dispatch_pending_b2c_events(db: Session) -> None:
+    try:
+        dispatch_pending_b2c_events(db)
+    except Exception:  # noqa: BLE001 - delivery must never fail the inventory request
+        logger.exception("b2c outbox dispatch failed")
         db.rollback()
