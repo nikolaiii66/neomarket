@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -9,6 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.auth import create_access_token
+from app.config import settings
 from app.db import Base, get_db
 from app.main import app
 from app.models import Category
@@ -81,3 +83,18 @@ def b2c_headers() -> dict[str, str]:
 @pytest.fixture()
 def moderation_headers() -> dict[str, str]:
     return {"X-Service-Key": "moderation-service-key"}
+
+
+@pytest.fixture(autouse=True)
+def moderation_calls(monkeypatch):
+    """Fake Moderation endpoint: records every outbound POST /api/v1/b2b/events."""
+    calls: list[dict] = []
+    monkeypatch.setattr(settings, "moderation_base_url", "http://moderation.test")
+    monkeypatch.setattr(settings, "moderation_service_key", "test-moderation-key")
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        calls.append({"url": url, "json": json, "headers": headers})
+        return httpx.Response(202, json={"status": "accepted"})
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    return calls

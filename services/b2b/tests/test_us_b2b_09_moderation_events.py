@@ -85,7 +85,7 @@ def test_hard_blocked_product_rejects_seller_edits(
         headers=auth_headers,
         json={
             "product_id": product["id"],
-            "title": "Another",
+            "name": "Another",
             "price": 1,
             "images": [{"url": "/s3/x.jpg", "ordering": 0}],
         },

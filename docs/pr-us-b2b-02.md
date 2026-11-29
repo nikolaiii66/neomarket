@@ -2,8 +2,9 @@
 
 Реализация канон-flow `add-sku` (`POST /api/v1/skus`):
 
-- первый SKU: товар `CREATED` → `ON_MODERATION`, в outbox событие `CREATED` с `idempotency_key` и `X-Service-Key`
-- второй и последующие SKU: статус не меняется, событие не отправляется
+- первый SKU: товар `CREATED` → `ON_MODERATION`, в outbox событие `PRODUCT_CREATED`, которое реально отправляется в Moderation
+- SKU к товару `MODERATED`/`BLOCKED`: товар возвращается в `ON_MODERATION` и уходит `PRODUCT_EDITED` (blocking data сбрасываются)
+- SKU к товару, уже находящемуся в `ON_MODERATION` (в т.ч. второй SKU): статус не меняется, событие не отправляется
 - `HARD_BLOCKED` → `403`
 - пустые/отсутствующие `images` → `400 INVALID_REQUEST`
 
@@ -15,13 +16,9 @@
 - `add_sku_to_hard_blocked_returns_403`
 - `missing_image_returns_400`
 
-GHA: workflow `b2b-tests`. Локальный pytest:
+Схема SKU по `b2b/openapi.yaml`: `SKUCreate.name` (не `title`), `cost_price: null`, `discount`, `article`; `SKUResponse` с `name`, `discount`, `active_quantity`, `article`, `created_at`, `updated_at`, `id` характеристик.
 
-```
-$ cd services/b2b && python3 -m pytest -q tests/test_us_b2b_02_create_sku.py
-.....                                                                    [100%]
-5 passed
-```
+GHA: workflow `b2b-tests`. Локально: `cd services/b2b && python3 -m pytest -q` → 47 passed.
 
 ### ADR — доставка CREATED в Moderation
 
@@ -31,16 +28,21 @@ $ cd services/b2b && python3 -m pytest -q tests/test_us_b2b_02_create_sku.py
 
 Подробнее: `docs/adr-us-b2b-02-moderation-event.md`.
 
-### Формат события (fallback без US-MOD-01 protocols PR)
+### Формат события (обновлено по фидбеку ментора)
+
+Событие соответствует `IncomingB2BEvent` из `moderation/openapi.yaml` и доставляется `POST {MODERATION_BASE_URL}/api/v1/b2b/events` с заголовком `X-Service-Key`:
 
 ```json
 {
-  "event_type": "CREATED",
-  "product_id": "<uuid>",
-  "seller_id": "<uuid>",
+  "event_type": "PRODUCT_CREATED",
   "idempotency_key": "<uuid>",
-  "headers": { "X-Service-Key": "b2b-service-key" }
+  "occurred_at": "<date-time>",
+  "payload": {
+    "product_id": "<uuid>", "seller_id": "<uuid>", "category_id": "<uuid>",
+    "queue_priority": 3,
+    "json_after": { "title": "...", "skus": [ ... ] }
+  }
 }
 ```
 
-При появлении канона в `neomarket-protocols` — синхронизируем через PR.
+`PRODUCT_EDITED` дополнительно содержит `payload.json_before`. Outbox хранит тело события; после коммита relay (`app/outbox.py`) доставляет его, `202`/`409` считаются доставкой, при сбое событие остаётся pending и повторяется с тем же `idempotency_key`.
