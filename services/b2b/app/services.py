@@ -187,11 +187,28 @@ def update_product_for_seller(
     product = get_product_for_seller(db, seller_id, product_id)
     if product.status == "HARD_BLOCKED":
         raise _err(403, "hard_blocked", "Product is hard-blocked")
+    changed = (title is not None and title != product.title) or (
+        description is not None and description != product.description
+    )
+    # A product that Moderation already knows (SKU added: ON_MODERATION/MODERATED/BLOCKED) is re-moderated when
+    # the seller changes its content; CREATED products have no moderation ticket yet.
+    in_moderation_flow = product.status in {"ON_MODERATION", "MODERATED", "BLOCKED"}
+    json_before = moderation_snapshot(product) if changed and in_moderation_flow else None
     if title is not None:
         product.title = title
     if description is not None:
         product.description = description
+    emit = changed and in_moderation_flow
+    if emit:
+        product.status = "ON_MODERATION"
+        product.blocking_reason_id = None
+        product.moderator_comment = None
+        product.field_reports.clear()
+        db.flush()
+        enqueue_moderation_event(db, "PRODUCT_EDITED", product, json_before=json_before)
     db.commit()
+    if emit:
+        safe_dispatch_pending_moderation_events(db)
     return _load_product(db, product.id)  # type: ignore[return-value]
 
 

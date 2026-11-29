@@ -51,9 +51,14 @@ def _require_card(card: ModerationCard | None) -> ModerationCard:
     return card
 
 
-def _assert_decision_preconditions(card: ModerationCard, moderator_id: str) -> None:
+def _assert_decision_preconditions(card: ModerationCard, moderator_id: str, *, approve: bool = False) -> None:
+    """Status codes: a card of another moderator is 403; a card in the wrong state is 409.
+
+    Approving a HARD_BLOCKED card is a state conflict (409, code HARD_BLOCKED) on both approve routes;
+    block/decline keep the 403 that US-MOD-05 defines for any modification of a hard-blocked product.
+    """
     if card.status == ModerationCard.Status.HARD_BLOCKED:
-        raise _http_error(403, "HARD_BLOCKED", "Product is permanently blocked")
+        raise _http_error(409 if approve else 403, "HARD_BLOCKED", "Product is permanently blocked")
     if card.status != ModerationCard.Status.IN_REVIEW:
         raise _http_error(409, "INVALID_STATUS", "Product is not in review status")
     if card.assigned_moderator_id != moderator_id:
@@ -98,9 +103,9 @@ def b2b_field_reports(field_reports: list[dict]) -> list[dict]:
 
 
 def deliver_moderation_event(event: OutgoingModerationEvent, payload: dict) -> None:
-    """POST decision to B2B; used by tests via monkeypatch."""
+    """POST decision to B2B; used by tests via monkeypatch. Raises when B2B is not configured."""
     if not settings.b2b_base_url:
-        return
+        raise RuntimeError("B2B_BASE_URL is not configured")
     url = f"{settings.b2b_base_url.rstrip('/')}/api/v1/moderation/events"
     response = httpx.post(
         url,
@@ -135,9 +140,8 @@ def send_moderation_event(db: Session, card: ModerationCard, payload: dict, even
         db.rollback()
         raise _http_error(500, "B2B_EVENT_FAILED", "Could not deliver moderation decision to B2B") from None
 
-    if settings.b2b_base_url:
-        event.delivered = True
-        event.delivered_at = _now()
+    event.delivered = True
+    event.delivered_at = _now()
     db.commit()
     db.refresh(event)
     db.refresh(card)
@@ -156,7 +160,7 @@ def approve_card(
     card = _require_card(
         get_card_by_id(db, ticket_id) if ticket_id else get_card_by_product(db, product_id or "")
     )
-    _assert_decision_preconditions(card, moderator_id)
+    _assert_decision_preconditions(card, moderator_id, approve=True)
     if not has_skus(card.json_after or {}):
         raise _http_error(409, "NO_SKUS", "Product has no SKUs, cannot approve")
 

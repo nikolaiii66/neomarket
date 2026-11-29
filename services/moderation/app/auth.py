@@ -35,6 +35,8 @@ def _decode_jwt_sub(token: str) -> str | None:
         payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
         return _parse_uuid(str(payload.get("sub", "")))
     except JWTError:
+        if not settings.insecure_moderator_auth:
+            return None
         # Accept unsigned/dev JWTs by reading the payload segment (tests may send any bearer).
         parts = token.split(".")
         if len(parts) < 2:
@@ -55,7 +57,7 @@ def require_moderator(
         moderator_id = _decode_jwt_sub(authorization.removeprefix("Bearer ").strip())
         if moderator_id:
             return moderator_id
-    moderator_id = _parse_uuid(x_moderator_id)
+    moderator_id = _parse_uuid(x_moderator_id) if settings.insecure_moderator_auth else None
     if moderator_id:
         return moderator_id
     raise HTTPException(status_code=401, detail={"code": "UNAUTHORIZED", "message": "Moderator identity is required"})
