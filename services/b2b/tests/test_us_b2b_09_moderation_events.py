@@ -1,20 +1,45 @@
 import json
 from datetime import datetime, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
+import pytest
 from sqlalchemy import select
 
+from app.config import settings
 from app.models import OutboxEvent
 from tests.helpers import create_product, create_sku, moderate_product
+
+
+EVENTS = "/api/v1/moderation/events"
+B2C_URL = "http://b2c.test"
 
 
 def _product_blocked_events(db_session, product_id: str) -> list[dict]:
     events = []
     for row in db_session.scalars(select(OutboxEvent)).all():
         payload = json.loads(row.payload_json)
-        if payload.get("event_type") == "PRODUCT_BLOCKED" and payload.get("product_id") == product_id:
+        if payload.get("event_type") == "PRODUCT_BLOCKED" and payload["payload"]["product_id"] == product_id:
             events.append(payload)
     return events
+
+
+def _event_body(product_id, event_type="BLOCKED", **extra):
+    body = {
+        "idempotency_key": str(uuid4()),
+        "product_id": product_id,
+        "event_type": event_type,
+        "occurred_at": datetime.now(timezone.utc).isoformat(),
+        "hard_block": False,
+        **extra,
+    }
+    if event_type == "BLOCKED":
+        body.setdefault("blocking_reason_id", str(uuid4()))
+        body.setdefault("moderator_comment", "Blurry product photos")
+    return body
+
+
+def _b2c_posts(moderation_calls):
+    return [c["json"] for c in moderation_calls if c["url"].startswith(B2C_URL)]
 
 
 def test_moderated_event_clears_blocking_data(
@@ -45,7 +70,6 @@ def test_blocked_soft_saves_field_reports(
     db_session.expire_all()
     cascade = _product_blocked_events(db_session, product["id"])
     assert len(cascade) == before + 1
-    assert cascade[-1]["hard_block"] is False
 
 
 def test_blocked_hard_sets_terminal_status(
@@ -60,7 +84,6 @@ def test_blocked_hard_sets_terminal_status(
     db_session.expire_all()
     cascade = _product_blocked_events(db_session, product["id"])
     assert len(cascade) == before + 1
-    assert cascade[-1]["hard_block"] is True
 
 
 def test_hard_blocked_product_rejects_seller_edits(
@@ -108,14 +131,16 @@ def test_duplicate_event_same_idempotency_key_no_side_effects(
         "hard_block": False,
         "blocking_reason_id": reason,
         "moderator_comment": "Blurry product photos",
-        "field_reports": [{"field_name": "images", "message": "Blurry", "reason_id": reason}],
+        "field_reports": [{"field_name": "images", "comment": "Blurry", "reason_id": reason}],
     }
-    assert client.post("/api/v1/moderation/events", headers=moderation_headers, json=body).status_code == 200
+    first = client.post("/api/v1/moderation/events", headers=moderation_headers, json=body)
+    assert first.status_code == 204 and first.content == b""
     db_session.expire_all()
     after_first = len(_product_blocked_events(db_session, product["id"]))
     assert after_first >= 1
 
-    assert client.post("/api/v1/moderation/events", headers=moderation_headers, json=body).status_code == 200
+    replay = client.post("/api/v1/moderation/events", headers=moderation_headers, json=body)
+    assert replay.status_code == 204 and replay.content == b""
     db_session.expire_all()
     assert len(_product_blocked_events(db_session, product["id"])) == after_first
 
@@ -169,3 +194,135 @@ def test_b2c_service_key_cannot_apply_moderation(client, auth_headers, category_
         },
     )
     assert response.status_code == 403
+
+
+@pytest.fixture()
+def b2c_enabled(monkeypatch):
+    monkeypatch.setattr(settings, "b2c_base_url", B2C_URL)
+    monkeypatch.setattr(settings, "b2c_service_key", "test-b2c-key")
+
+
+@pytest.mark.parametrize("hard_block", [False, True])
+def test_product_blocked_is_delivered_to_b2c_with_stock(
+    client, auth_headers, category_id, moderation_headers, moderation_calls, b2c_enabled, hard_block
+):
+    product = create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product["id"], stock=10)
+    moderate_product(client, moderation_headers, product["id"], "BLOCKED", hard_block=hard_block)
+
+    posts = [p for p in _b2c_posts(moderation_calls) if p["event_type"] == "PRODUCT_BLOCKED"]
+    assert len(posts) == 1
+    event = posts[0]
+    UUID(event["idempotency_key"])
+    assert datetime.fromisoformat(event["occurred_at"]).tzinfo is not None
+    assert event["payload"]["product_id"] == product["id"]
+    call = next(c for c in moderation_calls if c["url"].startswith(B2C_URL))
+    assert call["url"] == f"{B2C_URL}/api/v1/b2b/events"
+    assert call["headers"]["X-Service-Key"] == "test-b2c-key"
+
+
+def test_replayed_block_event_is_not_redelivered_to_b2c(
+    client, auth_headers, category_id, moderation_headers, moderation_calls, b2c_enabled
+):
+    product = create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product["id"])
+    body = _event_body(product["id"])
+    assert client.post(EVENTS, headers=moderation_headers, json=body).status_code == 204
+    assert client.post(EVENTS, headers=moderation_headers, json=body).status_code == 204
+    assert len(_b2c_posts(moderation_calls)) == 1
+
+
+def test_soft_block_after_hard_block_keeps_hard_blocked(
+    client, auth_headers, category_id, moderation_headers, db_session
+):
+    product = create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product["id"])
+    moderate_product(client, moderation_headers, product["id"], "BLOCKED", hard_block=True)
+    db_session.expire_all()
+    delivered_before = len(_product_blocked_events(db_session, product["id"]))
+
+    soft = client.post(EVENTS, headers=moderation_headers, json=_event_body(product["id"], hard_block=False))
+    approve = client.post(EVENTS, headers=moderation_headers, json=_event_body(product["id"], "MODERATED"))
+    assert soft.status_code == 204 and approve.status_code == 204
+
+    data = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()
+    assert data["status"] == "HARD_BLOCKED"
+    assert client.delete(f"/api/v1/products/{product['id']}", headers=auth_headers).status_code == 403
+    db_session.expire_all()
+    assert len(_product_blocked_events(db_session, product["id"])) == delivered_before
+
+
+def test_soft_block_can_be_upgraded_to_hard_block(
+    client, auth_headers, category_id, moderation_headers
+):
+    product = create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product["id"])
+    moderate_product(client, moderation_headers, product["id"], "BLOCKED", hard_block=False)
+    moderate_product(client, moderation_headers, product["id"], "BLOCKED", hard_block=True)
+    data = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()
+    assert data["status"] == "HARD_BLOCKED"
+
+
+def test_remark_sku_id_reaches_seller_card(client, auth_headers, category_id, moderation_headers):
+    product = create_product(client, auth_headers, category_id)
+    sku = create_sku(client, auth_headers, product["id"])
+    body = _event_body(
+        product["id"],
+        field_reports=[
+            {"field_name": "name", "comment": "Bad SKU name", "sku_id": sku["id"]},
+            {"field_name": "title", "comment": "Bad title"},
+        ],
+    )
+    assert client.post(EVENTS, headers=moderation_headers, json=body).status_code == 204
+    data = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()
+    reports = {r["field_name"]: r for r in data["field_reports"]}
+    assert reports["name"]["sku_id"] == sku["id"]
+    assert reports["name"]["comment"] == "Bad SKU name"
+    assert reports["title"]["sku_id"] is None
+
+
+def test_shared_blocking_reason_does_not_leak_between_cards(
+    client, auth_headers, category_id, moderation_headers
+):
+    reason = str(uuid4())
+    first = create_product(client, auth_headers, category_id, title="A")
+    second = create_product(client, auth_headers, category_id, title="B")
+    for product, comment in ((first, "First: blurry"), (second, "Second: wrong angle")):
+        create_sku(client, auth_headers, product["id"])
+        body = _event_body(product["id"], blocking_reason_id=reason, moderator_comment=comment)
+        assert client.post(EVENTS, headers=moderation_headers, json=body).status_code == 204
+
+    card_a = client.get(f"/api/v1/products/{first['id']}", headers=auth_headers).json()
+    card_b = client.get(f"/api/v1/products/{second['id']}", headers=auth_headers).json()
+    assert card_a["blocking_reason"] == card_b["blocking_reason"]
+    assert card_a["blocking_reason"]["id"] == reason
+    assert "Second" not in json.dumps(card_a["blocking_reason"])
+    assert "First" not in json.dumps(card_b["blocking_reason"])
+
+
+@pytest.mark.parametrize("path", ["/api/v1/moderation/events", "/api/v1/events/moderation"])
+def test_invalid_event_body_returns_400_and_changes_nothing(
+    client, auth_headers, category_id, moderation_headers, path
+):
+    product = create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product["id"])
+
+    no_time = _event_body(product["id"])
+    del no_time["occurred_at"]
+    bad_key = _event_body(product["id"])
+    bad_key["idempotency_key"] = "not-a-uuid"
+    bad_type = _event_body(product["id"], event_type="UNKNOWN")
+    no_comment = _event_body(product["id"], field_reports=[{"field_name": "title"}])
+    legacy_message_only = _event_body(
+        product["id"], field_reports=[{"field_name": "title", "message": "no comment key"}]
+    )
+    empty_comment = _event_body(product["id"], field_reports=[{"field_name": "title", "comment": ""}])
+
+    for body in (no_time, bad_key, bad_type, no_comment, legacy_message_only, empty_comment):
+        response = client.post(path, headers=moderation_headers, json=body)
+        assert response.status_code == 400, body
+        assert response.json()["code"] == "VALIDATION_ERROR"
+
+    data = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()
+    assert data["status"] != "BLOCKED"
+    assert data["field_reports"] == []

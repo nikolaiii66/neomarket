@@ -38,6 +38,7 @@ from app.schemas import (
 )
 from app.outbox import (
     enqueue_moderation_event,
+    enqueue_product_blocked,
     enqueue_sku_out_of_stock,
     moderation_snapshot,
     safe_dispatch_pending_b2c_events,
@@ -606,9 +607,9 @@ def apply_moderation_event(db: Session, payload: ModerationEventRequest) -> dict
         product = _load_product(db, str(payload.product_id))
         if not product:
             raise _err(404, "not_found", "Product not found")
-        if product.status == "HARD_BLOCKED" and payload.event_type != "BLOCKED":
-            # ignore edits conceptually; still accept idempotent write
-            return {"status": product.status}, 200
+        if product.status == "HARD_BLOCKED":
+            # Terminal: neither a later approve nor a soft block may change it, and no new events are emitted.
+            return {"status": product.status, "product_id": product.id}, 200
 
         if payload.event_type == "MODERATED":
             product.status = "MODERATED"
@@ -630,32 +631,21 @@ def apply_moderation_event(db: Session, payload: ModerationEventRequest) -> dict
             product.moderator_comment = payload.moderator_comment
             product.field_reports.clear()
             for fr in payload.field_reports or []:
-                text = fr.message or fr.comment or ""
                 product.field_reports.append(
                     FieldReport(
                         field_name=fr.field_name,
-                        message=text,
+                        message=fr.comment,
                         reason_id=str(fr.reason_id) if fr.reason_id else None,
                         sku_id=str(fr.sku_id) if fr.sku_id else None,
                     )
                 )
-            # Canon: cascade PRODUCT_BLOCKED to B2C on soft and hard block.
-            db.add(
-                OutboxEvent(
-                    topic="b2c",
-                    payload_json=json.dumps(
-                        {
-                            "event_type": "PRODUCT_BLOCKED",
-                            "product_id": product.id,
-                            "hard_block": bool(payload.hard_block),
-                        }
-                    ),
-                )
-            )
+            # Canon: cascade PRODUCT_BLOCKED to B2C on soft and hard block (idempotent per moderation event).
+            enqueue_product_blocked(db, product, payload.moderator_comment)
         db.flush()
         return {"status": product.status, "product_id": product.id}, 200
 
     body, status = _idempotent(db, "moderation_event", str(payload.idempotency_key), req_hash, compute)
+    safe_dispatch_pending_b2c_events(db)
     return body
 
 

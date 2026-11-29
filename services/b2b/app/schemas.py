@@ -84,9 +84,8 @@ class SKUOut(BaseModel):
 
 
 class FieldReportIn(BaseModel):
-    field_name: str
-    message: str | None = None
-    comment: str | None = None
+    field_name: str = Field(min_length=1)
+    comment: str = Field(min_length=1)
     sku_id: UUID | None = None
     reason_id: UUID | None = None
 

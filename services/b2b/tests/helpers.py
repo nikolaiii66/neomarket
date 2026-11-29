@@ -47,8 +47,9 @@ def moderate_product(client, moderation_headers, product_id, event_type="MODERAT
     if event_type == "BLOCKED":
         body["blocking_reason_id"] = reason
         body["field_reports"] = [
-            {"field_name": "images", "message": "Blurry", "reason_id": reason},
+            {"field_name": "images", "comment": "Blurry", "reason_id": reason},
         ]
     response = client.post("/api/v1/moderation/events", headers=moderation_headers, json=body)
-    assert response.status_code == 200
-    return response.json()
+    assert response.status_code == 204
+    assert response.content == b""
+    return body

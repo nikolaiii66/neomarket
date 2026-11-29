@@ -26,6 +26,11 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     errors = exc.errors()
     fields = _field_names(errors)
     path = request.url.path.rstrip("/")
+    if request.method == "POST" and path.endswith(("/moderation/events", "/events/moderation")):
+        return JSONResponse(
+            status_code=400,
+            content={"code": "VALIDATION_ERROR", "message": f"Invalid moderation event: {sorted(fields)}"},
+        )
     # Canon/DoD: product/SKU create field issues → 400 INVALID_REQUEST.
     if request.method == "POST" and path.endswith("/api/v1/products"):
         # Missing/invalid description stays a plain 422 (mentor feedback on US-B2B-01).
