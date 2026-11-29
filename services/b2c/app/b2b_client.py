@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Protocol
 from uuid import NAMESPACE_URL, uuid5
 
@@ -13,14 +13,6 @@ from app.config import settings
 from app.models import Product, SKU
 
 
-@dataclass
-class ReserveFailure:
-    sku_id: str
-    requested: int
-    reason: str
-    available: int | None = None
-
-
 class B2BCatalogApi(Protocol):
     def batch_products(self, product_ids: list[str]) -> list[dict[str, Any]]:
         """Returns ProductPublicResponse cards (b2b/openapi.yaml) for the visible subset of product ids."""
@@ -30,6 +22,16 @@ class B2BCatalogApi(Protocol):
 
     def get_product(self, product_id: str) -> dict[str, Any] | None:
         """GET /api/v1/public/products/{id}: the card, or None when B2B does not show the product (404)."""
+
+    def reserve(self, *, order_id: str, idempotency_key: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        """POST /api/v1/inventory/reserve (all-or-nothing).
+
+        Returns ``{"reserved": True}`` or ``{"reserved": False, "failed_items": [...]}`` when B2B answers 409.
+        Transport errors and unexpected statuses raise 503 B2B_UNAVAILABLE.
+        """
+
+    def unreserve(self, *, order_id: str, items: list[dict[str, Any]]) -> None:
+        """POST /api/v1/inventory/unreserve; raises 503 B2B_UNAVAILABLE on any failure."""
 
 
 class HttpB2BCatalogApi:
@@ -85,6 +87,62 @@ class HttpB2BCatalogApi:
         return response.json()
 
 
+    def _post_inventory(self, path: str, body: dict[str, Any]) -> httpx.Response:
+        try:
+            return httpx.post(
+                settings.b2b_base_url.rstrip("/") + path,
+                json=body,
+                headers={"X-Service-Key": settings.b2b_service_key},
+                timeout=settings.b2b_timeout_seconds,
+            )
+        except httpx.HTTPError as exc:
+            raise _b2b_unavailable() from exc
+
+    def reserve(self, *, order_id: str, idempotency_key: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        response = self._post_inventory(
+            "/api/v1/inventory/reserve",
+            {"idempotency_key": idempotency_key, "order_id": order_id, "items": items},
+        )
+        if response.status_code == 200:
+            return {"reserved": True}
+        if response.status_code in (404, 409):
+            return {"reserved": False, "failed_items": _failed_items(response, items)}
+        raise _b2b_unavailable()
+
+    def unreserve(self, *, order_id: str, items: list[dict[str, Any]]) -> None:
+        response = self._post_inventory("/api/v1/inventory/unreserve", {"order_id": order_id, "items": items})
+        if response.status_code != 200:
+            raise _b2b_unavailable()
+
+
+def _failed_items(response: httpx.Response, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Problem SKUs from a B2B 409 (`details.skus`) or 404 (`details.sku_ids`) body."""
+    try:
+        detail = response.json()
+    except ValueError:
+        raise _b2b_unavailable() from None
+    details = detail.get("details") if isinstance(detail, dict) else None
+    if not isinstance(details, dict):
+        raise _b2b_unavailable()
+    if isinstance(details.get("skus"), list):
+        return [
+            {
+                "sku_id": str(p["sku_id"]),
+                "reason": p.get("reason", "RESERVE_FAILED"),
+                "requested": p.get("requested"),
+                "available": p.get("available"),
+            }
+            for p in details["skus"]
+        ]
+    if isinstance(details.get("sku_ids"), list):
+        requested = {str(i["sku_id"]): i["quantity"] for i in items}
+        return [
+            {"sku_id": str(sid), "reason": "SKU_NOT_FOUND", "requested": requested.get(str(sid)), "available": 0}
+            for sid in details["sku_ids"]
+        ]
+    raise _b2b_unavailable()
+
+
 MAX_BATCH = 100
 LIST_PAGE_SIZE = 100
 
@@ -120,9 +178,6 @@ class B2BClient:
 
     unavailable: bool = False
     catalog_api: B2BCatalogApi | None = None
-    force_reserve_failures: list[ReserveFailure] = field(default_factory=list)
-    force_unreserve_fail: bool = False
-    reservations: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
 
     def raise_if_unavailable(self) -> None:
         if self.unavailable:
@@ -229,107 +284,14 @@ class B2BClient:
             }
         return result
 
-    def get_product(self, db: Session, product_id: str) -> Product | None:
+    def reserve(self, *, order_id: str, idempotency_key: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        """Reserves stock in B2B; the stock of record lives there, never in B2C tables."""
         self.raise_if_unavailable()
-        return db.scalar(
-            select(Product)
-            .where(Product.id == product_id)
-            .options(
-                selectinload(Product.images),
-                selectinload(Product.characteristics),
-                selectinload(Product.category),
-                selectinload(Product.skus).selectinload(SKU.images),
-                selectinload(Product.skus).selectinload(SKU.characteristics),
-            )
-        )
+        return self.catalog().reserve(order_id=order_id, idempotency_key=idempotency_key, items=items)
 
-    def reserve(
-        self,
-        db: Session,
-        *,
-        order_id: str,
-        idempotency_key: str,
-        items: list[dict[str, Any]],
-    ) -> dict[str, Any]:
+    def unreserve(self, *, order_id: str, items: list[dict[str, Any]]) -> None:
         self.raise_if_unavailable()
-        if self.force_reserve_failures:
-            return {
-                "reserved": False,
-                "failed_items": [
-                    {
-                        "sku_id": f.sku_id,
-                        "requested": f.requested,
-                        "reason": f.reason,
-                        **({"available": f.available} if f.available is not None else {}),
-                    }
-                    for f in self.force_reserve_failures
-                ],
-            }
-
-        failed: list[dict[str, Any]] = []
-        loaded: list[tuple[SKU, int]] = []
-        for item in items:
-            sku_id = str(item["sku_id"])
-            qty = int(item["quantity"])
-            sku = db.get(SKU, sku_id)
-            if not sku or sku.deleted:
-                failed.append({"sku_id": sku_id, "requested": qty, "reason": "SKU_NOT_FOUND", "available": 0})
-                continue
-            product = db.get(Product, sku.product_id)
-            if not product or product.deleted:
-                failed.append({"sku_id": sku_id, "requested": qty, "reason": "PRODUCT_DELETED", "available": 0})
-                continue
-            if product.status in {"BLOCKED", "HARD_BLOCKED"}:
-                failed.append({"sku_id": sku_id, "requested": qty, "reason": "PRODUCT_BLOCKED", "available": 0})
-                continue
-            if sku.active_quantity < qty:
-                reason = "OUT_OF_STOCK" if sku.active_quantity <= 0 else "INSUFFICIENT_STOCK"
-                failed.append(
-                    {
-                        "sku_id": sku_id,
-                        "requested": qty,
-                        "reason": reason,
-                        "available": sku.active_quantity,
-                    }
-                )
-                continue
-            loaded.append((sku, qty))
-
-        if failed:
-            return {"reserved": False, "failed_items": failed}
-
-        reserved_items = []
-        for sku, qty in loaded:
-            sku.active_quantity -= qty
-            sku.reserved_quantity += qty
-            reserved_items.append(
-                {
-                    "sku_id": sku.id,
-                    "reserved_quantity": qty,
-                    "remaining_stock": sku.active_quantity,
-                }
-            )
-        db.flush()
-        self.reservations[order_id] = [{"sku_id": s.id, "quantity": q} for s, q in loaded]
-        return {"reserved": True, "items": reserved_items, "idempotency_key": idempotency_key}
-
-    def unreserve(self, db: Session, *, order_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
-        self.raise_if_unavailable()
-        if self.force_unreserve_fail:
-            raise HTTPException(
-                status_code=503,
-                detail={"code": "B2B_UNAVAILABLE", "message": "Unreserve failed"},
-            )
-        for item in items:
-            sku = db.get(SKU, str(item["sku_id"]))
-            if not sku:
-                continue
-            qty = int(item["quantity"])
-            sku.reserved_quantity = max(0, sku.reserved_quantity - qty)
-            sku.active_quantity += qty
-        db.flush()
-        self.reservations.pop(order_id, None)
-        return {"unreserved": True, "order_id": order_id}
+        self.catalog().unreserve(order_id=order_id, items=items)
 
 
 _default_client = B2BClient()

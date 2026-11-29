@@ -5,12 +5,13 @@ import json
 import logging
 from datetime import datetime, timezone
 from typing import Any
-from uuid import uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 logger = logging.getLogger(__name__)
 
 from fastapi import HTTPException
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.auth import ACCESS_TOKEN_TTL_SECONDS, create_access_token, create_refresh_token, verify_password
@@ -96,8 +97,10 @@ def _build_cart_response(
     items: list[CartItem],
     *,
     cart_id: str | None = None,
+    enrichment: dict[str, dict] | None = None,
 ) -> dict:
-    enrichment = b2b.enrich_skus(db, [i.sku_id for i in items])
+    if enrichment is None:
+        enrichment = b2b.enrich_skus(db, [i.sku_id for i in items])
     out_items = []
     subtotal = 0
     items_count = 0
@@ -261,11 +264,21 @@ def delete_cart_item(
     return get_cart(db, b2b, user_id, session_id)
 
 
-def validate_cart(db: Session, b2b: B2BClient, user_id: str | None, session_id: str | None) -> dict:
+def validate_cart(
+    db: Session,
+    b2b: B2BClient,
+    user_id: str | None,
+    session_id: str | None,
+    *,
+    items: list[CartItem] | None = None,
+    enrichment: dict[str, dict] | None = None,
+) -> dict:
     user_id, session_id = resolve_cart_identity(user_id, session_id)
-    items = list(db.scalars(_cart_query(user_id, session_id)).all())
-    cart = _build_cart_response(db, b2b, items, cart_id=user_id or session_id)
-    enrichment = b2b.enrich_skus(db, [i.sku_id for i in items])
+    if items is None:
+        items = list(db.scalars(_cart_query(user_id, session_id)).all())
+    if enrichment is None:
+        enrichment = b2b.enrich_skus(db, [i.sku_id for i in items])
+    cart = _build_cart_response(db, b2b, items, cart_id=user_id or session_id, enrichment=enrichment)
     issues: list[dict] = []
     for item in items:
         data = enrichment.get(item.sku_id)
@@ -352,6 +365,110 @@ def _request_hash(payload: dict) -> str:
     ).hexdigest()
 
 
+def _order_id_for(buyer_id: str, idempotency_key: str) -> str:
+    """Stable order id per (buyer, key): concurrent retries reserve in B2B with an identical request."""
+    return str(uuid5(NAMESPACE_URL, f"neomarket:order:{buyer_id}:{idempotency_key}"))
+
+
+def _b2b_idempotency_key(idempotency_key: str, order_id: str) -> str:
+    try:
+        return str(UUID(idempotency_key))
+    except ValueError:
+        return str(uuid5(NAMESPACE_URL, f"neomarket:reserve:{order_id}:{idempotency_key}"))
+
+
+def _load_order(db: Session, order_id: str) -> Order | None:
+    return db.scalar(
+        select(Order)
+        .where(Order.id == order_id)
+        .options(
+            selectinload(Order.items),
+            selectinload(Order.address),
+            selectinload(Order.payment_method),
+        )
+    )
+
+
+def _replay_existing(db: Session, existing: Order, buyer_id: str, req_hash: str) -> tuple[dict, int]:
+    """Idempotent replay: only the buyer who created the order may get it back."""
+    if existing.buyer_id != buyer_id:
+        raise _err(409, "IDEMPOTENCY_CONFLICT", "Idempotency key already used")
+    if existing.idempotency_request_hash and existing.idempotency_request_hash != req_hash:
+        raise _err(409, "IDEMPOTENCY_CONFLICT", "Idempotency key already used with different body")
+    return serialize_order(_load_order(db, existing.id)), 201  # type: ignore[arg-type]
+
+
+def _snapshot_mismatches(snapshot: list[dict], cart_items: list[CartItem], enrichment: dict[str, dict]) -> list[dict]:
+    """Compares the client's items_snapshot with the cart as B2B prices it right now."""
+    expected: dict[str, dict] = {}
+    for line in snapshot:
+        entry = expected.setdefault(str(line["sku_id"]), {"quantity": 0, "prices": set()})
+        entry["quantity"] += int(line["quantity"])
+        entry["prices"].add(int(line["unit_price"]))
+    current: dict[str, dict] = {}
+    for item in cart_items:
+        data = enrichment.get(item.sku_id)
+        price = int(data["price"]) if data and data.get("live") else item.unit_price_at_add
+        entry = current.setdefault(item.sku_id, {"quantity": 0, "unit_price": price})
+        entry["quantity"] += item.quantity
+    mismatches = []
+    for sku_id in sorted(expected.keys() | current.keys()):
+        want, have = expected.get(sku_id), current.get(sku_id)
+        if want is None or have is None:
+            same = False
+        else:
+            same = want["quantity"] == have["quantity"] and want["prices"] == {have["unit_price"]}
+        if not same:
+            mismatches.append(
+                {
+                    "sku_id": sku_id,
+                    "snapshot": None
+                    if want is None
+                    else {"quantity": want["quantity"], "unit_price": sorted(want["prices"])[0]},
+                    "current": None if have is None else dict(have),
+                }
+            )
+    return mismatches
+
+
+def _snapshot_mismatch_error(validation: dict, mismatches: list[dict]) -> HTTPException:
+    """422 in the published CartValidationResponse shape (+ code/message/details for the mismatch)."""
+    issues = list(validation["issues"])
+    for m in mismatches:
+        snap, cur = m["snapshot"], m["current"]
+        if snap and cur and snap["unit_price"] != cur["unit_price"]:
+            issues.append(
+                {
+                    "sku_id": m["sku_id"],
+                    "type": "PRICE_CHANGED",
+                    "message": "Price differs from items_snapshot",
+                    "old_value": snap["unit_price"],
+                    "new_value": cur["unit_price"],
+                }
+            )
+        if snap and cur and cur["quantity"] < snap["quantity"]:
+            issues.append(
+                {
+                    "sku_id": m["sku_id"],
+                    "type": "QUANTITY_REDUCED",
+                    "message": "Cart quantity is lower than in items_snapshot",
+                    "old_value": snap["quantity"],
+                    "new_value": cur["quantity"],
+                }
+            )
+    return HTTPException(
+        status_code=422,
+        detail={
+            "is_valid": False,
+            "cart": validation["cart"],
+            "issues": issues,
+            "code": "CART_SNAPSHOT_MISMATCH",
+            "message": "items_snapshot does not match the current cart",
+            "details": {"mismatches": mismatches},
+        },
+    )
+
+
 def create_order(
     db: Session,
     b2b: B2BClient,
@@ -359,21 +476,10 @@ def create_order(
     payload: dict,
     idempotency_key: str,
 ) -> tuple[dict, int]:
-    existing = db.scalar(select(Order).where(Order.idempotency_key == idempotency_key))
     req_hash = _request_hash(payload)
+    existing = db.scalar(select(Order).where(Order.idempotency_key == idempotency_key))
     if existing:
-        if existing.idempotency_request_hash and existing.idempotency_request_hash != req_hash:
-            raise _err(409, "IDEMPOTENCY_CONFLICT", "Idempotency key already used with different body")
-        order = db.scalar(
-            select(Order)
-            .where(Order.id == existing.id)
-            .options(
-                selectinload(Order.items),
-                selectinload(Order.address),
-                selectinload(Order.payment_method),
-            )
-        )
-        return serialize_order(order), 201  # type: ignore[arg-type]
+        return _replay_existing(db, existing, buyer_id, req_hash)
 
     address = db.scalar(select(Address).where(Address.id == str(payload["address_id"]), Address.buyer_id == buyer_id))
     if not address:
@@ -391,26 +497,35 @@ def create_order(
     if not cart_items:
         raise _err(400, "INVALID_REQUEST", "Cart is empty")
 
-    validation = validate_cart(db, b2b, buyer_id, None)
-    if not validation["is_valid"]:
-        raise HTTPException(status_code=422, detail=validation)
-
-    # enrich_skus / reserve call raise_if_unavailable → 503 when B2B is down.
+    # One B2B read feeds validation, the snapshot check and the order prices, so they cannot disagree.
     enrichment = b2b.enrich_skus(db, [i.sku_id for i in cart_items])
-    reserve_items = [{"sku_id": i.sku_id, "quantity": i.quantity} for i in cart_items]
-    order_id = str(uuid4())
+    validation = validate_cart(db, b2b, buyer_id, None, items=cart_items, enrichment=enrichment)
+    if not validation["is_valid"] or any(
+        not _live_sellable(enrichment.get(i.sku_id)) for i in cart_items
+    ):
+        raise HTTPException(status_code=422, detail=validation)
+    snapshot = payload.get("items_snapshot")
+    if snapshot is not None:
+        mismatches = _snapshot_mismatches(snapshot, cart_items, enrichment)
+        if mismatches:
+            raise _snapshot_mismatch_error(validation, mismatches)
+
+    order_id = _order_id_for(buyer_id, idempotency_key)
+    totals: dict[str, int] = {}
+    for item in cart_items:
+        totals[item.sku_id] = totals.get(item.sku_id, 0) + item.quantity
+    reserve_items = [{"sku_id": sku_id, "quantity": qty} for sku_id, qty in totals.items()]
     reserve_result = b2b.reserve(
-        db,
         order_id=order_id,
-        idempotency_key=idempotency_key,
+        idempotency_key=_b2b_idempotency_key(idempotency_key, order_id),
         items=reserve_items,
     )
     if not reserve_result.get("reserved"):
         raise _err(
             409,
             "RESERVE_FAILED",
-            "Partial reserve failed",
-            details=reserve_result.get("failed_items", []),
+            "Could not reserve stock for the order",
+            details={"failed_items": reserve_result.get("failed_items", [])},
         )
 
     now = datetime.now(timezone.utc)
@@ -454,17 +569,28 @@ def create_order(
     order.subtotal = subtotal
     order.total = subtotal
     db.add(order)
-    db.commit()
-    order = db.scalar(
-        select(Order)
-        .where(Order.id == order.id)
-        .options(
-            selectinload(Order.items),
-            selectinload(Order.address),
-            selectinload(Order.payment_method),
-        )
-    )
-    return serialize_order(order), 201  # type: ignore[arg-type]
+    try:
+        db.commit()
+    except IntegrityError:
+        # A concurrent request with the same key won the unique constraint: hand back its order.
+        db.rollback()
+        winner = db.scalar(select(Order).where(Order.idempotency_key == idempotency_key))
+        if winner is None:
+            _release_reservation(b2b, order_id, reserve_items)
+            raise
+        return _replay_existing(db, winner, buyer_id, req_hash)
+    except Exception:
+        db.rollback()
+        _release_reservation(b2b, order_id, reserve_items)
+        raise
+    return serialize_order(_load_order(db, order_id)), 201  # type: ignore[arg-type]
+
+
+def _release_reservation(b2b: B2BClient, order_id: str, items: list[dict]) -> None:
+    try:
+        b2b.unreserve(order_id=order_id, items=items)
+    except HTTPException:
+        logger.error("could not release B2B reservation for failed order %s", order_id)
 
 
 # US-ORD-03 DoD: buyer cancel allowed only from CREATED/PAID (ASSEMBLING → 409).
@@ -501,7 +627,7 @@ def cancel_order(
 
     items = [{"sku_id": i.sku_id, "quantity": i.quantity} for i in order.items]
     try:
-        b2b.unreserve(db, order_id=order.id, items=items)
+        b2b.unreserve(order_id=order.id, items=items)
         order.status = "CANCELLED"
     except HTTPException as exc:
         # Accept cancel intent; scaffold async retry later (log + CANCEL_PENDING).
