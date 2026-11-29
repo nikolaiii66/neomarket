@@ -13,9 +13,11 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from app.auth import ACCESS_TOKEN_TTL_SECONDS, create_access_token, create_refresh_token, verify_password
 from app.b2b_client import B2BClient
 from app.models import (
     Address,
+    Buyer,
     CartItem,
     Category,
     CategoryFilter,
@@ -225,20 +227,31 @@ def _cart_query(user_id: str | None, session_id: str | None):
     return q.where(CartItem.session_id == session_id)
 
 
+BLOCKED_STATUSES = {"BLOCKED", "HARD_BLOCKED"}
+
+
 def _unavailable_reason(data: dict | None, quantity: int) -> str | None:
     """Compute why a cart line cannot be checked out. Never stored in DB."""
     if not data:
         return "PRODUCT_DELETED"
-    if data.get("product_deleted"):
+    if data.get("product_deleted") or data.get("sku_missing"):
         return "PRODUCT_DELETED"
-    if data.get("product_status") in {"BLOCKED", "HARD_BLOCKED"}:
+    status = data.get("product_status")
+    if status in BLOCKED_STATUSES:
         return "PRODUCT_BLOCKED"
-    available_qty = int(data.get("active_quantity") or 0)
-    if available_qty <= 0:
+    if status != "MODERATED":
+        return "PRODUCT_ON_MODERATION"
+    if not data.get("live"):
+        # MODERATED but not returned by the B2B storefront: nothing left to buy.
         return "OUT_OF_STOCK"
-    if available_qty < quantity:
+    available_qty = int(data.get("active_quantity") or 0)
+    if available_qty <= 0 or available_qty < quantity:
         return "OUT_OF_STOCK"
     return None
+
+
+def _live_sellable(data: dict | None) -> bool:
+    return bool(data and data["live"] and data["product_status"] == "MODERATED" and not data["product_deleted"])
 
 
 def _build_cart_response(
@@ -257,22 +270,21 @@ def _build_cart_response(
     for item in items:
         data = enrichment.get(item.sku_id)
         reason = _unavailable_reason(data, item.quantity)
-        if not data:
-            available = False
-            unit_price = item.unit_price_at_add
-            available_qty = 0
-            product_id = ""
-            name = "Unavailable"
-            sku_code = item.sku_id
-            image = None
-        else:
-            available_qty = int(data["active_quantity"])
-            available = reason is None
-            unit_price = int(data["price"])
+        available = reason is None
+        if data:
             product_id = data["product_id"]
             name = f"{data['product_title']} — {data['sku_name']}"
             sku_code = data["sku_code"]
             image = data["image"]
+            available_qty = int(data["active_quantity"])
+            unit_price = int(data["price"]) if data["live"] else item.unit_price_at_add
+        else:
+            product_id = item.sku.product_id
+            name = "Unavailable"
+            sku_code = item.sku_id
+            image = None
+            available_qty = 0
+            unit_price = item.unit_price_at_add
         # Unavailable lines stay in the response but do not contribute to totals.
         line_total = unit_price * item.quantity if available else 0
         if not available:
@@ -281,31 +293,33 @@ def _build_cart_response(
         items_count += item.quantity
         if latest is None or (item.updated_at and item.updated_at > latest):
             latest = item.updated_at
-        out_items.append(
-            {
-                "sku_id": item.sku_id,
-                "product_id": product_id,
-                "name": name,
-                "sku_code": sku_code,
-                "quantity": item.quantity,
-                "unit_price": unit_price,
-                "unit_price_at_add": item.unit_price_at_add,
-                "line_total": line_total,
-                "available_quantity": available_qty if data else 0,
-                "is_available": available,
-                "unavailable_reason": reason,
-                "image": image,
-            }
-        )
-    return {
+        line = {
+            "sku_id": item.sku_id,
+            "product_id": product_id,
+            "name": name,
+            "sku_code": sku_code,
+            "quantity": item.quantity,
+            "unit_price": unit_price,
+            "unit_price_at_add": item.unit_price_at_add,
+            "line_total": line_total,
+            "available_quantity": available_qty,
+            "is_available": available,
+            "unavailable_reason": reason,
+        }
+        if image is not None:
+            line["image"] = image
+        out_items.append(line)
+    body = {
         "id": cart_id or (items[0].user_id or items[0].session_id if items else None),
         "items": out_items,
         "items_count": items_count,
         "subtotal": subtotal,
         "total_amount": subtotal,
         "is_valid": all_valid if items else True,
-        "updated_at": latest.isoformat() if latest else None,
     }
+    if latest is not None:
+        body["updated_at"] = latest.isoformat()
+    return body
 
 
 def get_cart(db: Session, b2b: B2BClient, user_id: str | None, session_id: str | None) -> dict:
@@ -333,12 +347,8 @@ def add_cart_item(
     user_id, session_id = resolve_cart_identity(user_id, session_id)
     enrichment = b2b.enrich_skus(db, [sku_id])
     data = enrichment.get(sku_id)
-    if not data:
+    if not _live_sellable(data):
         raise _err(404, "NOT_FOUND", "SKU not found or unavailable")
-    if data["product_deleted"] or data["product_status"] in {"BLOCKED", "HARD_BLOCKED"}:
-        raise _err(404, "NOT_FOUND", "SKU not found or unavailable")
-    if data["active_quantity"] < quantity:
-        raise _err(409, "INSUFFICIENT_STOCK", "Not enough stock")
 
     existing = db.scalar(
         select(CartItem).where(
@@ -346,6 +356,9 @@ def add_cart_item(
             CartItem.user_id == user_id if user_id else CartItem.session_id == session_id,
         )
     )
+    # The cart never holds more than is available: a re-add is checked against existing + new quantity.
+    if data["active_quantity"] < (existing.quantity if existing else 0) + quantity:
+        raise _err(409, "INSUFFICIENT_STOCK", "Not enough stock")
     if existing:
         existing.quantity += quantity
         existing.updated_at = datetime.now(timezone.utc)
@@ -382,7 +395,7 @@ def update_cart_item(
         raise _err(404, "NOT_FOUND", "Cart item not found")
     enrichment = b2b.enrich_skus(db, [sku_id])
     data = enrichment.get(sku_id)
-    if not data:
+    if not _live_sellable(data):
         raise _err(404, "NOT_FOUND", "SKU not found or unavailable")
     if data["active_quantity"] < quantity:
         raise _err(409, "INSUFFICIENT_STOCK", "Not enough stock")
@@ -420,43 +433,34 @@ def validate_cart(db: Session, b2b: B2BClient, user_id: str | None, session_id: 
     issues: list[dict] = []
     for item in items:
         data = enrichment.get(item.sku_id)
-        if not data or data["product_deleted"]:
+        reason = _unavailable_reason(data, item.quantity)
+        if reason in {"PRODUCT_DELETED", "PRODUCT_BLOCKED", "PRODUCT_ON_MODERATION"}:
             issues.append(
                 {
                     "sku_id": item.sku_id,
-                    "type": "PRODUCT_DELETED",
-                    "message": "Product deleted",
+                    "type": "PRODUCT_DELETED" if reason == "PRODUCT_DELETED" else "PRODUCT_BLOCKED",
+                    "message": {
+                        "PRODUCT_DELETED": "Product deleted",
+                        "PRODUCT_BLOCKED": "Product blocked",
+                        "PRODUCT_ON_MODERATION": "Product is under moderation",
+                    }[reason],
                 }
             )
             continue
-        if data["product_status"] in {"BLOCKED", "HARD_BLOCKED"}:
-            issues.append(
-                {
-                    "sku_id": item.sku_id,
-                    "type": "PRODUCT_BLOCKED",
-                    "message": "Product blocked",
-                }
-            )
-            continue
-        if data["active_quantity"] <= 0:
-            issues.append(
-                {
-                    "sku_id": item.sku_id,
-                    "type": "OUT_OF_STOCK",
-                    "message": "Out of stock",
-                }
-            )
-            continue
-        if data["active_quantity"] < item.quantity:
-            issues.append(
-                {
-                    "sku_id": item.sku_id,
-                    "type": "QUANTITY_REDUCED",
-                    "message": "Available quantity reduced",
-                    "old_value": item.quantity,
-                    "new_value": data["active_quantity"],
-                }
-            )
+        if reason == "OUT_OF_STOCK":
+            if data["live"] and 0 < data["active_quantity"] < item.quantity:
+                issues.append(
+                    {
+                        "sku_id": item.sku_id,
+                        "type": "QUANTITY_REDUCED",
+                        "message": "Available quantity reduced",
+                        "old_value": item.quantity,
+                        "new_value": data["active_quantity"],
+                    }
+                )
+            else:
+                issues.append({"sku_id": item.sku_id, "type": "OUT_OF_STOCK", "message": "Out of stock"})
+                continue
         if int(data["price"]) != item.unit_price_at_add:
             issues.append(
                 {
@@ -470,7 +474,8 @@ def validate_cart(db: Session, b2b: B2BClient, user_id: str | None, session_id: 
     return {"is_valid": len(issues) == 0 and bool(items), "cart": cart, "issues": issues}
 
 
-def merge_carts(db: Session, b2b: B2BClient, user_id: str, session_id: str) -> dict:
+def merge_guest_cart(db: Session, user_id: str, session_id: str) -> None:
+    """Moves guest lines into the buyer cart; for a SKU present in both, keeps MAX(quantity)."""
     guest_items = list(db.scalars(select(CartItem).where(CartItem.session_id == session_id)).all())
     for guest in guest_items:
         existing = db.scalar(
@@ -483,7 +488,26 @@ def merge_carts(db: Session, b2b: B2BClient, user_id: str, session_id: str) -> d
             guest.user_id = user_id
             guest.session_id = None
     db.commit()
+
+
+def merge_carts(db: Session, b2b: B2BClient, user_id: str, session_id: str) -> dict:
+    merge_guest_cart(db, user_id, session_id)
     return get_cart(db, b2b, user_id, None)
+
+
+def login_buyer(db: Session, email: str, password: str, session_id: str | None) -> dict:
+    buyer = db.scalar(select(Buyer).where(Buyer.email == email.strip().lower()))
+    if buyer is None or not verify_password(password, buyer.password_hash):
+        raise _err(401, "UNAUTHORIZED", "Invalid email or password")
+    if session_id:
+        merge_guest_cart(db, buyer.id, session_id)
+    return {
+        "access_token": create_access_token(buyer.id),
+        "refresh_token": create_refresh_token(buyer.id),
+        "token_type": "Bearer",
+        "expires_in": ACCESS_TOKEN_TTL_SECONDS,
+        "user_id": buyer.id,
+    }
 
 
 def _request_hash(payload: dict) -> str:

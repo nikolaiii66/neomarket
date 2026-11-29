@@ -44,9 +44,87 @@ def db_session():
         session.close()
 
 
+class FakeB2BCatalog:
+    """In-memory B2B storefront: POST /api/v1/public/products/batch semantics.
+
+    By default it mirrors the products in the test DB. Tests that need to prove the cart reads *live* B2B
+    data change prices/stock/status here, leaving the B2C tables untouched. Like the real B2B it returns
+    only visible products (MODERATED, not deleted, at least one SKU in stock) unless ``expose_hidden``.
+    """
+
+    def __init__(self, db_session):
+        self.db = db_session
+        self.prices: dict[str, int] = {}
+        self.stock: dict[str, int] = {}
+        self.statuses: dict[str, str] = {}
+        self.removed_skus: set[str] = set()
+        self.unavailable = False
+        self.expose_hidden = False
+        self.calls: list[list[str]] = []
+
+    def batch_products(self, product_ids):
+        from fastapi import HTTPException
+
+        self.calls.append(list(product_ids))
+        if self.unavailable:
+            raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "down"})
+        cards = []
+        for product_id in dict.fromkeys(product_ids):
+            self.db.expire_all()
+            product = self.db.get(Product, product_id)
+            if product is None:
+                continue
+            status = self.statuses.get(product.id, product.status)
+            skus = [
+                {
+                    "id": sku.id,
+                    "product_id": product.id,
+                    "name": sku.name,
+                    "price": self.prices.get(sku.id, sku.price),
+                    "discount": 0,
+                    "stock_quantity": self.stock.get(sku.id, sku.active_quantity),
+                    "active_quantity": self.stock.get(sku.id, sku.active_quantity),
+                    "article": sku.sku_code,
+                    "images": [{"url": i.url, "ordering": i.ordering} for i in sku.images],
+                    "characteristics": [],
+                }
+                for sku in product.skus
+                if not sku.deleted and sku.id not in self.removed_skus
+            ]
+            visible = (
+                status == "MODERATED"
+                and not product.deleted
+                and any(s["active_quantity"] > 0 for s in skus)
+            )
+            if not (visible or self.expose_hidden):
+                continue
+            cards.append(
+                {
+                    "id": product.id,
+                    "seller_id": str(uuid.uuid4()),
+                    "category_id": product.category_id,
+                    "title": product.title,
+                    "slug": product.slug,
+                    "description": product.description,
+                    "status": status,
+                    "images": [{"url": i.url, "ordering": i.ordering} for i in product.images],
+                    "characteristics": [],
+                    "skus": skus,
+                    "created_at": "2026-01-01T00:00:00+00:00",
+                    "updated_at": "2026-01-01T00:00:00+00:00",
+                }
+            )
+        return cards
+
+
 @pytest.fixture()
-def b2b_client():
-    client = B2BClient()
+def b2b_catalog(db_session):
+    return FakeB2BCatalog(db_session)
+
+
+@pytest.fixture()
+def b2b_client(b2b_catalog):
+    client = B2BClient(catalog_api=b2b_catalog)
     set_b2b_client(client)
     yield client
     set_b2b_client(B2BClient())

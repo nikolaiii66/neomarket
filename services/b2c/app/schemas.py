@@ -137,6 +137,11 @@ class FacetsResponse(BaseModel):
     facets: list[Facet] = Field(default_factory=list)
 
 
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=255)
+    password: str = Field(min_length=8)
+
+
 class CartItemAddRequest(BaseModel):
     sku_id: UUID
     quantity: int = Field(ge=1)
