@@ -103,7 +103,7 @@ def _block(client, moderation_headers, product_id, reason_id, comment, field_rep
             "field_reports": field_reports or [],
         },
     )
-    assert response.status_code == 200
+    assert response.status_code == 204
 
 
 def _seller_get(client, auth_headers, product_id):

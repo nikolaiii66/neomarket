@@ -95,6 +95,22 @@ def enqueue_sku_out_of_stock(db: Session, sku: SKU) -> OutboxEvent:
     return event
 
 
+def enqueue_product_blocked(db: Session, product: Product, reason: str | None = None) -> OutboxEvent:
+    """Writes a B2BEvent (b2c/openapi.yaml) PRODUCT_BLOCKED with an EventProductRef payload.
+
+    Used for soft and hard blocks alike, regardless of the current stock.
+    """
+    body = {
+        "event_type": "PRODUCT_BLOCKED",
+        "idempotency_key": str(uuid4()),
+        "occurred_at": datetime.now(timezone.utc).isoformat(),
+        "payload": {"product_id": product.id, "reason": reason},
+    }
+    event = OutboxEvent(topic=B2C_TOPIC, payload_json=json.dumps(body))
+    db.add(event)
+    return event
+
+
 def _post(base_url: str, path: str, service_key: str, timeout: float, body: dict) -> httpx.Response:
     return httpx.post(
         base_url.rstrip("/") + path,

@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Query, Request
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from sqlalchemy.orm import Session
 
 from app.auth import require_seller, require_service_key
@@ -198,12 +198,13 @@ def inventory_unreserve(
     return services.unreserve(db, payload)
 
 
-@router.post("/api/v1/moderation/events")
-@router.post("/api/v1/events/moderation")
+@router.post("/api/v1/moderation/events", status_code=204, response_class=Response)
+@router.post("/api/v1/events/moderation", status_code=204, response_class=Response, include_in_schema=False)
 def moderation_events(
     payload: ModerationEventRequest,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[str, Depends(service_moderation)],
 ):
     # Canonical OpenAPI path is /api/v1/moderation/events; /events/moderation kept as alias for quest wording.
-    return services.apply_moderation_event(db, payload)
+    services.apply_moderation_event(db, payload)
+    return Response(status_code=204)
