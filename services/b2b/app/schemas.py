@@ -177,5 +177,33 @@ class ProductPublicOut(BaseModel):
     min_price: int | None = None
 
 
+class SKUPublicOut(BaseModel):
+    id: UUID
+    product_id: UUID
+    name: str
+    price: int
+    discount: int
+    stock_quantity: int
+    active_quantity: int
+    article: str | None
+    images: list[ImageOut]
+    characteristics: list[CharacteristicOut]
+
+
+class ProductServiceOut(BaseModel):
+    id: UUID
+    seller_id: UUID
+    category_id: UUID
+    title: str
+    slug: str
+    description: str
+    status: ProductStatus
+    images: list[ImageOut]
+    characteristics: list[CharacteristicOut]
+    skus: list[SKUPublicOut]
+    created_at: datetime
+    updated_at: datetime
+
+
 class PublicProductsBatchRequest(BaseModel):
     product_ids: list[UUID] = Field(default_factory=list, max_length=100)

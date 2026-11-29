@@ -18,3 +18,8 @@
 
 - **Читаемость**: seller и public контракты не пересекаются в одном if-лабиринте.
 - **Риск утечки**: `cost_price` / `reserved_quantity` / `blocking_reason` собираются только в seller-сериализаторе; public path физически не включает эти поля.
+
+## Дополнение (фидбек ментора)
+
+- **Один маршрут, три режима доступа**: `GET /products/{id}` по канону OpenAPI принимает seller JWT (владелец, полный `ProductDetailResponse`) или `X-Service-Key` (`ProductPublicResponse` без `cost_price`/`reserved_quantity`). Moderation (service key) читает любой существующий товар вне зависимости от статуса и остатков — нужно для снимка изменений; B2C (service key) подчиняется правилам витрины (`MODERATED`, не удалён, есть active stock), иначе 404.
+- **Справочник причин vs решение**: `blocking_reasons` — справочник Moderation; строка создаётся один раз при первом упоминании (title/description берутся из `GET /api/v1/blocking-reasons` Moderation, при недоступности — нейтральный title) и больше не перезаписывается. Данные конкретного решения лежат в `products.moderator_comment` и `field_reports` (включая `sku_id`).

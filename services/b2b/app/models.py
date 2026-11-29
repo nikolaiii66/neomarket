@@ -146,6 +146,7 @@ class FieldReport(Base):
     field_name: Mapped[str] = mapped_column(String(255), nullable=False)
     message: Mapped[str] = mapped_column(Text, nullable=False)
     reason_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    sku_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
 
     product: Mapped[Product] = relationship(back_populates="field_reports")
 

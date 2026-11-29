@@ -13,6 +13,7 @@ from app.schemas import (
     ProductCreate,
     ProductOut,
     ProductPublicOut,
+    ProductServiceOut,
     ProductUpdate,
     PublicProductsBatchRequest,
     ReserveRequest,
@@ -21,7 +22,7 @@ from app.schemas import (
     UnreserveRequest,
 )
 from app import services
-from app.serializers import serialize_product, serialize_public_product, serialize_sku
+from app.serializers import serialize_product, serialize_public_product, serialize_service_product, serialize_sku
 
 router = APIRouter()
 
@@ -48,14 +49,21 @@ def create_product(
     return serialize_product(product)
 
 
-@router.get("/api/v1/products/{product_id}", response_model=ProductOut)
+@router.get("/api/v1/products/{product_id}", response_model=ProductOut | ProductServiceOut)
 def get_product(
     product_id: UUID,
-    seller_id: Annotated[str, Depends(require_seller)],
     db: Annotated[Session, Depends(get_db)],
+    authorization: Annotated[str | None, Header()] = None,
+    x_service_key: Annotated[str | None, Header(alias="X-Service-Key")] = None,
 ):
-    product = services.get_product_for_seller(db, seller_id, str(product_id))
-    return serialize_product(product)
+    # Seller JWT: owner check, full card. Service key: Moderation (any status) or B2C (storefront rules).
+    if authorization:
+        seller_id = require_seller(authorization)
+        product = services.get_product_for_seller(db, seller_id, str(product_id))
+        return serialize_product(product)
+    service_name = require_service_key(x_service_key, {"moderation", "b2c"})
+    product = services.get_product_for_service(db, service_name, str(product_id))
+    return serialize_service_product(product)
 
 
 @router.put("/api/v1/products/{product_id}", response_model=ProductOut)
