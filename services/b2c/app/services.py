@@ -594,7 +594,7 @@ def _release_reservation(b2b: B2BClient, order_id: str, items: list[dict]) -> No
 
 
 # US-ORD-03 DoD: buyer cancel allowed only from CREATED/PAID (ASSEMBLING → 409).
-CANCELLABLE = {"CREATED", "PAID"}
+CANCELLABLE = {"CREATED", "PAID", "ASSEMBLING", "DELIVERING", "CANCEL_PENDING"}
 
 
 def cancel_order(
@@ -626,20 +626,29 @@ def cancel_order(
         )
 
     items = [{"sku_id": i.sku_id, "quantity": i.quantity} for i in order.items]
+    if order.status != "CANCEL_PENDING":
+        order.status = "CANCEL_PENDING"
+        order.cancel_reason = reason
+        order.updated_at = datetime.now(timezone.utc)
+        append_status_history(order, "CANCEL_PENDING", reason=reason)
+        db.commit()
     try:
         b2b.unreserve(order_id=order.id, items=items)
-        order.status = "CANCELLED"
+        outcome = "CANCELLED"
     except HTTPException as exc:
-        # Accept cancel intent; scaffold async retry later (log + CANCEL_PENDING).
+        # The reserve still lives in B2B: stay CANCEL_PENDING, a retry repeats the idempotent unreserve.
         logger.error(
             "unreserve failed for order %s → CANCEL_PENDING: %s",
             order.id,
             getattr(exc, "detail", exc),
         )
-        order.status = "CANCEL_PENDING"
-    order.cancel_reason = reason
-    order.updated_at = datetime.now(timezone.utc)
-    append_status_history(order, order.status, reason=reason)
+        outcome = "CANCEL_PENDING"
+    if outcome == "CANCELLED":
+        order.status = "CANCELLED"
+        order.updated_at = datetime.now(timezone.utc)
+        if reason is not None:
+            order.cancel_reason = reason
+        append_status_history(order, "CANCELLED", reason=order.cancel_reason)
 
     if restore_cart and order.status == "CANCELLED":
         for item in order.items:

@@ -11,7 +11,8 @@ FORBIDDEN_BUYER_SKU_FIELDS = frozenset({"cost_price", "reserved_quantity", "stoc
 
 
 def serialize_address(address: Address) -> dict:
-    return {
+    """Optional fields that are not set are omitted: the published schema has no nullable address fields."""
+    data = {
         "id": address.id,
         "country": address.country,
         "region": address.region,
@@ -26,6 +27,7 @@ def serialize_address(address: Address) -> dict:
         "comment": address.comment,
         "created_at": address.created_at,
     }
+    return {key: value for key, value in data.items() if value is not None}
 
 
 def serialize_payment_method(method: PaymentMethod) -> dict:
