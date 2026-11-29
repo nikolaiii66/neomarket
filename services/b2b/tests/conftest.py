@@ -97,4 +97,5 @@ def moderation_calls(monkeypatch):
         return httpx.Response(202, json={"status": "accepted"})
 
     monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: httpx.Response(200, json=[]))
     return calls

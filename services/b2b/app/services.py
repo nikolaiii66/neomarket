@@ -5,10 +5,12 @@ import json
 import re
 from uuid import UUID, uuid4
 
+import httpx
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from app.config import settings
 from app.models import (
     BlockingReason,
     Category,
@@ -33,6 +35,8 @@ from app.schemas import (
 )
 from app.outbox import enqueue_moderation_event, moderation_snapshot, safe_dispatch_pending_moderation_events
 from app.serializers import is_visible_for_b2c, serialize_product, serialize_public_product
+
+DEFAULT_REASON_TITLE = "Blocking reason"
 
 
 def _slugify(title: str) -> str:
@@ -148,6 +152,20 @@ def get_product_for_seller(db: Session, seller_id: str, product_id: str) -> Prod
     if not product:
         raise _err(404, "not_found", "Product not found")
     if product.seller_id != seller_id:
+        raise _err(404, "not_found", "Product not found")
+    return product
+
+
+def get_product_for_service(db: Session, service_name: str, product_id: str) -> Product:
+    """Service-key read of GET /products/{id}.
+
+    Moderation sees any existing product regardless of status/stock (needed for change snapshots);
+    B2C is a storefront consumer and is bound by the B2C visibility rules.
+    """
+    product = _load_product(db, product_id)
+    if not product or product.deleted:
+        raise _err(404, "not_found", "Product not found")
+    if service_name != "moderation" and not is_visible_for_b2c(product):
         raise _err(404, "not_found", "Product not found")
     return product
 
@@ -344,6 +362,35 @@ def unreserve(db: Session, payload: UnreserveRequest) -> dict:
     return body
 
 
+def _fetch_catalog_reason(reason_id: str) -> tuple[str, str] | None:
+    if not settings.moderation_base_url:
+        return None
+    try:
+        response = httpx.get(
+            settings.moderation_base_url.rstrip("/") + "/api/v1/blocking-reasons",
+            timeout=settings.moderation_timeout_seconds,
+        )
+        if response.status_code != 200:
+            return None
+        for item in response.json():
+            if str(item.get("id")) == reason_id:
+                return str(item.get("title") or ""), str(item.get("description") or "")
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return None
+    return None
+
+
+def _ensure_blocking_reason(db: Session, reason_id: str) -> BlockingReason:
+    reason = db.get(BlockingReason, reason_id)
+    if reason is not None:
+        return reason
+    found = _fetch_catalog_reason(reason_id)
+    title, comment = found if found and found[0] else (DEFAULT_REASON_TITLE, "")
+    reason = BlockingReason(id=reason_id, title=title, comment=comment)
+    db.add(reason)
+    return reason
+
+
 def apply_moderation_event(db: Session, payload: ModerationEventRequest) -> dict:
     req_hash = _hash_payload(payload.model_dump(mode="json"))
 
@@ -368,15 +415,9 @@ def apply_moderation_event(db: Session, payload: ModerationEventRequest) -> dict
             else:
                 product.status = "BLOCKED"
             reason_id = str(payload.blocking_reason_id)
-            comment = payload.moderator_comment or ""
-            title = comment.strip() or "Product blocked"
-            reason = db.get(BlockingReason, reason_id)
-            if reason is None:
-                reason = BlockingReason(id=reason_id, title=title, comment=comment)
-                db.add(reason)
-            else:
-                reason.title = title
-                reason.comment = comment
+            # The reason is a reference-catalog row owned by Moderation: it is resolved once and never
+            # rewritten with decision-specific data (that lives in product.moderator_comment / field_reports).
+            _ensure_blocking_reason(db, reason_id)
             product.blocking_reason_id = reason_id
             product.moderator_comment = payload.moderator_comment
             product.field_reports.clear()
@@ -387,6 +428,7 @@ def apply_moderation_event(db: Session, payload: ModerationEventRequest) -> dict
                         field_name=fr.field_name,
                         message=text,
                         reason_id=str(fr.reason_id) if fr.reason_id else None,
+                        sku_id=str(fr.sku_id) if fr.sku_id else None,
                     )
                 )
             # Canon: cascade PRODUCT_BLOCKED to B2C on soft and hard block.

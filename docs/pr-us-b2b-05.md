@@ -6,6 +6,10 @@
 - BLOCKED: `blocking_reason.title` + `field_reports[]`, `blocked=true`
 - чужой / несуществующий товар → **404** (IDOR)
 - поддержка всех 5 статусов state machine
+- `field_reports[].sku_id` сохраняется и возвращается для замечаний к варианту (для замечаний к товару — `null`)
+- справочная причина (`blocking_reason`: id/title/comment) хранится отдельно от данных решения (`moderator_comment`, `field_reports`); новое решение с той же причиной не меняет чужие карточки
+- вложенные `skus[]` и `characteristics[]` — те же сериализаторы, что у US-B2B-01/02 (`SKUResponse`, `id` характеристик)
+- чтение карточки сервисом: `GET /products/{id}` с `X-Service-Key` — Moderation видит товар в любом статусе вне витринной видимости, B2C — только по правилам видимости; seller JWT — проверка владельца
 
 ### DoD tests
 
@@ -14,13 +18,9 @@
 - `get_others_product_returns_404`
 - `get_nonexistent_returns_404`
 
-GHA: `b2b-tests`. Локально:
+Дополнительно (фидбек ментора): `shared_reason_with_different_comments_does_not_cross_contaminate`, `reason_unknown_to_catalog_is_not_overwritten`, `field_report_keeps_sku_id`, `nested_sku_is_full_sku_response`, `moderation_reads_product_outside_storefront`, `storefront_service_read_follows_b2c_visibility`.
 
-```
-$ cd services/b2b && python3 -m pytest -q tests/test_us_b2b_05_get_product.py
-.....                                                                    [100%]
-5 passed
-```
+GHA: `b2b-tests`. Локально: `cd services/b2b && python3 -m pytest -q` → 53 passed.
 
 ### ADR — seller vs inter-service GET
 

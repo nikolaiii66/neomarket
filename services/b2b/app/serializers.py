@@ -11,6 +11,8 @@ from app.schemas import (
     ImageOut,
     ProductOut,
     ProductPublicOut,
+    ProductServiceOut,
+    SKUPublicOut,
     SKUOut,
 )
 
@@ -62,8 +64,8 @@ def serialize_product(product: Product) -> ProductOut:
         # Fallback if reason row missing but FK id present.
         reason_out = BlockingReasonOut(
             id=UUID(product.blocking_reason_id),
-            title=product.moderator_comment or "Product blocked",
-            comment=product.moderator_comment or "",
+            title="Blocking reason",
+            comment="",
         )
     return ProductOut(
         id=UUID(product.id),
@@ -89,10 +91,50 @@ def serialize_product(product: Product) -> ProductOut:
                 field_name=fr.field_name,
                 comment=fr.message,
                 message=fr.message,
+                sku_id=UUID(fr.sku_id) if fr.sku_id else None,
                 reason_id=UUID(fr.reason_id) if fr.reason_id else None,
             )
             for fr in product.field_reports
         ],
+        created_at=product.created_at,
+        updated_at=product.updated_at,
+    )
+
+
+def serialize_sku_service(sku: SKU) -> SKUPublicOut:
+    return SKUPublicOut(
+        id=UUID(sku.id),
+        product_id=UUID(sku.product_id),
+        name=sku.name,
+        price=sku.price,
+        discount=sku.discount,
+        stock_quantity=sku.stock_quantity,
+        active_quantity=max(sku.stock_quantity - sku.reserved_quantity, 0),
+        article=sku.article,
+        images=[
+            ImageOut(id=UUID(i.id), url=i.url, ordering=i.ordering)
+            for i in sorted(sku.images, key=lambda x: x.ordering)
+        ],
+        characteristics=[CharacteristicOut(id=UUID(c.id), name=c.name, value=c.value) for c in sku.characteristics],
+    )
+
+
+def serialize_service_product(product: Product) -> ProductServiceOut:
+    """ProductPublicResponse of b2b/openapi.yaml: no cost_price / reserved_quantity, no visibility filtering."""
+    return ProductServiceOut(
+        id=UUID(product.id),
+        seller_id=UUID(product.seller_id),
+        category_id=UUID(product.category_id),
+        title=product.title,
+        slug=product.slug,
+        description=product.description,
+        status=product.status,  # type: ignore[arg-type]
+        images=[
+            ImageOut(id=UUID(i.id), url=i.url, ordering=i.ordering)
+            for i in sorted(product.images, key=lambda x: x.ordering)
+        ],
+        characteristics=[CharacteristicOut(id=UUID(c.id), name=c.name, value=c.value) for c in product.characteristics],
+        skus=[serialize_sku_service(s) for s in product.skus if not s.deleted],
         created_at=product.created_at,
         updated_at=product.updated_at,
     )
