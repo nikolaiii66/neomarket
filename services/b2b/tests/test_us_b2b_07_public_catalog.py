@@ -1,6 +1,61 @@
-from uuid import uuid4
+from uuid import UUID, uuid4
 
+from app.auth import create_access_token
+from app.models import Category
 from tests.helpers import create_product, create_sku, moderate_product
+
+CATALOG = "/api/v1/public/products"
+BATCH = "/api/v1/public/products/batch"
+
+
+def _publish(
+    client,
+    seller_headers,
+    moderation_headers,
+    category_id,
+    *,
+    title="Phone",
+    description="Desc",
+    price=1000,
+    stock=3,
+    characteristics=None,
+    sku_characteristics=None,
+    moderate=True,
+):
+    product = client.post(
+        "/api/v1/products",
+        headers=seller_headers,
+        json={
+            "title": title,
+            "description": description,
+            "category_id": category_id,
+            "images": [{"url": f"/s3/{title}.jpg", "ordering": 0}],
+            "characteristics": characteristics or [],
+        },
+    ).json()
+    sku = client.post(
+        "/api/v1/skus",
+        headers=seller_headers,
+        json={
+            "product_id": product["id"],
+            "name": f"{title}-sku",
+            "price": price,
+            "discount": 10,
+            "article": f"ART-{title}",
+            "cost_price": 1,
+            "stock_quantity": stock,
+            "images": [{"url": "/s3/sku.jpg", "ordering": 0}],
+            "characteristics": sku_characteristics or [],
+        },
+    ).json()
+    if moderate:
+        moderate_product(client, moderation_headers, product["id"], "MODERATED")
+    return product, sku
+
+
+def _ids(response):
+    assert response.status_code == 200
+    return [item["id"] for item in response.json()["items"]]
 
 
 def test_catalog_returns_moderated_in_stock_products(
@@ -14,11 +69,24 @@ def test_catalog_returns_moderated_in_stock_products(
     hidden = create_product(client, auth_headers, category_id, title="Hidden")
     create_sku(client, auth_headers, hidden["id"], stock=3)
 
-    response = client.get("/api/v1/public/products", headers=b2c_headers)
+    response = client.get(CATALOG, headers=b2c_headers)
     assert response.status_code == 200
-    ids = [p["id"] for p in response.json()]
-    assert product["id"] in ids
-    assert hidden["id"] not in ids
+    page = response.json()
+    assert isinstance(page, dict)
+    assert set(page) == {"items", "total_count", "limit", "offset"}
+    assert page["total_count"] == 1
+    assert page["limit"] == 20 and page["offset"] == 0
+
+    item = page["items"][0]
+    assert item["id"] == product["id"]
+    assert item["status"] == "MODERATED"
+    assert item["created_at"]
+    for field in ("id", "title", "slug", "status", "category_id", "min_price", "created_at"):
+        assert field in item
+    assert item["category_id"] == category_id
+    assert item["min_price"] == 1000
+    assert item["cover_image"] == "/s3/p.jpg"
+    assert hidden["id"] not in _ids(response)
 
 
 def test_catalog_excludes_hard_blocked(
@@ -27,23 +95,22 @@ def test_catalog_excludes_hard_blocked(
     product = create_product(client, auth_headers, category_id)
     create_sku(client, auth_headers, product["id"], stock=3)
     moderate_product(client, moderation_headers, product["id"], "BLOCKED", hard_block=True)
-    response = client.get("/api/v1/public/products", headers=b2c_headers)
+    response = client.get(CATALOG, headers=b2c_headers)
     assert response.status_code == 200
-    assert product["id"] not in [p["id"] for p in response.json()]
+    assert product["id"] not in _ids(response)
+    assert response.json()["total_count"] == 0
 
 
 def test_catalog_missing_service_key_returns_401(client):
-    response = client.get("/api/v1/public/products")
-    assert response.status_code == 401
+    assert client.get(CATALOG).status_code == 401
+    assert client.post(BATCH, json={"product_ids": []}).status_code == 401
 
 
 def test_catalog_response_has_no_cost_price(
     client, auth_headers, category_id, moderation_headers, b2c_headers
 ):
-    product = create_product(client, auth_headers, category_id)
-    create_sku(client, auth_headers, product["id"], stock=3)
-    moderate_product(client, moderation_headers, product["id"], "MODERATED")
-    response = client.get(f"/api/v1/public/products/{product['id']}", headers=b2c_headers)
+    product, _ = _publish(client, auth_headers, moderation_headers, category_id)
+    response = client.get(f"{CATALOG}/{product['id']}", headers=b2c_headers)
     assert response.status_code == 200
     data = response.json()
     assert "cost_price" not in data
@@ -52,26 +119,182 @@ def test_catalog_response_has_no_cost_price(
     for sku in data["skus"]:
         assert "cost_price" not in sku
         assert "reserved_quantity" not in sku
+        assert sku["name"]
+
+
+def test_catalog_excludes_deleted_and_zero_stock_products(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    visible, _ = _publish(client, auth_headers, moderation_headers, category_id, title="Visible")
+    deleted, _ = _publish(client, auth_headers, moderation_headers, category_id, title="Deleted")
+    empty, _ = _publish(client, auth_headers, moderation_headers, category_id, title="Empty", stock=0)
+    assert client.delete(f"/api/v1/products/{deleted['id']}", headers=auth_headers).status_code == 204
+
+    response = client.get(CATALOG, headers=b2c_headers)
+    assert _ids(response) == [visible["id"]]
+    assert response.json()["total_count"] == 1
+
+    batch = client.post(
+        BATCH,
+        headers=b2c_headers,
+        json={"product_ids": [visible["id"], deleted["id"], empty["id"]]},
+    )
+    assert [p["id"] for p in batch.json()] == [visible["id"]]
+
+
+def test_catalog_pagination_reports_total_count(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    created = [
+        _publish(client, auth_headers, moderation_headers, category_id, title=f"P{i}")[0]["id"]
+        for i in range(3)
+    ]
+    response = client.get(CATALOG, headers=b2c_headers, params={"limit": 1, "offset": 1})
+    page = response.json()
+    assert page["total_count"] == 3 and page["limit"] == 1 and page["offset"] == 1
+    assert [i["id"] for i in page["items"]] == [created[1]]  # default created_desc: P2, P1, P0
+    assert client.get(CATALOG, headers=b2c_headers, params={"limit": 0}).status_code == 422
+    assert client.get(CATALOG, headers=b2c_headers, params={"limit": 101}).status_code == 422
+    assert client.get(CATALOG, headers=b2c_headers, params={"offset": -1}).status_code == 422
+
+
+def test_catalog_sort_changes_first_page_and_defaults_to_created_desc(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    mid = _publish(client, auth_headers, moderation_headers, category_id, title="Mid", price=200)[0]["id"]
+    cheap = _publish(client, auth_headers, moderation_headers, category_id, title="Cheap", price=100)[0]["id"]
+    pricey = _publish(client, auth_headers, moderation_headers, category_id, title="Pricey", price=300)[0]["id"]
+
+    def first(**params):
+        return _ids(client.get(CATALOG, headers=b2c_headers, params={"limit": 1, **params}))[0]
+
+    assert _ids(client.get(CATALOG, headers=b2c_headers)) == [pricey, cheap, mid]
+    assert first() == pricey
+    assert first(sort="created_desc") == pricey
+    assert first(sort="price_asc") == cheap
+    assert first(sort="price_desc") == pricey
+    assert _ids(client.get(CATALOG, headers=b2c_headers, params={"sort": "price_asc"})) == [cheap, mid, pricey]
+    assert _ids(client.get(CATALOG, headers=b2c_headers, params={"sort": "price_desc"})) == [pricey, mid, cheap]
+    assert client.get(CATALOG, headers=b2c_headers, params={"sort": "bogus"}).status_code == 422
+    assert client.get(CATALOG, headers=b2c_headers, params={"sort": "popular"}).status_code == 200
+
+
+def test_catalog_filters_by_category_search_price_and_seller(
+    client, auth_headers, category_id, moderation_headers, b2c_headers, db_session
+):
+    child = Category(id=str(uuid4()), name="Smartphones", parent_id=category_id)
+    other = Category(id=str(uuid4()), name="Laptops")
+    db_session.add_all([child, other])
+    db_session.commit()
+    second_seller_id = str(uuid4())
+    second_seller = {"Authorization": f"Bearer {create_access_token(second_seller_id)}"}
+
+    a = _publish(client, auth_headers, moderation_headers, category_id, title="Galaxy phone", price=500)[0]["id"]
+    b = _publish(client, auth_headers, moderation_headers, child.id, title="iPhone", price=900)[0]["id"]
+    c = _publish(client, second_seller, moderation_headers, other.id, title="ThinkPad", price=1500)[0]["id"]
+
+    def ids(**params):
+        return set(_ids(client.get(CATALOG, headers=b2c_headers, params=params)))
+
+    assert ids() == {a, b, c}
+    assert ids(category_id=category_id) == {a, b}  # includes subcategory
+    assert ids(category_id=child.id) == {b}
+    assert ids(category_id=other.id) == {c}
+    assert ids(search="PHONE") == {a, b}
+    assert ids(search="thinkpad") == {c}
+    assert client.get(CATALOG, headers=b2c_headers, params={"search": "ab"}).status_code == 422
+    assert ids(min_price=600) == {b, c}
+    assert ids(max_price=900) == {a, b}
+    assert ids(min_price=600, max_price=1000) == {b}
+    assert ids(seller_id=second_seller_id) == {c}
+    assert ids(seller_id=str(uuid4())) == set()
+
+    # filters are applied before pagination: total_count counts matches, page is a slice of matches
+    page = client.get(CATALOG, headers=b2c_headers, params={"min_price": 600, "limit": 1}).json()
+    assert page["total_count"] == 2 and len(page["items"]) == 1
+
+
+def test_catalog_filters_by_characteristics(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    apple_256 = _publish(
+        client, auth_headers, moderation_headers, category_id, title="A",
+        characteristics=[{"name": "Brand", "value": "Apple"}],
+        sku_characteristics=[{"name": "Memory", "value": "256"}],
+    )[0]["id"]
+    apple_128 = _publish(
+        client, auth_headers, moderation_headers, category_id, title="B",
+        characteristics=[{"name": "Brand", "value": "Apple"}],
+        sku_characteristics=[{"name": "Memory", "value": "128"}],
+    )[0]["id"]
+    samsung_256 = _publish(
+        client, auth_headers, moderation_headers, category_id, title="C",
+        characteristics=[{"name": "Brand", "value": "Samsung"}],
+        sku_characteristics=[{"name": "Memory", "value": "256"}],
+    )[0]["id"]
+
+    def ids(query):
+        return set(_ids(client.get(f"{CATALOG}?{query}", headers=b2c_headers)))
+
+    assert ids("filters[brand]=apple") == {apple_256, apple_128}
+    assert ids("filters[brand]=apple&filters[brand]=samsung") == {apple_256, apple_128, samsung_256}
+    assert ids("filters[brand]=apple&filters[memory]=256") == {apple_256}
+    assert ids("filters[memory]=256") == {apple_256, samsung_256}
+    assert ids("filters[brand]=nokia") == set()
+
+    page = client.get(f"{CATALOG}?filters[memory]=256&limit=1", headers=b2c_headers).json()
+    assert page["total_count"] == 2 and len(page["items"]) == 1
 
 
 def test_batch_ids_returns_visible_subset(
     client, auth_headers, category_id, moderation_headers, b2c_headers
 ):
-    visible = create_product(client, auth_headers, category_id, title="Visible")
-    create_sku(client, auth_headers, visible["id"], stock=3)
-    moderate_product(client, moderation_headers, visible["id"], "MODERATED")
-
-    hidden = create_product(client, auth_headers, category_id, title="NotYet")
-    create_sku(client, auth_headers, hidden["id"], stock=3)
-    # stays CREATED / ON_MODERATION — not visible on storefront
-
+    first, first_sku = _publish(
+        client, auth_headers, moderation_headers, category_id, title="First",
+        characteristics=[{"name": "Brand", "value": "Apple"}],
+        sku_characteristics=[{"name": "Color", "value": "Black"}],
+    )
+    second, _ = _publish(client, auth_headers, moderation_headers, category_id, title="Second")
+    hidden, _ = _publish(client, auth_headers, moderation_headers, category_id, title="NotYet", moderate=False)
     missing = str(uuid4())
-    response = client.get(
-        f"/api/v1/public/products?ids={visible['id']},{hidden['id']},{missing}",
+
+    response = client.post(
+        BATCH,
         headers=b2c_headers,
+        json={"product_ids": [second["id"], hidden["id"], missing, first["id"], second["id"]]},
     )
     assert response.status_code == 200
-    ids = [p["id"] for p in response.json()]
-    assert visible["id"] in ids
-    assert hidden["id"] not in ids
-    assert missing not in ids
+    cards = response.json()
+    assert [c["id"] for c in cards] == [second["id"], first["id"]]  # request order, hidden/unknown skipped
+
+    card = cards[1]
+    for field in (
+        "id", "seller_id", "category_id", "title", "slug", "description", "status", "images",
+        "characteristics", "skus", "created_at", "updated_at",
+    ):
+        assert field in card
+    assert card["status"] == "MODERATED"
+    assert card["seller_id"] == first["seller_id"]
+    assert "cost_price" not in card and "reserved_quantity" not in card
+
+    UUID(card["characteristics"][0]["id"])
+    assert card["characteristics"][0]["name"] == "Brand"
+
+    sku = card["skus"][0]
+    assert sku["id"] == first_sku["id"]
+    assert sku["name"] == "First-sku"
+    assert "title" not in sku
+    assert sku["discount"] == 10
+    assert sku["active_quantity"] == 3
+    assert sku["article"] == "ART-First"
+    assert "cost_price" not in sku and "reserved_quantity" not in sku
+    assert sku["characteristics"][0]["id"] == first_sku["characteristics"][0]["id"]
+    UUID(sku["characteristics"][0]["id"])
+
+
+def test_batch_validates_product_ids(client, b2c_headers):
+    assert client.post(BATCH, headers=b2c_headers, json={}).status_code == 422
+    assert client.post(BATCH, headers=b2c_headers, json={"product_ids": []}).json() == []
+    too_many = [str(uuid4()) for _ in range(101)]
+    assert client.post(BATCH, headers=b2c_headers, json={"product_ids": too_many}).status_code == 422
+    assert client.post(BATCH, headers=b2c_headers, json={"product_ids": ["not-a-uuid"]}).status_code == 422

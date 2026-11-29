@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Header, Query, Request
 from sqlalchemy.orm import Session
 
 from app.auth import require_seller, require_service_key
@@ -12,7 +12,7 @@ from app.schemas import (
     ModerationEventRequest,
     ProductCreate,
     ProductOut,
-    ProductPublicOut,
+    ProductPublicPage,
     ProductServiceOut,
     ProductUpdate,
     PublicProductsBatchRequest,
@@ -22,9 +22,23 @@ from app.schemas import (
     UnreserveRequest,
 )
 from app import services
-from app.serializers import serialize_product, serialize_public_product, serialize_service_product, serialize_sku
+from app.serializers import (
+    serialize_product,
+    serialize_public_short,
+    serialize_service_product,
+    serialize_sku,
+)
 
 router = APIRouter()
+
+
+def _parse_characteristic_filters(request: Request) -> dict[str, list[str]]:
+    """deepObject query: ?filters[brand]=apple&filters[brand]=samsung&filters[memory]=256."""
+    filters: dict[str, list[str]] = {}
+    for key, value in request.query_params.multi_items():
+        if key.startswith("filters[") and key.endswith("]") and len(key) > len("filters[]"):
+            filters.setdefault(key[len("filters["):-1], []).append(value)
+    return filters
 
 
 def service_any(x_service_key: Annotated[str | None, Header(alias="X-Service-Key")] = None) -> str:
@@ -104,42 +118,66 @@ def create_sku(
     return serialize_sku(sku)
 
 
-@router.get("/api/v1/public/products", response_model=list[ProductPublicOut])
+@router.get("/api/v1/public/products", response_model=ProductPublicPage)
 def public_products(
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[str, Depends(service_any)],
+    category_id: UUID | None = None,
+    search: str | None = Query(None, min_length=3),
+    min_price: int | None = Query(None, ge=0),
+    max_price: int | None = Query(None, ge=0),
+    seller_id: UUID | None = None,
+    sort: Literal["price_asc", "price_desc", "created_desc", "popular"] = "created_desc",
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     ids: str | None = Query(
         None,
-        description="Comma-separated product UUIDs; returns only visible subset (no 404 for hidden).",
+        description="Comma-separated product UUIDs (extension): restricts the catalog to this subset.",
     ),
 ):
     id_list: list[str] | None = None
     if ids is not None and ids.strip():
         id_list = [part.strip() for part in ids.split(",") if part.strip()]
-    products = services.list_public_products(db, limit=limit, offset=offset, ids=id_list)
-    return [serialize_public_product(p) for p in products]
+    products, total = services.list_public_products(
+        db,
+        limit=limit,
+        offset=offset,
+        ids=id_list,
+        category_id=str(category_id) if category_id else None,
+        search=search,
+        min_price=min_price,
+        max_price=max_price,
+        seller_id=str(seller_id) if seller_id else None,
+        filters=_parse_characteristic_filters(request),
+        sort=sort,
+    )
+    return ProductPublicPage(
+        items=[serialize_public_short(p) for p in products],
+        total_count=total,
+        limit=limit,
+        offset=offset,
+    )
 
 
-@router.post("/api/v1/public/products/batch", response_model=list[ProductPublicOut])
+@router.post("/api/v1/public/products/batch", response_model=list[ProductServiceOut])
 def public_products_batch(
     payload: PublicProductsBatchRequest,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[str, Depends(service_any)],
 ):
-    id_list = [str(x) for x in payload.product_ids][:100]
-    products = services.batch_public_products(db, id_list)
-    return [serialize_public_product(p) for p in products]
+    products = services.batch_public_products(db, [str(x) for x in payload.product_ids])
+    return [serialize_service_product(p) for p in products]
 
-@router.get("/api/v1/public/products/{product_id}", response_model=ProductPublicOut)
+
+@router.get("/api/v1/public/products/{product_id}", response_model=ProductServiceOut)
 def public_product(
     product_id: UUID,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[str, Depends(service_any)],
 ):
     product = services.get_public_product(db, str(product_id))
-    return serialize_public_product(product)
+    return serialize_service_product(product)
 
 
 @router.post("/api/v1/inventory/reserve")
