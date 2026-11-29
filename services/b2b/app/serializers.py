@@ -6,6 +6,7 @@ from app.models import Product, SKU
 from app.schemas import (
     BlockingReasonOut,
     CharacteristicOut,
+    PublicCharacteristicOut,
     FieldReportOut,
     ImageOut,
     ProductOut,
@@ -16,7 +17,7 @@ from app.schemas import (
 
 def serialize_sku(sku: SKU, *, include_cost: bool = True) -> SKUOut | dict:
     images = [ImageOut(id=UUID(i.id), url=i.url, ordering=i.ordering) for i in sorted(sku.images, key=lambda x: x.ordering)]
-    chars = [CharacteristicOut(name=c.name, value=c.value) for c in sku.characteristics]
+    chars = [CharacteristicOut(id=UUID(c.id), name=c.name, value=c.value) for c in sku.characteristics]
     if include_cost:
         return SKUOut(
             id=UUID(sku.id),
@@ -76,7 +77,7 @@ def serialize_product(product: Product) -> ProductOut:
             ImageOut(id=UUID(i.id), url=i.url, ordering=i.ordering)
             for i in sorted(product.images, key=lambda x: x.ordering)
         ],
-        characteristics=[CharacteristicOut(name=c.name, value=c.value) for c in product.characteristics],
+        characteristics=[CharacteristicOut(id=UUID(c.id), name=c.name, value=c.value) for c in product.characteristics],
         skus=[serialize_sku(s) for s in product.skus if not s.deleted],  # type: ignore[misc]
         field_reports=[
             FieldReportOut(
@@ -106,7 +107,7 @@ def serialize_public_product(product: Product) -> ProductPublicOut:
             ImageOut(id=UUID(i.id), url=i.url, ordering=i.ordering)
             for i in sorted(product.images, key=lambda x: x.ordering)
         ],
-        characteristics=[CharacteristicOut(name=c.name, value=c.value) for c in product.characteristics],
+        characteristics=[PublicCharacteristicOut(name=c.name, value=c.value) for c in product.characteristics],
         skus=public_skus,  # type: ignore[arg-type]
         min_price=min(prices) if prices else None,
     )
