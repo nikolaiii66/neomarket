@@ -59,12 +59,12 @@ def test_cancel_paid_order_transitions_to_cancelled(
 
 
 def test_unreserve_failure_transitions_to_cancel_pending(
-    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, b2b_client
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, b2b_catalog
 ):
     sku = seeded_catalog["skus"][0]
     product = seeded_catalog["products"][0]
     order = _seed_order(db_session, buyer_id, address, payment_method, sku, product, status="PAID")
-    b2b_client.force_unreserve_fail = True
+    b2b_catalog.fail_unreserve = True
 
     response = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers)
     assert response.status_code == 200

@@ -65,6 +65,12 @@ class FakeB2BCatalog:
         self.calls: list[list[str]] = []
         self.list_calls: list[list[tuple[str, str]]] = []
         self.card_calls: list[str] = []
+        self.reserve_calls: list[dict] = []
+        self.unreserve_calls: list[dict] = []
+        self.reserve_outage = False
+        self.fail_unreserve = False
+        self.before_reserve = None
+        self._reserve_results: dict[str, dict] = {}
 
     def _card(self, product):
         status = self.statuses.get(product.id, product.status)
@@ -119,6 +125,78 @@ class FakeB2BCatalog:
             return None
         card, visible = self._card(product)
         return card if visible else None
+
+    def reserve(self, *, order_id, idempotency_key, items):
+        """Mirrors B2B POST /inventory/reserve: all-or-nothing, summed per SKU, idempotent by key.
+
+        Stock lives in the B2B mirror (the test DB / ``stock`` overrides), so tests observe the real effect
+        of a checkout on B2B stock. Like real B2B it checks blocked/deleted products and the available balance,
+        but not moderation status (that is B2C's job).
+        """
+        self.reserve_calls.append({"order_id": order_id, "idempotency_key": idempotency_key, "items": items})
+        self._fail_if_unavailable()
+        if self.reserve_outage:
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "reserve down"})
+        if self.before_reserve:
+            self.before_reserve()
+        if idempotency_key in self._reserve_results:
+            return self._reserve_results[idempotency_key]
+        self.db.expire_all()
+        requested: dict[str, int] = {}
+        for item in items:
+            requested[item["sku_id"]] = requested.get(item["sku_id"], 0) + int(item["quantity"])
+        problems = []
+        for sku_id, qty in requested.items():
+            sku = self.db.get(SKU, sku_id)
+            if sku is None or sku.deleted:
+                problems.append({"sku_id": sku_id, "reason": "SKU_NOT_FOUND", "requested": qty, "available": 0})
+                continue
+            product = self.db.get(Product, sku.product_id)
+            status = self.statuses.get(product.id, product.status)
+            available = self.stock.get(sku_id, sku.active_quantity)
+            if product.deleted or status in {"BLOCKED", "HARD_BLOCKED"}:
+                problems.append(
+                    {"sku_id": sku_id, "reason": "PRODUCT_BLOCKED", "requested": qty, "available": available}
+                )
+            elif available < qty:
+                problems.append(
+                    {"sku_id": sku_id, "reason": "INSUFFICIENT_STOCK", "requested": qty, "available": available}
+                )
+        if problems:
+            return {"reserved": False, "failed_items": problems}
+        for sku_id, qty in requested.items():
+            sku = self.db.get(SKU, sku_id)
+            if sku_id in self.stock:
+                self.stock[sku_id] -= qty
+            else:
+                sku.active_quantity -= qty
+            sku.reserved_quantity += qty
+        self.db.commit()
+        result = {"reserved": True}
+        self._reserve_results[idempotency_key] = result
+        return result
+
+    def unreserve(self, *, order_id, items):
+        self.unreserve_calls.append({"order_id": order_id, "items": items})
+        self._fail_if_unavailable()
+        if self.fail_unreserve:
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "unreserve down"})
+        self.db.expire_all()
+        for item in items:
+            sku = self.db.get(SKU, item["sku_id"])
+            if sku is None:
+                continue
+            qty = int(item["quantity"])
+            sku.reserved_quantity = max(0, sku.reserved_quantity - qty)
+            if sku.id in self.stock:
+                self.stock[sku.id] += qty
+            else:
+                sku.active_quantity += qty
+        self.db.commit()
 
     def _fail_if_unavailable(self):
         from fastapi import HTTPException

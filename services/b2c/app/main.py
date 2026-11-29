@@ -3,13 +3,14 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from app.db import Base, engine
+from app.db import Base, engine, ensure_columns
 from app.routes import router
 
 app = FastAPI(title="NeoMarket B2C API", version="0.1.0")
 app.include_router(router)
 
 Base.metadata.create_all(bind=engine)
+ensure_columns(engine)
 
 
 @app.exception_handler(RequestValidationError)
