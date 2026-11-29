@@ -2,7 +2,21 @@
 
 import uuid
 
-from app.models import CartItem
+import httpx
+import pytest
+
+from app.auth import hash_password
+from app.b2b_client import B2BClient, HttpB2BCatalogApi, set_b2b_client
+from app.models import Buyer, CartItem
+from app.config import settings
+
+
+@pytest.fixture()
+def login_password(db_session, buyer_id):
+    buyer = db_session.get(Buyer, buyer_id)
+    buyer.password_hash = hash_password("correct-horse")
+    db_session.commit()
+    return {"email": buyer.email, "password": "correct-horse"}
 
 
 def test_add_sku_increments_quantity_if_already_in_cart(client, auth_headers, cart_with_item):
@@ -72,24 +86,75 @@ def test_unavailable_sku_shown_with_reason(client, auth_headers, cart_with_item,
     assert body["is_valid"] is False
 
 
-def test_guest_cart_merged_on_login(
-    client, auth_headers, buyer_id, db_session, seeded_catalog, session_id
-):
-    sku = seeded_catalog["skus"][0]
-    db_session.add(
-        CartItem(user_id=buyer_id, sku_id=sku.id, quantity=1, unit_price_at_add=sku.price)
-    )
-    db_session.add(
-        CartItem(session_id=session_id, sku_id=sku.id, quantity=2, unit_price_at_add=sku.price)
+def _seed_merge_carts(db_session, buyer_id, session_id, seeded_catalog):
+    sku1, sku2 = seeded_catalog["skus"]
+    db_session.add_all(
+        [
+            CartItem(user_id=buyer_id, sku_id=sku1.id, quantity=1, unit_price_at_add=sku1.price),
+            CartItem(session_id=session_id, sku_id=sku1.id, quantity=3, unit_price_at_add=sku1.price),
+            CartItem(session_id=session_id, sku_id=sku2.id, quantity=2, unit_price_at_add=sku2.price),
+        ]
     )
     db_session.commit()
-    headers = {**auth_headers, "X-Session-Id": session_id}
-    response = client.post("/api/v1/cart/merge", headers=headers)
+    return sku1, sku2
+
+
+def test_guest_cart_merged_on_login(client, buyer_id, db_session, seeded_catalog, session_id, login_password):
+    sku1, sku2 = _seed_merge_carts(db_session, buyer_id, session_id, seeded_catalog)
+    login = client.post(
+        "/api/v1/auth/login",
+        json={"email": login_password["email"], "password": login_password["password"]},
+        headers={"X-Session-Id": session_id},
+    )
+    assert login.status_code == 200
+    tokens = login.json()
+    assert tokens["user_id"] == buyer_id
+    assert tokens["token_type"] == "Bearer" and tokens["expires_in"] > 0
+    assert tokens["refresh_token"]
+
+    cart = client.get("/api/v1/cart", headers={"Authorization": f"Bearer {tokens['access_token']}"}).json()
+    quantities = {i["sku_id"]: i["quantity"] for i in cart["items"]}
+    assert quantities == {sku1.id: 3, sku2.id: 2}  # MAX(1, 3) for the shared SKU; guest-only line moved
+    # the guest cart is gone
+    guest = client.get("/api/v1/cart", headers={"X-Session-Id": session_id}).json()
+    assert guest["items"] == []
+
+
+def test_login_without_session_does_not_touch_guest_carts(
+    client, buyer_id, db_session, seeded_catalog, session_id, login_password
+):
+    _seed_merge_carts(db_session, buyer_id, session_id, seeded_catalog)
+    login = client.post(
+        "/api/v1/auth/login",
+        json={"email": login_password["email"], "password": login_password["password"]},
+    )
+    assert login.status_code == 200
+    guest = client.get("/api/v1/cart", headers={"X-Session-Id": session_id}).json()
+    assert len(guest["items"]) == 2
+
+
+def test_login_rejects_bad_credentials_and_invalid_body(client, login_password, session_id, db_session):
+    wrong = client.post(
+        "/api/v1/auth/login",
+        json={"email": login_password["email"], "password": "wrong-password"},
+        headers={"X-Session-Id": session_id},
+    )
+    assert wrong.status_code == 401
+    unknown = client.post(
+        "/api/v1/auth/login", json={"email": "nobody@example.com", "password": "whatever123"}
+    )
+    assert unknown.status_code == 401
+    assert client.post("/api/v1/auth/login", json={"email": login_password["email"]}).status_code == 400
+
+
+def test_explicit_merge_endpoint_keeps_max_quantity(
+    client, auth_headers, buyer_id, db_session, seeded_catalog, session_id
+):
+    sku1, sku2 = _seed_merge_carts(db_session, buyer_id, session_id, seeded_catalog)
+    response = client.post("/api/v1/cart/merge", headers={**auth_headers, "X-Session-Id": session_id})
     assert response.status_code == 200
-    body = response.json()
-    assert len(body["items"]) == 1
-    assert body["items"][0]["quantity"] == 2  # MAX(guest=2, auth=1)
-    assert body["items"][0]["sku_id"] == sku.id
+    quantities = {i["sku_id"]: i["quantity"] for i in response.json()["items"]}
+    assert quantities == {sku1.id: 3, sku2.id: 2}
 
 
 def test_success_cart_validation(client, auth_headers, cart_with_item):
@@ -166,3 +231,210 @@ def test_blocked_product_unavailable_reason(client, auth_headers, cart_with_item
     assert item["is_available"] is False
     assert item["unavailable_reason"] == "PRODUCT_BLOCKED"
     assert response.json()["total_amount"] == 0
+
+
+def test_cart_reads_live_b2b_price_without_touching_b2c_tables(
+    client, auth_headers, cart_with_item, b2b_catalog, db_session
+):
+    sku = cart_with_item["sku"]
+    local_price = sku.price
+    b2b_catalog.prices[sku.id] = local_price + 777  # B2B price change only
+
+    item = client.get("/api/v1/cart", headers=auth_headers).json()["items"][0]
+    assert item["unit_price"] == local_price + 777
+    assert item["unit_price_at_add"] == local_price
+    assert item["line_total"] == (local_price + 777) * item["quantity"]
+    db_session.refresh(sku)
+    assert sku.price == local_price  # B2C DB was never edited
+
+    validation = client.post("/api/v1/cart/validate", headers=auth_headers).json()
+    assert validation["issues"][0]["type"] == "PRICE_CHANGED"
+    assert validation["issues"][0]["new_value"] == local_price + 777
+
+
+def test_cart_reads_live_b2b_stock(client, auth_headers, cart_with_item, b2b_catalog, db_session):
+    sku = cart_with_item["sku"]
+    b2b_catalog.stock[sku.id] = 0
+    item = client.get("/api/v1/cart", headers=auth_headers).json()["items"][0]
+    assert item["is_available"] is False
+    assert item["unavailable_reason"] == "OUT_OF_STOCK"
+    db_session.refresh(sku)
+    assert sku.active_quantity > 0
+
+    b2b_catalog.stock[sku.id] = 1  # less than the 2 in the cart but > 0
+    other_sku_stock = client.get("/api/v1/cart", headers=auth_headers).json()["items"][0]
+    assert other_sku_stock["available_quantity"] == 1
+    assert other_sku_stock["is_available"] is False
+    issue = client.post("/api/v1/cart/validate", headers=auth_headers).json()["issues"][0]
+    assert issue["type"] == "QUANTITY_REDUCED"
+
+
+def test_cart_requests_b2b_in_one_batch_for_all_lines(
+    client, auth_headers, buyer_id, db_session, seeded_catalog, b2b_catalog
+):
+    sku1, sku2 = seeded_catalog["skus"]
+    db_session.add_all(
+        [
+            CartItem(user_id=buyer_id, sku_id=sku1.id, quantity=1, unit_price_at_add=sku1.price),
+            CartItem(user_id=buyer_id, sku_id=sku2.id, quantity=1, unit_price_at_add=sku2.price),
+        ]
+    )
+    db_session.commit()
+    client.get("/api/v1/cart", headers=auth_headers)
+    assert len(b2b_catalog.calls) == 1
+    assert sorted(b2b_catalog.calls[0]) == sorted(seeded_catalog["products"][i].id for i in (0, 1))
+
+
+def test_http_catalog_client_calls_b2b_batch_endpoint(
+    client, auth_headers, cart_with_item, b2b_catalog, monkeypatch
+):
+    sent = []
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        sent.append({"url": url, "json": json, "headers": headers})
+        return httpx.Response(200, json=b2b_catalog.batch_products(json["product_ids"]))
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
+    monkeypatch.setattr(settings, "b2b_service_key", "svc-key")
+    set_b2b_client(B2BClient())  # default client: real HTTP adapter
+
+    response = client.get("/api/v1/cart", headers=auth_headers)
+    assert response.status_code == 200
+    assert response.json()["items"][0]["is_available"] is True
+    assert len(sent) == 1
+    assert sent[0]["url"] == "http://b2b.test/api/v1/public/products/batch"
+    assert sent[0]["json"] == {"product_ids": [cart_with_item["product"].id]}
+    assert sent[0]["headers"] == {"X-Service-Key": "svc-key"}
+
+
+@pytest.mark.parametrize("failure", ["status", "network"])
+def test_http_catalog_client_maps_b2b_failure_to_503(failure, monkeypatch):
+    def fake_post(url, json=None, headers=None, timeout=None):
+        if failure == "network":
+            raise httpx.ConnectError("down")
+        return httpx.Response(500)
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    with pytest.raises(Exception) as excinfo:
+        HttpB2BCatalogApi().batch_products([str(uuid.uuid4())])
+    assert excinfo.value.status_code == 503
+    assert excinfo.value.detail["code"] == "B2B_UNAVAILABLE"
+
+
+def test_add_requires_moderated_product(client, auth_headers, seeded_catalog, b2b_catalog, db_session):
+    product, other = seeded_catalog["products"]
+    sku, other_sku = seeded_catalog["skus"]
+    b2b_catalog.expose_hidden = True  # even if B2B returns the card, a non-MODERATED status is rejected
+    for status in ("ON_MODERATION", "CREATED", "BLOCKED", "HARD_BLOCKED"):
+        b2b_catalog.statuses[product.id] = status
+        response = client.post("/api/v1/cart/items", json={"sku_id": sku.id, "quantity": 1}, headers=auth_headers)
+        assert response.status_code == 404, status
+    assert client.get("/api/v1/cart", headers=auth_headers).json()["items"] == []
+
+    b2b_catalog.statuses.clear()
+    assert client.post("/api/v1/cart/items", json={"sku_id": sku.id, "quantity": 1}, headers=auth_headers).status_code == 200
+
+
+@pytest.mark.parametrize("b2b_returns_card", [True, False])
+def test_re_moderation_line_stays_unavailable_and_out_of_total(
+    client, auth_headers, buyer_id, cart_with_item, seeded_catalog, db_session, b2b_catalog, b2b_returns_card
+):
+    product, other = seeded_catalog["products"]
+    other_sku = seeded_catalog["skus"][1]
+    db_session.add(CartItem(user_id=buyer_id, sku_id=other_sku.id, quantity=1, unit_price_at_add=other_sku.price))
+    db_session.commit()
+    sku = cart_with_item["sku"]
+    assert sku.active_quantity >= cart_with_item["item"].quantity  # stock is fine
+
+    if b2b_returns_card:
+        b2b_catalog.expose_hidden = True
+        b2b_catalog.statuses[product.id] = "ON_MODERATION"
+    else:
+        product.status = "ON_MODERATION"  # B2B hides the product; last-known mirror labels the line
+        db_session.commit()
+
+    body = client.get("/api/v1/cart", headers=auth_headers).json()
+    lines = {i["sku_id"]: i for i in body["items"]}
+    assert len(lines) == 2  # the line is kept
+    line = lines[sku.id]
+    assert line["is_available"] is False
+    assert line["unavailable_reason"] == "PRODUCT_ON_MODERATION"
+    assert line["line_total"] == 0
+    assert body["subtotal"] == lines[other_sku.id]["line_total"] == other_sku.price
+    assert body["total_amount"] == body["subtotal"]
+    assert body["is_valid"] is False
+    issues = client.post("/api/v1/cart/validate", headers=auth_headers).json()["issues"]
+    assert [i["sku_id"] for i in issues] == [sku.id]
+    assert issues[0]["type"] == "PRODUCT_BLOCKED"
+
+
+@pytest.mark.parametrize(
+    "request_builder",
+    [
+        lambda sku_id: ("post", "/api/v1/cart/items", {"sku_id": sku_id}),
+        lambda sku_id: ("post", "/api/v1/cart/items", {"sku_id": sku_id, "quantity": 0}),
+        lambda sku_id: ("post", "/api/v1/cart/items", {"sku_id": sku_id, "quantity": "many"}),
+        lambda sku_id: ("post", "/api/v1/cart/items", {"sku_id": "not-a-uuid", "quantity": 1}),
+        lambda sku_id: ("post", "/api/v1/cart/items", {"quantity": 1}),
+        lambda sku_id: ("patch", f"/api/v1/cart/items/{sku_id}", {}),
+        lambda sku_id: ("patch", f"/api/v1/cart/items/{sku_id}", {"quantity": 0}),
+    ],
+)
+def test_invalid_cart_item_body_returns_400(client, auth_headers, cart_with_item, request_builder):
+    method, url, body = request_builder(cart_with_item["sku"].id)
+    response = getattr(client, method)(url, json=body, headers=auth_headers)
+    assert response.status_code == 400
+    assert response.json()["code"] == "INVALID_REQUEST"
+
+
+def test_re_add_is_capped_by_available_stock(client, auth_headers, cart_with_item):
+    sku = cart_with_item["sku"]  # 2 in cart, 5 in stock
+    too_many = client.post("/api/v1/cart/items", json={"sku_id": sku.id, "quantity": 4}, headers=auth_headers)
+    assert too_many.status_code == 409
+    assert too_many.json()["code"] == "INSUFFICIENT_STOCK"
+    assert client.get("/api/v1/cart", headers=auth_headers).json()["items"][0]["quantity"] == 2
+
+    exact = client.post("/api/v1/cart/items", json={"sku_id": sku.id, "quantity": 3}, headers=auth_headers)
+    assert exact.status_code == 200
+    assert exact.json()["items"][0]["quantity"] == 5
+
+
+def test_empty_cart_omits_updated_at(client, auth_headers):
+    body = client.get("/api/v1/cart", headers=auth_headers).json()
+    assert body["items"] == []
+    assert "updated_at" not in body
+
+
+def test_line_without_images_omits_image(client, auth_headers, cart_with_item, db_session):
+    sku, product = cart_with_item["sku"], cart_with_item["product"]
+    for image in list(sku.images):
+        db_session.delete(image)
+    for image in list(product.images):
+        db_session.delete(image)
+    db_session.commit()
+    body = client.get("/api/v1/cart", headers=auth_headers).json()
+    assert "image" not in body["items"][0]
+    assert "updated_at" in body
+
+
+def test_vanished_sku_keeps_line_with_product_uuid(
+    client, auth_headers, cart_with_item, b2b_catalog
+):
+    sku, product = cart_with_item["sku"], cart_with_item["product"]
+    b2b_catalog.removed_skus.add(sku.id)
+    b2b_catalog.expose_hidden = True  # the product card is still returned, but without this SKU
+
+    body = client.get("/api/v1/cart", headers=auth_headers).json()
+    item = body["items"][0]
+    assert item["sku_id"] == sku.id
+    assert str(uuid.UUID(item["product_id"])) == product.id
+    assert item["is_available"] is False
+    assert item["unavailable_reason"] == "PRODUCT_DELETED"
+    assert body["subtotal"] == 0
+
+    # also when B2B stops returning the product entirely
+    b2b_catalog.expose_hidden = False
+    item = client.get("/api/v1/cart", headers=auth_headers).json()["items"][0]
+    assert item["product_id"] == product.id
+    assert item["is_available"] is False

@@ -13,7 +13,18 @@ Base.metadata.create_all(bind=engine)
 
 
 @app.exception_handler(RequestValidationError)
-async def validation_exception_handler(_: Request, exc: RequestValidationError):
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    path = request.url.path.rstrip("/")
+    if request.method in {"POST", "PATCH"} and (path == "/api/v1/cart/items" or path.startswith("/api/v1/cart/items/")):
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID_REQUEST", "message": "Invalid cart item request"},
+        )
+    if request.method == "POST" and path == "/api/v1/auth/login":
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID_REQUEST", "message": "email and password are required"},
+        )
     return JSONResponse(
         status_code=422,
         content={"code": "validation_error", "message": str(exc.errors())},

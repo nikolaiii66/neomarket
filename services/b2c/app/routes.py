@@ -13,6 +13,7 @@ from app import services
 from app.schemas import (
     CartItemAddRequest,
     CartItemQuantityUpdate,
+    LoginRequest,
     OrderCancelRequest,
     OrderCreateRequest,
 )
@@ -96,6 +97,15 @@ def delete_cart(
 ):
     services.clear_cart(db, buyer_id, x_session_id)
     return Response(status_code=204)
+
+
+@router.post("/api/v1/auth/login")
+def auth_login(
+    payload: LoginRequest,
+    db: Annotated[Session, Depends(get_db)],
+    x_session_id: Annotated[str | None, Header(alias="X-Session-Id")] = None,
+):
+    return services.login_buyer(db, payload.email, payload.password, x_session_id)
 
 
 @router.post("/api/v1/cart/items")

@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
-from uuid import UUID
+from typing import Any, Protocol
+from uuid import NAMESPACE_URL, uuid5
 
+import httpx
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from app.config import settings
 from app.models import Product, SKU
 
 
@@ -19,6 +21,57 @@ class ReserveFailure:
     available: int | None = None
 
 
+class B2BCatalogApi(Protocol):
+    def batch_products(self, product_ids: list[str]) -> list[dict[str, Any]]:
+        """Returns ProductPublicResponse cards (b2b/openapi.yaml) for the visible subset of product ids."""
+
+
+class HttpB2BCatalogApi:
+    """POST {B2B_BASE_URL}/api/v1/public/products/batch with the B2C service key."""
+
+    def batch_products(self, product_ids: list[str]) -> list[dict[str, Any]]:
+        cards: list[dict[str, Any]] = []
+        for start in range(0, len(product_ids), MAX_BATCH):
+            chunk = product_ids[start : start + MAX_BATCH]
+            try:
+                response = httpx.post(
+                    settings.b2b_base_url.rstrip("/") + "/api/v1/public/products/batch",
+                    json={"product_ids": chunk},
+                    headers={"X-Service-Key": settings.b2b_service_key},
+                    timeout=settings.b2b_timeout_seconds,
+                )
+            except httpx.HTTPError as exc:
+                raise _b2b_unavailable() from exc
+            if response.status_code != 200:
+                raise _b2b_unavailable()
+            cards.extend(response.json())
+        return cards
+
+
+MAX_BATCH = 100
+
+
+def _b2b_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail={"code": "B2B_UNAVAILABLE", "message": "B2B service unavailable"},
+    )
+
+
+def _image_ref(images: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """ImageRef (b2c/openapi.yaml) for the first image by ordering; None when there is no image."""
+    if not images:
+        return None
+    first = sorted(images, key=lambda i: i.get("ordering", 0))[0]
+    return {
+        "id": first.get("id") or str(uuid5(NAMESPACE_URL, first["url"])),
+        "url": first["url"],
+        "alt": first.get("alt") or "",
+        "ordering": first.get("ordering", 0),
+        "is_main": first.get("ordering", 0) == 0,
+    }
+
+
 @dataclass
 class B2BClient:
     """Local/fake B2B client used by B2C for catalog enrichment and inventory.
@@ -28,6 +81,7 @@ class B2BClient:
     """
 
     unavailable: bool = False
+    catalog_api: B2BCatalogApi | None = None
     force_reserve_failures: list[ReserveFailure] = field(default_factory=list)
     force_unreserve_fail: bool = False
     reservations: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
@@ -40,50 +94,71 @@ class B2BClient:
                 detail={"code": "B2B_UNAVAILABLE", "message": "B2B service unavailable"},
             )
 
+    def catalog(self) -> B2BCatalogApi:
+        return self.catalog_api or HttpB2BCatalogApi()
+
     def enrich_skus(self, db: Session, sku_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Live view of SKUs for the cart: price, stock and status come from B2B at call time.
+
+        The local B2C tables only provide identity (sku -> product_id) and a last-known hint that is used
+        to label lines the B2B storefront no longer returns. B2B hides non-MODERATED, deleted and fully
+        out-of-stock products, so such lines come back with ``live=False``.
+        """
         self.raise_if_unavailable()
-        if not sku_ids:
+        unique_ids = list(dict.fromkeys(sku_ids))
+        if not unique_ids:
             return {}
         rows = db.scalars(
             select(SKU)
-            .where(SKU.id.in_(sku_ids))
+            .where(SKU.id.in_(unique_ids))
             .options(
                 selectinload(SKU.images),
-                selectinload(SKU.characteristics),
                 selectinload(SKU.product).selectinload(Product.images),
             )
         ).all()
+        local = {sku.id: sku for sku in rows}
+        product_ids = sorted({sku.product_id for sku in rows})
+        cards = {c["id"]: c for c in self.catalog().batch_products(product_ids)} if product_ids else {}
+
         result: dict[str, dict[str, Any]] = {}
-        for sku in rows:
+        for sku_id, sku in local.items():
             product = sku.product
-            image = None
-            if sku.images:
-                image = {
-                    "id": sku.images[0].id,
-                    "url": sku.images[0].url,
-                    "alt": sku.images[0].alt,
-                    "ordering": sku.images[0].ordering,
-                    "is_main": sku.images[0].is_main,
+            card = cards.get(sku.product_id)
+            live_sku = None
+            if card is not None:
+                live_sku = next((s for s in card.get("skus", []) if s["id"] == sku_id), None)
+            if card is not None and live_sku is not None:
+                result[sku_id] = {
+                    "sku_id": sku_id,
+                    "live": True,
+                    "sku_missing": False,
+                    "sku_name": live_sku["name"],
+                    "sku_code": live_sku.get("article") or sku.sku_code or sku_id,
+                    "price": int(live_sku["price"]),
+                    "active_quantity": int(live_sku["active_quantity"]),
+                    "product_id": card["id"],
+                    "product_title": card["title"],
+                    "product_status": card["status"],
+                    "product_deleted": False,
+                    "image": _image_ref((live_sku.get("images") or []) or (card.get("images") or [])),
                 }
-            elif product.images:
-                image = {
-                    "id": product.images[0].id,
-                    "url": product.images[0].url,
-                    "alt": product.images[0].alt,
-                    "ordering": product.images[0].ordering,
-                    "is_main": product.images[0].is_main,
-                }
-            result[sku.id] = {
-                "sku_id": sku.id,
+                continue
+            local_images = [
+                {"id": i.id, "url": i.url, "ordering": i.ordering} for i in (sku.images or product.images)
+            ]
+            result[sku_id] = {
+                "sku_id": sku_id,
+                "live": False,
+                "sku_missing": card is not None,
                 "sku_name": sku.name,
-                "sku_code": sku.sku_code or sku.id,
-                "price": sku.price,
-                "active_quantity": sku.active_quantity,
+                "sku_code": sku.sku_code or sku_id,
+                "price": None,
+                "active_quantity": 0,
                 "product_id": product.id,
                 "product_title": product.title,
-                "product_status": product.status,
-                "product_deleted": product.deleted,
-                "image": image,
+                "product_status": card["status"] if card is not None else product.status,
+                "product_deleted": bool(product.deleted or sku.deleted),
+                "image": _image_ref(local_images),
             }
         return result
 
