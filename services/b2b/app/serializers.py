@@ -6,49 +6,36 @@ from app.models import Product, SKU
 from app.schemas import (
     BlockingReasonOut,
     CharacteristicOut,
-    PublicCharacteristicOut,
     FieldReportOut,
     ImageOut,
     ProductOut,
-    ProductPublicOut,
+    ProductPublicShortOut,
     ProductServiceOut,
     SKUPublicOut,
     SKUOut,
 )
 
 
-def serialize_sku(sku: SKU, *, include_cost: bool = True) -> SKUOut | dict:
+def serialize_sku(sku: SKU) -> SKUOut:
     images = [ImageOut(id=UUID(i.id), url=i.url, ordering=i.ordering) for i in sorted(sku.images, key=lambda x: x.ordering)]
     chars = [CharacteristicOut(id=UUID(c.id), name=c.name, value=c.value) for c in sku.characteristics]
-    if include_cost:
-        return SKUOut(
-            id=UUID(sku.id),
-            product_id=UUID(sku.product_id),
-            name=sku.name,
-            price=sku.price,
-            discount=sku.discount,
-            cost_price=sku.cost_price,
-            stock_quantity=sku.stock_quantity,
-            active_quantity=max(sku.stock_quantity - sku.reserved_quantity, 0),
-            reserved_quantity=sku.reserved_quantity,
-            article=sku.article,
-            deleted=sku.deleted,
-            images=images,
-            characteristics=chars,
-            created_at=sku.created_at,
-            updated_at=sku.updated_at,
-        )
-    return {
-        "id": sku.id,
-        "product_id": sku.product_id,
-        "title": sku.name,
-        "price": sku.price,
-        "stock_quantity": max(sku.stock_quantity - sku.reserved_quantity, 0),
-        "available_quantity": max(sku.stock_quantity - sku.reserved_quantity, 0),
-        "deleted": sku.deleted,
-        "images": [i.model_dump(mode="json") for i in images],
-        "characteristics": [c.model_dump() for c in chars],
-    }
+    return SKUOut(
+        id=UUID(sku.id),
+        product_id=UUID(sku.product_id),
+        name=sku.name,
+        price=sku.price,
+        discount=sku.discount,
+        cost_price=sku.cost_price,
+        stock_quantity=sku.stock_quantity,
+        active_quantity=max(sku.stock_quantity - sku.reserved_quantity, 0),
+        reserved_quantity=sku.reserved_quantity,
+        article=sku.article,
+        deleted=sku.deleted,
+        images=images,
+        characteristics=chars,
+        created_at=sku.created_at,
+        updated_at=sku.updated_at,
+    )
 
 
 def serialize_product(product: Product) -> ProductOut:
@@ -140,23 +127,22 @@ def serialize_service_product(product: Product) -> ProductServiceOut:
     )
 
 
-def serialize_public_product(product: Product) -> ProductPublicOut:
-    visible_skus = [s for s in product.skus if not s.deleted]
-    public_skus = [serialize_sku(s, include_cost=False) for s in visible_skus]
-    prices = [s.price for s in visible_skus]
-    return ProductPublicOut(
+def catalog_min_price(product: Product) -> int | None:
+    prices = [s.price for s in product.skus if not s.deleted and s.stock_quantity - s.reserved_quantity > 0]
+    return min(prices) if prices else None
+
+
+def serialize_public_short(product: Product) -> ProductPublicShortOut:
+    images = sorted(product.images, key=lambda x: x.ordering)
+    return ProductPublicShortOut(
         id=UUID(product.id),
         title=product.title,
         slug=product.slug,
-        description=product.description,
+        status=product.status,  # type: ignore[arg-type]
         category_id=UUID(product.category_id),
-        images=[
-            ImageOut(id=UUID(i.id), url=i.url, ordering=i.ordering)
-            for i in sorted(product.images, key=lambda x: x.ordering)
-        ],
-        characteristics=[PublicCharacteristicOut(name=c.name, value=c.value) for c in product.characteristics],
-        skus=public_skus,  # type: ignore[arg-type]
-        min_price=min(prices) if prices else None,
+        min_price=catalog_min_price(product) or 0,
+        cover_image=images[0].url if images else None,
+        created_at=product.created_at,
     )
 
 

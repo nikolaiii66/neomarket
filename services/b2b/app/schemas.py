@@ -46,11 +46,6 @@ class CharacteristicOut(BaseModel):
     value: str
 
 
-class PublicCharacteristicOut(BaseModel):
-    name: str
-    value: str
-
-
 class ImageOut(BaseModel):
     id: UUID | None = None
     url: str
@@ -165,16 +160,22 @@ class ModerationEventRequest(BaseModel):
     field_reports: list[FieldReportIn] | None = None
 
 
-class ProductPublicOut(BaseModel):
+class ProductPublicShortOut(BaseModel):
     id: UUID
     title: str
     slug: str
-    description: str
+    status: ProductStatus
     category_id: UUID
-    images: list[ImageOut]
-    characteristics: list[PublicCharacteristicOut]
-    skus: list[dict]
-    min_price: int | None = None
+    min_price: int
+    cover_image: str | None = None
+    created_at: datetime
+
+
+class ProductPublicPage(BaseModel):
+    items: list[ProductPublicShortOut]
+    total_count: int
+    limit: int
+    offset: int
 
 
 class SKUPublicOut(BaseModel):
@@ -206,4 +207,4 @@ class ProductServiceOut(BaseModel):
 
 
 class PublicProductsBatchRequest(BaseModel):
-    product_ids: list[UUID] = Field(default_factory=list, max_length=100)
+    product_ids: list[UUID] = Field(max_length=100)

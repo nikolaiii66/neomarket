@@ -34,7 +34,7 @@ from app.schemas import (
     UnreserveRequest,
 )
 from app.outbox import enqueue_moderation_event, moderation_snapshot, safe_dispatch_pending_moderation_events
-from app.serializers import is_visible_for_b2c, serialize_product, serialize_public_product
+from app.serializers import catalog_min_price, is_visible_for_b2c, serialize_product
 
 DEFAULT_REASON_TITLE = "Blocking reason"
 
@@ -192,15 +192,54 @@ def delete_product_for_seller(db: Session, seller_id: str, product_id: str) -> N
     db.commit()
 
 
+CATALOG_SORTS = ("price_asc", "price_desc", "created_desc", "popular")
+
+
+def _norm_key(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", value.strip().lower()).strip("_")
+
+
+def _norm_value(value: str) -> str:
+    return value.strip().lower()
+
+
+def _characteristic_pairs(product: Product) -> set[tuple[str, str]]:
+    pairs = {(_norm_key(c.name), _norm_value(c.value)) for c in product.characteristics}
+    for sku in product.skus:
+        if not sku.deleted:
+            pairs |= {(_norm_key(c.name), _norm_value(c.value)) for c in sku.characteristics}
+    return pairs
+
+
+def _category_subtree(db: Session, category_id: str) -> set[str]:
+    ids = {category_id}
+    frontier = [category_id]
+    while frontier:
+        children = db.scalars(select(Category.id).where(Category.parent_id.in_(frontier))).all()
+        frontier = [c for c in children if c not in ids]
+        ids.update(frontier)
+    return ids
+
+
 def list_public_products(
     db: Session,
     *,
     limit: int = 20,
     offset: int = 0,
     ids: list[str] | None = None,
-) -> list[Product]:
-    """B2C catalog: MODERATED + not deleted + in-stock. Optional ids = visible subset only."""
-    stmt = select(Product).options(
+    category_id: str | None = None,
+    search: str | None = None,
+    min_price: int | None = None,
+    max_price: int | None = None,
+    seller_id: str | None = None,
+    filters: dict[str, list[str]] | None = None,
+    sort: str = "created_desc",
+) -> tuple[list[Product], int]:
+    """B2C catalog page: visible products only; filters and sort are applied before pagination.
+
+    Returns (page_items, total_count) where total_count is the number of matches before pagination.
+    """
+    stmt = select(Product).where(Product.status == "MODERATED", Product.deleted.is_(False)).options(
         selectinload(Product.images),
         selectinload(Product.characteristics),
         selectinload(Product.skus).selectinload(SKU.images),
@@ -208,15 +247,47 @@ def list_public_products(
     )
     if ids is not None:
         if not ids:
-            return []
+            return [], 0
         stmt = stmt.where(Product.id.in_(ids))
-    products = db.scalars(stmt).all()
-    visible = [p for p in products if is_visible_for_b2c(p)]
-    if ids is not None:
-        # Preserve request order; never 404 for missing/hidden ids.
-        by_id = {p.id: p for p in visible}
-        return [by_id[i] for i in ids if i in by_id]
-    return visible[offset : offset + limit]
+    if category_id:
+        stmt = stmt.where(Product.category_id.in_(_category_subtree(db, category_id)))
+    if seller_id:
+        stmt = stmt.where(Product.seller_id == seller_id)
+
+    matched = [p for p in db.scalars(stmt).all() if is_visible_for_b2c(p)]
+
+    if search:
+        needle = search.strip().lower()
+        matched = [p for p in matched if needle in p.title.lower() or needle in p.description.lower()]
+    if min_price is not None or max_price is not None:
+        def in_range(product: Product) -> bool:
+            price = catalog_min_price(product)
+            return (
+                price is not None
+                and (min_price is None or price >= min_price)
+                and (max_price is None or price <= max_price)
+            )
+
+        matched = [p for p in matched if in_range(p)]
+    if filters:
+        wanted = {_norm_key(k): {_norm_value(v) for v in vals} for k, vals in filters.items() if vals}
+
+        def has_all(product: Product) -> bool:
+            pairs = _characteristic_pairs(product)
+            return all(any((key, value) in pairs for value in values) for key, values in wanted.items())
+
+        matched = [p for p in matched if has_all(p)]
+
+    by_newest = sorted(matched, key=lambda p: (p.created_at, p.id), reverse=True)
+    if sort == "price_asc":
+        ordered = sorted(by_newest, key=lambda p: catalog_min_price(p) or 0)
+    elif sort == "price_desc":
+        ordered = sorted(by_newest, key=lambda p: catalog_min_price(p) or 0, reverse=True)
+    elif sort == "popular":
+        ordered = sorted(by_newest, key=lambda p: sum(s.reserved_quantity for s in p.skus), reverse=True)
+    else:
+        ordered = by_newest
+    return ordered[offset : offset + limit], len(ordered)
 
 
 def get_public_product(db: Session, product_id: str) -> Product:
@@ -227,7 +298,22 @@ def get_public_product(db: Session, product_id: str) -> Product:
 
 
 def batch_public_products(db: Session, product_ids: list[str]) -> list[Product]:
-    return list_public_products(db, ids=product_ids, limit=max(len(product_ids), 1), offset=0)
+    """Visible subset of the requested ids, in request order (duplicates collapsed, no 404 for hidden)."""
+    unique_ids = list(dict.fromkeys(product_ids))
+    if not unique_ids:
+        return []
+    stmt = (
+        select(Product)
+        .where(Product.id.in_(unique_ids))
+        .options(
+            selectinload(Product.images),
+            selectinload(Product.characteristics),
+            selectinload(Product.skus).selectinload(SKU.images),
+            selectinload(Product.skus).selectinload(SKU.characteristics),
+        )
+    )
+    by_id = {p.id: p for p in db.scalars(stmt).all() if is_visible_for_b2c(p)}
+    return [by_id[i] for i in unique_ids if i in by_id]
 
 
 def _hash_payload(data: dict) -> str:
@@ -464,6 +550,5 @@ __all__ = [
     "unreserve",
     "apply_moderation_event",
     "serialize_product",
-    "serialize_public_product",
     "ensure_category",
 ]

@@ -2,8 +2,10 @@
 
 Реализация канон-flow `catalog-for-b2c`:
 
-- `GET /api/v1/public/products` + `X-Service-Key` — только `MODERATED`, `deleted=false`, in-stock
-- `?ids=` / `POST /api/v1/public/products/batch` — видимый subset без 404 на скрытые
+- `GET /api/v1/public/products` + `X-Service-Key` → страница `{items, total_count, limit, offset}`; `items` — `ProductPublicShortResponse` (`id, title, slug, status, category_id, min_price, cover_image, created_at`). Только `MODERATED`, `deleted=false`, есть доступный остаток
+- фильтры и сортировка применяются **до** пагинации, `total_count` — число совпадений: `category_id` (с подкатегориями), `search` (≥3 символов, по title/description), `min_price`/`max_price` (по минимальной цене доступных SKU), `seller_id`, `filters[<name>]=v` (deepObject; значения одного ключа — OR, разные ключи — AND; по характеристикам товара и SKU, имя в snake_case); `sort`: `created_desc` (по умолчанию), `price_asc`, `price_desc`, `popular` (по суммарному reserved_quantity — прокси популярности)
+- `POST /api/v1/public/products/batch` (`product_ids` обязателен, ≤100) и `GET /public/products/{id}` → `ProductPublicResponse` (`seller_id, status, created_at, updated_at`; SKU: `name, discount, active_quantity, article`; у характеристик товара и SKU `id`). Видимый subset в порядке запроса, без дублей и без 404 на скрытые
+- расширение вне канона: `?ids=` сужает каталог до списка id
 - ответ без `cost_price` и `reserved_quantity`
 - без ключа → `401`
 
@@ -15,13 +17,9 @@
 - `catalog_response_has_no_cost_price`
 - `batch_ids_returns_visible_subset`
 
-GHA: `b2b-tests`. Локально:
+Дополнительно (фидбек ментора): `catalog_excludes_deleted_and_zero_stock_products`, `catalog_pagination_reports_total_count`, `catalog_sort_changes_first_page_and_defaults_to_created_desc`, `catalog_filters_by_category_search_price_and_seller`, `catalog_filters_by_characteristics`, `batch_validates_product_ids`; `batch_ids_returns_visible_subset` теперь ходит через POST.
 
-```
-$ cd services/b2b && python3 -m pytest -q tests/test_us_b2b_07_public_catalog.py
-.....                                                                    [100%]
-5 passed
-```
+GHA: `b2b-tests`. Локально: `cd services/b2b && python3 -m pytest -q` → 59 passed.
 
 ### ADR — разграничение режимов
 
