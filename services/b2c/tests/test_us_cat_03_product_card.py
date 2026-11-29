@@ -1,6 +1,23 @@
 """US-CAT-03: buyer product card — full SKUs, no seller-internal field leaks."""
 
+import uuid
+
+import httpx
+import pytest
+
+from app.b2b_client import B2BClient, HttpB2BCatalogApi, set_b2b_client
+from app.config import settings
+from app.models import SKU, SKUImage
 from app.serializers import FORBIDDEN_BUYER_SKU_FIELDS
+from tests.conftest import _make_product
+
+
+def assert_image_ref(image):
+    """ImageRef (b2c/openapi.yaml): required id (uuid), url, ordering >= 0."""
+    assert {"id", "url", "ordering"} <= set(image)
+    assert str(uuid.UUID(image["id"])) == image["id"]
+    assert isinstance(image["url"], str) and image["url"].startswith("https://")
+    assert isinstance(image["ordering"], int) and image["ordering"] >= 0
 
 
 def test_product_card_returns_full_data_with_skus(client, product_card_data):
@@ -12,13 +29,23 @@ def test_product_card_returns_full_data_with_skus(client, product_card_data):
     assert body["id"] == product.id
     assert body["title"] == product.title
     assert body["description"] == product.description
-    assert body["images"] == [image.url for image in product.images]
+    assert len(product.images) >= 1
+    assert body["images"] == [
+        {"id": image.id, "url": image.url, "alt": "", "ordering": image.ordering, "is_main": image.ordering == 0}
+        for image in product.images
+    ]
+    for image in body["images"]:
+        assert_image_ref(image)
     assert [item["name"] for item in body["skus"]] == [sku.name for sku in skus]
     assert len(body["skus"]) == 2
     for sku_out, sku in zip(body["skus"], skus, strict=False):
         assert sku_out["price"] == sku.price
         assert "available_quantity" in sku_out
         assert "in_stock" in sku_out
+        assert sku_out["images"], "SKU photos are returned as ImageRef objects"
+        for image in sku_out["images"]:
+            assert_image_ref(image)
+        assert sku_out["images"][0]["id"] == sku.images[0].id
     assert "discount" in body
 
 
@@ -75,3 +102,102 @@ def test_discount_from_old_price(client, product_card_data, db_session):
     assert matched["discount"] == 2000
     assert matched["old_price"] == sku.old_price
     assert body["discount"] >= 2000
+
+
+def test_min_price_ignores_unavailable_cheaper_sku_but_keeps_it_visible(client, out_of_stock_sku_product, db_session):
+    product = out_of_stock_sku_product["base_product"]
+    sold_out, in_stock = out_of_stock_sku_product["skus"]
+    sold_out.price = 100  # cheaper, but out of stock
+    in_stock.price = 5000
+    db_session.commit()
+
+    body = client.get(f"/api/v1/products/{product.id}").json()
+    assert body["min_price"] == 5000
+    assert body["price"] == 5000
+    by_name = {s["name"]: s for s in body["skus"]}
+    assert by_name["OOS"]["price"] == 100
+    assert by_name["OOS"]["in_stock"] is False and by_name["OOS"]["available_quantity"] == 0
+    assert by_name["InStock"]["in_stock"] is True
+
+    # the list card agrees with the detail card
+    listed = client.get("/api/v1/catalog/products", params={"category_id": product.category_id}).json()
+    assert listed["items"][0]["min_price"] == 5000
+
+
+def test_card_reflects_b2b_approve_and_block_transitions(client, product_card_data, b2b_catalog, db_session):
+    product = product_card_data["base_product"]
+    url = f"/api/v1/products/{product.id}"
+    assert product.status == "MODERATED"  # the stale B2C row never changes in this test
+
+    b2b_catalog.statuses[product.id] = "CREATED"
+    assert client.get(url).status_code == 404  # created in B2B, not approved yet
+
+    b2b_catalog.statuses[product.id] = "ON_MODERATION"
+    assert client.get(url).status_code == 404
+
+    b2b_catalog.statuses[product.id] = "MODERATED"  # approved in B2B
+    approved = client.get(url)
+    assert approved.status_code == 200
+    assert approved.json()["status"] == "MODERATED"
+
+    b2b_catalog.statuses[product.id] = "BLOCKED"  # blocked in B2B
+    assert client.get(url).status_code == 404
+    assert client.get(f"/api/v1/catalog/products/{product.id}").status_code == 404
+
+    b2b_catalog.statuses[product.id] = "MODERATED"  # unblocked / re-approved
+    assert client.get(url).status_code == 200
+    db_session.refresh(product)
+    assert product.status == "MODERATED"
+    assert b2b_catalog.card_calls, "the card is read from B2B on every request"
+
+
+def test_card_for_product_unknown_to_b2c_tables_comes_from_b2b(client, product_card_data, b2b_catalog):
+    product = product_card_data["base_product"]
+    first = product_card_data["skus"][0]
+    b2b_catalog.prices[first.id] = 777777
+    b2b_catalog.stock[first.id] = 1
+    body = client.get(f"/api/v1/products/{product.id}").json()
+    sku = next(s for s in body["skus"] if s["id"] == first.id)
+    assert sku["price"] == 777777 and sku["available_quantity"] == 1
+    assert body["min_price"] == min(s["price"] for s in body["skus"] if s["in_stock"])
+
+
+def test_product_with_no_stock_left_in_b2b_is_not_found(client, product_card_data, b2b_catalog):
+    product = product_card_data["base_product"]
+    b2b_catalog.stock.update({s.id: 0 for s in product_card_data["skus"]})
+    assert client.get(f"/api/v1/products/{product.id}").status_code == 404
+
+
+def test_unknown_product_is_404(client):
+    assert client.get(f"/api/v1/products/{uuid.uuid4()}").status_code == 404
+
+
+def test_card_b2b_unavailable_is_503_not_404(client, product_card_data, b2b_catalog):
+    b2b_catalog.unavailable = True
+    response = client.get(f"/api/v1/products/{product_card_data['base_product'].id}")
+    assert response.status_code == 503
+    assert response.json()["code"] == "B2B_UNAVAILABLE"
+
+
+@pytest.mark.parametrize(("b2b_status", "expected"), [(404, 404), (500, 503)])
+def test_http_adapter_maps_b2b_statuses(client, monkeypatch, b2b_status, expected):
+    sent = {}
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        sent.update(url=url, headers=headers)
+        return httpx.Response(b2b_status)
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
+    monkeypatch.setattr(settings, "b2b_service_key", "svc-key")
+    set_b2b_client(B2BClient())
+    product_id = str(uuid.uuid4())
+    response = client.get(f"/api/v1/products/{product_id}")
+    assert response.status_code == expected
+    assert sent["url"] == f"http://b2b.test/api/v1/public/products/{product_id}"
+    assert sent["headers"] == {"X-Service-Key": "svc-key"}
+
+
+def test_http_adapter_returns_card_json(monkeypatch):
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: httpx.Response(200, json={"id": "x"}))
+    assert HttpB2BCatalogApi().get_product("x") == {"id": "x"}
