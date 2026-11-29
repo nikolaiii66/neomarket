@@ -2,8 +2,13 @@
 
 import uuid
 
+import httpx
+import pytest
+
 from app.auth import create_access_token
-from app.models import Order, OrderItem
+from app.b2b_client import B2BClient, set_b2b_client
+from app.config import settings
+from app.models import CartItem, Order, OrderItem
 from app.serializers import append_status_history
 
 
@@ -73,19 +78,21 @@ def test_unreserve_failure_transitions_to_cancel_pending(
     assert body["status_history"][-1]["status"] == "CANCEL_PENDING"
 
 
-def test_cancel_assembling_order_returns_409(
-    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog
+@pytest.mark.parametrize("status", ["CREATED", "PAID", "ASSEMBLING", "DELIVERING"])
+def test_cancel_allowed_until_handover(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, b2b_catalog, status
 ):
     sku = seeded_catalog["skus"][0]
     product = seeded_catalog["products"][0]
-    order = _seed_order(
-        db_session, buyer_id, address, payment_method, sku, product, status="ASSEMBLING"
-    )
+    order = _seed_order(db_session, buyer_id, address, payment_method, sku, product, status=status)
     response = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers)
-    assert response.status_code == 409
+    assert response.status_code == 200
     body = response.json()
-    assert body["code"] == "CANCEL_NOT_ALLOWED"
-    assert body["details"]["current_status"] == "ASSEMBLING"
+    assert body["status"] == "CANCELLED"
+    assert [h["status"] for h in body["status_history"]] == [status, "CANCEL_PENDING", "CANCELLED"]
+    assert b2b_catalog.unreserve_calls == [
+        {"order_id": order.id, "items": [{"sku_id": sku.id, "quantity": 1}]}
+    ]
 
 
 def test_other_user_order_returns_404(
@@ -105,19 +112,19 @@ def test_other_user_order_returns_404(
     assert body["message"] == "Order not found"
 
 
-def test_cancel_delivered_order_returns_409(
-    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog
+@pytest.mark.parametrize("status", ["DELIVERED", "CANCELLED"])
+def test_cancel_after_delivery_returns_409(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, b2b_catalog, status
 ):
     sku = seeded_catalog["skus"][0]
     product = seeded_catalog["products"][0]
-    order = _seed_order(
-        db_session, buyer_id, address, payment_method, sku, product, status="DELIVERED"
-    )
+    order = _seed_order(db_session, buyer_id, address, payment_method, sku, product, status=status)
     response = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers)
     assert response.status_code == 409
     body = response.json()
     assert body["code"] == "CANCEL_NOT_ALLOWED"
-    assert body["details"]["current_status"] == "DELIVERED"
+    assert body["details"]["current_status"] == status
+    assert b2b_catalog.unreserve_calls == []
 
 
 def test_cancel_order_not_authorized_returns_401(
@@ -148,3 +155,140 @@ def test_cancel_with_restore_cart(
     cart = client.get("/api/v1/cart", headers=auth_headers)
     assert len(cart.json()["items"]) == 1
     assert cart.json()["items"][0]["sku_id"] == sku.id
+
+
+def _checkout(client, auth_headers, buyer_id, address, payment_method, sku, db_session, quantity=2):
+    db_session.add(CartItem(user_id=buyer_id, sku_id=sku.id, quantity=quantity, unit_price_at_add=sku.price))
+    db_session.commit()
+    response = client.post(
+        "/api/v1/orders",
+        headers={**auth_headers, "Idempotency-Key": str(uuid.uuid4())},
+        json={"address_id": address.id, "payment_method_id": payment_method.id},
+    )
+    assert response.status_code == 201
+    return response.json()["id"]
+
+
+def test_cancel_releases_stock_reserved_in_b2b(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, b2b_catalog
+):
+    sku = seeded_catalog["skus"][0]
+    before = sku.active_quantity
+    order_id = _checkout(client, auth_headers, buyer_id, address, payment_method, sku, db_session)
+    db_session.refresh(sku)
+    assert (sku.active_quantity, sku.reserved_quantity) == (before - 2, 2)  # reserved in B2B by checkout
+
+    response = client.post(f"/api/v1/orders/{order_id}/cancel", headers=auth_headers)
+    assert response.status_code == 200 and response.json()["status"] == "CANCELLED"
+    db_session.refresh(sku)
+    assert (sku.active_quantity, sku.reserved_quantity) == (before, 0)  # B2B stock came back, once
+    assert b2b_catalog.unreserve_calls[0]["order_id"] == order_id
+
+
+def test_repeated_unreserve_for_same_order_does_not_increase_stock_twice(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, b2b_catalog
+):
+    sku = seeded_catalog["skus"][0]
+    before = sku.active_quantity
+    order_id = _checkout(client, auth_headers, buyer_id, address, payment_method, sku, db_session)
+
+    b2b_catalog.fail_unreserve = True
+    pending = client.post(f"/api/v1/orders/{order_id}/cancel", headers=auth_headers)
+    assert pending.json()["status"] == "CANCEL_PENDING"
+    db_session.refresh(sku)
+    assert sku.active_quantity == before - 2  # nothing released while B2B is failing
+
+    b2b_catalog.fail_unreserve = False
+    retried = client.post(f"/api/v1/orders/{order_id}/cancel", headers=auth_headers)
+    assert retried.status_code == 200 and retried.json()["status"] == "CANCELLED"
+    assert [h["status"] for h in retried.json()["status_history"]] == [
+        "PAID",
+        "CANCEL_PENDING",
+        "CANCELLED",
+    ]
+    again = client.post(f"/api/v1/orders/{order_id}/cancel", headers=auth_headers)
+    assert again.status_code == 409  # already CANCELLED, no second unreserve
+    items = [{"sku_id": sku.id, "quantity": 2}]
+    b2b_catalog.unreserve(order_id=order_id, items=items)  # B2B-level replay of the same order_id
+    db_session.refresh(sku)
+    assert (sku.active_quantity, sku.reserved_quantity) == (before, 0)
+
+
+def test_cancel_unreserves_via_b2b_http_endpoint(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, monkeypatch
+):
+    sku = seeded_catalog["skus"][0]
+    product = seeded_catalog["products"][0]
+    order = _seed_order(db_session, buyer_id, address, payment_method, sku, product, status="ASSEMBLING")
+    sent = []
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        sent.append({"url": url, "json": json, "headers": headers})
+        return httpx.Response(
+            200, json={"order_id": json["order_id"], "status": "UNRESERVED", "processed_at": "2026-01-01T00:00:00Z"}
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
+    monkeypatch.setattr(settings, "b2b_service_key", "svc-key")
+    set_b2b_client(B2BClient())
+    response = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers)
+    assert response.status_code == 200 and response.json()["status"] == "CANCELLED"
+    assert sent == [
+        {
+            "url": "http://b2b.test/api/v1/inventory/unreserve",
+            "json": {"order_id": order.id, "items": [{"sku_id": sku.id, "quantity": 1}]},
+            "headers": {"X-Service-Key": "svc-key"},
+        }
+    ]
+
+
+@pytest.mark.parametrize("failure", ["connect_error", "server_error", "conflict"])
+def test_b2b_http_unreserve_failure_keeps_cancel_pending(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, monkeypatch, failure
+):
+    sku = seeded_catalog["skus"][0]
+    product = seeded_catalog["products"][0]
+    order = _seed_order(db_session, buyer_id, address, payment_method, sku, product, status="PAID")
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        if failure == "connect_error":
+            raise httpx.ConnectError("down")
+        return httpx.Response(500 if failure == "server_error" else 409, json={"code": "unreserve_conflict"})
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    set_b2b_client(B2BClient())
+    response = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers)
+    assert response.status_code == 200
+    assert response.json()["status"] == "CANCEL_PENDING"
+    assert response.json()["status_history"][-1]["status"] == "CANCEL_PENDING"
+
+
+def test_cancel_pending_does_not_restore_cart_until_cancelled(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, b2b_catalog
+):
+    sku = seeded_catalog["skus"][0]
+    product = seeded_catalog["products"][0]
+    order = _seed_order(db_session, buyer_id, address, payment_method, sku, product, status="PAID")
+    b2b_catalog.fail_unreserve = True
+    pending = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers, json={"restore_cart": True})
+    assert pending.json()["status"] == "CANCEL_PENDING"
+    assert client.get("/api/v1/cart", headers=auth_headers).json()["items"] == []
+    b2b_catalog.fail_unreserve = False
+    done = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers, json={"restore_cart": True})
+    assert done.json()["status"] == "CANCELLED"
+    assert len(client.get("/api/v1/cart", headers=auth_headers).json()["items"]) == 1
+
+
+def test_cancelled_order_address_has_no_null_optional_fields(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog
+):
+    sku = seeded_catalog["skus"][0]
+    product = seeded_catalog["products"][0]
+    address.apartment = None
+    address.comment = None
+    db_session.commit()
+    order = _seed_order(db_session, buyer_id, address, payment_method, sku, product, status="PAID")
+    body = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers).json()
+    assert None not in body["address"].values()
+    assert "apartment" not in body["address"] and "comment" not in body["address"]

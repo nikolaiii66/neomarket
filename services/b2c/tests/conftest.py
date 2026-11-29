@@ -71,6 +71,7 @@ class FakeB2BCatalog:
         self.fail_unreserve = False
         self.before_reserve = None
         self._reserve_results: dict[str, dict] = {}
+        self._unreserved_orders: set[str] = set()
 
     def _card(self, product):
         status = self.statuses.get(product.id, product.status)
@@ -185,6 +186,9 @@ class FakeB2BCatalog:
             from fastapi import HTTPException
 
             raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "unreserve down"})
+        if order_id in self._unreserved_orders:
+            return  # B2B unreserve is idempotent per order_id: a repeat releases nothing
+        self._unreserved_orders.add(order_id)
         self.db.expire_all()
         for item in items:
             sku = self.db.get(SKU, item["sku_id"])

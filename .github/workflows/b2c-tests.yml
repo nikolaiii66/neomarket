@@ -47,6 +47,6 @@ jobs:
         run: |
           python -m pytest -q \
             tests/test_us_ord_03_cancel.py \
-            -k "cancel_paid_order_transitions_to_cancelled or unreserve_failure_transitions_to_cancel_pending or cancel_assembling_order_returns_409 or other_user_order_returns_404"
+            -k "cancel_paid_order_transitions_to_cancelled or unreserve_failure_transitions_to_cancel_pending or cancel_allowed_until_handover or cancel_after_delivery_returns_409 or other_user_order_returns_404 or releases_stock_reserved_in_b2b or repeated_unreserve or unreserves_via_b2b_http or http_unreserve_failure or no_null_optional_fields"
       - name: Run full B2C suite
         run: python -m pytest -q
