@@ -320,3 +320,51 @@ def test_sku_of_other_seller_returns_403(client, category_id, auth_headers):
     product = _create_product(client, auth_headers, category_id)
     other = {"Authorization": f"Bearer {create_access_token(str(uuid4()))}"}
     assert _add_sku(client, other, product["id"]).status_code == 403
+
+
+def _edit(client, auth_headers, product_id, **body):
+    return client.put(f"/api/v1/products/{product_id}", headers=auth_headers, json=body)
+
+
+def test_seller_edit_during_review_emits_edited_with_before_and_after(
+    client, auth_headers, category_id, moderation_calls
+):
+    product = _create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product["id"])
+    assert _status(client, auth_headers, product["id"]) == "ON_MODERATION"
+
+    response = _edit(client, auth_headers, product["id"], title="New title", description="New desc")
+    assert response.status_code == 200
+
+    assert _status(client, auth_headers, product["id"]) == "ON_MODERATION"
+    assert [c["json"]["event_type"] for c in moderation_calls] == ["PRODUCT_CREATED", "PRODUCT_EDITED"]
+    payload = moderation_calls[1]["json"]["payload"]
+    assert payload["product_id"] == product["id"]
+    assert payload["json_before"]["title"] == "Phone"
+    assert payload["json_after"]["title"] == "New title"
+    assert payload["json_after"]["description"] == "New desc"
+    assert moderation_calls[1]["headers"] == {"X-Service-Key": "test-moderation-key"}
+
+
+def test_seller_edit_of_moderated_product_returns_it_to_moderation(
+    client, auth_headers, category_id, moderation_headers, moderation_calls
+):
+    product = _create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product["id"])
+    moderate_product(client, moderation_headers, product["id"], "MODERATED")
+
+    assert _edit(client, auth_headers, product["id"], description="Changed").status_code == 200
+    assert _status(client, auth_headers, product["id"]) == "ON_MODERATION"
+    assert [c["json"]["event_type"] for c in moderation_calls] == ["PRODUCT_CREATED", "PRODUCT_EDITED"]
+
+
+def test_seller_edit_without_change_or_before_first_sku_emits_nothing(
+    client, auth_headers, category_id, moderation_calls
+):
+    product = _create_product(client, auth_headers, category_id)
+    assert _edit(client, auth_headers, product["id"], title="Early edit").status_code == 200
+    assert moderation_calls == []  # CREATED: Moderation has no ticket yet
+
+    create_sku(client, auth_headers, product["id"])
+    assert _edit(client, auth_headers, product["id"], title="Early edit").status_code == 200  # unchanged
+    assert [c["json"]["event_type"] for c in moderation_calls] == ["PRODUCT_CREATED"]

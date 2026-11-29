@@ -96,6 +96,7 @@ def test_hard_block_event_carries_hard_block_true(client, db_session) -> None:
 
 
 def test_any_modify_on_hard_blocked_returns_403(client, db_session) -> None:
+    """Block/decline of a hard-blocked product: 403. Approve is a state conflict, see MOD-03 (409)."""
     moderator_id = str(uuid.uuid4())
     card = make_card(db_session, moderator_id=moderator_id)
     card.status = ModerationCard.Status.HARD_BLOCKED
@@ -104,13 +105,11 @@ def test_any_modify_on_hard_blocked_returns_403(client, db_session) -> None:
     headers = moderator_headers(moderator_id)
 
     mutations = [
-        client.post(f"/api/v1/products/{card.product_id}/approve", json={}, headers=headers),
         client.post(
             f"/api/v1/products/{card.product_id}/decline",
             json={"blocking_reason_id": reason.id, "field_reports": []},
             headers=headers,
         ),
-        client.post(f"/api/v1/tickets/{card.id}/approve", json={}, headers=headers),
         client.post(
             f"/api/v1/tickets/{card.id}/block",
             json={"blocking_reason_ids": [reason.id], "field_reports": []},

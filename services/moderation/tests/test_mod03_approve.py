@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import base64
+import json
 import uuid
 
+import httpx
+import pytest
 from sqlalchemy import select
 
 from app.config import settings
@@ -144,3 +148,115 @@ def test_missing_moderator_identity_returns_401(client, db_session) -> None:
 
     assert response.status_code == 401
     assert response.json()["code"] == "UNAUTHORIZED"
+
+
+def _decision_state(db_session, card):
+    db_session.expire_all()
+    db_session.refresh(card)
+    events = db_session.scalars(select(OutgoingModerationEvent).where(OutgoingModerationEvent.card_id == card.id)).all()
+    return card.status, [e for e in events if e.delivered]
+
+
+@pytest.mark.parametrize("route", ["product", "ticket"])
+def test_approve_without_configured_b2b_keeps_ticket_in_review(client, db_session, b2b_recipient, route) -> None:
+    settings.b2b_base_url = ""
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    path = f"/api/v1/products/{card.product_id}/approve" if route == "product" else f"/api/v1/tickets/{card.id}/approve"
+
+    response = client.post(path, json={}, headers=moderator_headers(moderator_id))
+
+    assert response.status_code >= 500
+    assert response.json()["code"] == "B2B_EVENT_FAILED"
+    status, delivered = _decision_state(db_session, card)
+    assert status == ModerationCard.Status.IN_REVIEW
+    assert delivered == []
+    assert b2b_recipient.calls == []
+
+
+@pytest.mark.parametrize("failure", ["connect_error", "timeout", "server_error", "rejected"])
+def test_failed_delivery_keeps_ticket_in_review_and_retry_succeeds(client, db_session, b2b_recipient, failure) -> None:
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    if failure == "connect_error":
+        b2b_recipient.error = httpx.ConnectError("b2b down")
+    elif failure == "timeout":
+        b2b_recipient.error = httpx.ReadTimeout("b2b slow")
+    else:
+        b2b_recipient.status_code = 500 if failure == "server_error" else 409
+
+    response = client.post(
+        f"/api/v1/products/{card.product_id}/approve", json={}, headers=moderator_headers(moderator_id)
+    )
+    assert response.status_code >= 500
+    status, delivered = _decision_state(db_session, card)
+    assert status == ModerationCard.Status.IN_REVIEW and delivered == []
+    assert card.decision_at is None and card.assigned_moderator_id == moderator_id
+
+    b2b_recipient.error = None
+    b2b_recipient.status_code = 200
+    retry = client.post(
+        f"/api/v1/products/{card.product_id}/approve", json={}, headers=moderator_headers(moderator_id)
+    )
+    assert retry.status_code == 200 and retry.json()["status"] == "MODERATED"
+    status, delivered = _decision_state(db_session, card)
+    assert status == ModerationCard.Status.MODERATED and len(delivered) == 1
+
+
+def test_failed_block_delivery_keeps_ticket_in_review(client, db_session, b2b_recipient) -> None:
+    from app.models import BlockingReason
+
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    reason = db_session.scalar(select(BlockingReason).where(BlockingReason.hard_block.is_(False)))
+    b2b_recipient.error = httpx.ConnectError("b2b down")
+
+    response = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        json={"blocking_reason_ids": [reason.id], "field_reports": []},
+        headers=moderator_headers(moderator_id),
+    )
+
+    assert response.status_code >= 500
+    assert _decision_state(db_session, card) == (ModerationCard.Status.IN_REVIEW, [])
+
+
+@pytest.mark.parametrize("route", ["product", "ticket"])
+@pytest.mark.parametrize(
+    ("status", "own_card", "expected_status", "expected_code"),
+    [
+        (ModerationCard.Status.IN_REVIEW, False, 403, "NOT_ASSIGNED"),
+        (ModerationCard.Status.HARD_BLOCKED, True, 409, "HARD_BLOCKED"),
+        (ModerationCard.Status.HARD_BLOCKED, False, 409, "HARD_BLOCKED"),
+        (ModerationCard.Status.PENDING, True, 409, "INVALID_STATUS"),
+        (ModerationCard.Status.MODERATED, True, 409, "INVALID_STATUS"),
+    ],
+    ids=["foreign-moderator", "hard-blocked", "hard-blocked-foreign", "pending", "already-moderated"],
+)
+def test_approve_status_codes_are_aligned_on_both_routes(
+    client, db_session, route, status, own_card, expected_status, expected_code
+) -> None:
+    owner = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=owner, status=status)
+    caller = owner if own_card else str(uuid.uuid4())
+    path = f"/api/v1/products/{card.product_id}/approve" if route == "product" else f"/api/v1/tickets/{card.id}/approve"
+
+    response = client.post(path, json={}, headers=moderator_headers(caller))
+
+    assert response.status_code == expected_status
+    assert response.json()["code"] == expected_code
+
+
+def test_verified_jwt_is_the_only_identity_when_insecure_auth_is_off(client, db_session, monkeypatch) -> None:
+    from app.auth import create_access_token
+
+    monkeypatch.setattr(settings, "insecure_moderator_auth", False)
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    path = f"/api/v1/products/{card.product_id}/approve"
+
+    assert client.post(path, json={}, headers=moderator_headers(moderator_id)).status_code == 401
+    forged = "x." + base64.urlsafe_b64encode(json.dumps({"sub": moderator_id}).encode()).decode().rstrip("=") + ".y"
+    assert client.post(path, json={}, headers={"Authorization": f"Bearer {forged}"}).status_code == 401
+    signed = {"Authorization": f"Bearer {create_access_token(moderator_id)}"}
+    assert client.post(path, json={}, headers=signed).status_code == 200

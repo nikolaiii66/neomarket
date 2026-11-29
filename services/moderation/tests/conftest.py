@@ -29,8 +29,35 @@ def db_session():
         session.close()
 
 
+class B2BRecipient:
+    """Stands in for B2B's POST /api/v1/moderation/events: records calls, can be told to fail."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+        self.status_code = 200
+        self.error: Exception | None = None
+
+    def post(self, url, json=None, headers=None, timeout=None, **_kwargs):
+        self.calls.append({"url": url, "json": json, "headers": headers, "timeout": timeout})
+        if self.error is not None:
+            raise self.error
+
+        class Response:
+            status_code = self.status_code
+            request = None
+
+        return Response()
+
+
 @pytest.fixture()
-def client(db_session):
+def b2b_recipient(monkeypatch):
+    recipient = B2BRecipient()
+    monkeypatch.setattr("app.services.httpx.post", recipient.post)
+    return recipient
+
+
+@pytest.fixture()
+def client(db_session, b2b_recipient):
     def _override():
         yield db_session
 
@@ -38,7 +65,7 @@ def client(db_session):
     original_b2b_url = settings.b2b_base_url
     original_service_key = settings.service_key
     original_b2b_key = settings.b2b_service_key
-    settings.b2b_base_url = ""
+    settings.b2b_base_url = "http://b2b.test"
     settings.service_key = "dev-service-key"
     settings.b2b_service_key = "dev-mod-to-b2b-key"
     with TestClient(app) as c:
