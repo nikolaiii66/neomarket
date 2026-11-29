@@ -7,7 +7,7 @@ from app.models import Address, Order, PaymentMethod, Product, SKU
 
 
 def product_min_price(product: Product) -> int:
-    prices = [s.price for s in product.skus if not s.deleted]
+    prices = [s.price for s in product.skus if not s.deleted and s.active_quantity > 0]
     return min(prices) if prices else 0
 
 

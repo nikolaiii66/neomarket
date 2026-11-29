@@ -1,0 +1,332 @@
+"""US-CAT-01: public catalog and facets, with B2B as the source of truth.
+
+B2C never reads its own product tables for the listing. The page (filters, sort, pagination and
+``total_count``) comes from B2B ``GET /api/v1/public/products`` and the card data from the B2B batch endpoint.
+Local tables only provide the category tree, the facet definitions (``CategoryFilter``) and the buyer-side
+rating. Any B2B failure is an error (503 ``B2B_UNAVAILABLE``), never an empty catalog.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+from uuid import UUID
+
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session, selectinload
+
+from app.b2b_client import B2BClient, _image_ref
+from app.models import Category, CategoryFilter, Product
+from app.schemas import ALLOWED_SORTS, ALLOWED_SORTS_MESSAGE
+
+DEFAULT_SORT = "popularity"
+
+# B2C sort -> B2B public list sort. Sorts missing here are computed in B2C over the whole B2B selection.
+B2B_SORTS = {
+    "price_asc": "price_asc",
+    "price_desc": "price_desc",
+    "popularity": "popular",
+    "new": "created_desc",
+    "date_desc": "created_desc",
+}
+
+_FILTER_KEY = re.compile(r"^filter\[(?P<name>[a-z_]+)\](?:\[(?P<attr>[^\]]+)\])?(?P<list>\[\])?$")
+_FILTER_FIELDS = {"category_id", "price_min", "price_max", "seller_id", "attributes"}
+
+
+def _bad_request(message: str) -> HTTPException:
+    return HTTPException(status_code=400, detail={"code": "INVALID_REQUEST", "message": message})
+
+
+def _norm_key(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", value.strip().lower()).strip("_")
+
+
+def _norm_value(value: str) -> str:
+    return value.strip().lower()
+
+
+@dataclass
+class CatalogFilter:
+    """The published ``CatalogFilter`` object (b2c/openapi.yaml), sent as ``filter[...]`` deepObject."""
+
+    category_id: str | None = None
+    price_min: int | None = None
+    price_max: int | None = None
+    seller_id: str | None = None
+    attributes: dict[str, list[str]] = field(default_factory=dict)
+
+    def to_b2b_params(self) -> list[tuple[str, str]]:
+        params: list[tuple[str, str]] = []
+        if self.category_id:
+            params.append(("category_id", self.category_id))
+        if self.price_min is not None:
+            params.append(("min_price", str(self.price_min)))
+        if self.price_max is not None:
+            params.append(("max_price", str(self.price_max)))
+        if self.seller_id:
+            params.append(("seller_id", self.seller_id))
+        for key, values in self.attributes.items():
+            params.extend((f"filters[{key}]", value) for value in values)
+        return params
+
+
+def _parse_uuid(raw: str, name: str) -> str:
+    try:
+        return str(UUID(raw))
+    except ValueError:
+        raise _bad_request(f"{name} must be a UUID") from None
+
+
+def _parse_price(raw: str, name: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError:
+        raise _bad_request(f"{name} must be a non-negative integer") from None
+    if value < 0:
+        raise _bad_request(f"{name} must be a non-negative integer")
+    return value
+
+
+def parse_catalog_filter(query_items: list[tuple[str, str]]) -> CatalogFilter:
+    """Reads ``filter[category_id|price_min|price_max|seller_id|attributes][name]`` and the legacy flat params.
+
+    The published ``filter[...]`` object wins over the flat ``category_id/price_min/price_max`` shortcuts.
+    """
+    flat: dict[str, str] = {}
+    obj: dict[str, str] = {}
+    attributes: dict[str, list[str]] = {}
+    for key, value in query_items:
+        if key in {"category_id", "price_min", "price_max", "seller_id"}:
+            flat[key] = value
+            continue
+        if not key.startswith("filter["):
+            continue
+        match = _FILTER_KEY.match(key)
+        if not match or match["name"] not in _FILTER_FIELDS:
+            raise _bad_request(f"Unknown filter parameter: {key}")
+        name, attr = match["name"], match["attr"]
+        if name == "attributes":
+            if not attr:
+                raise _bad_request("filter[attributes] requires an attribute name: filter[attributes][color]=red")
+            attributes.setdefault(attr, []).append(value)
+        elif attr or match["list"]:
+            raise _bad_request(f"{key} does not accept nested values")
+        else:
+            obj[name] = value
+    merged = {**flat, **obj}
+    return CatalogFilter(
+        category_id=_parse_uuid(merged["category_id"], "category_id") if "category_id" in merged else None,
+        price_min=_parse_price(merged["price_min"], "price_min") if "price_min" in merged else None,
+        price_max=_parse_price(merged["price_max"], "price_max") if "price_max" in merged else None,
+        seller_id=_parse_uuid(merged["seller_id"], "seller_id") if "seller_id" in merged else None,
+        attributes={k: [v for v in vs if v.strip()] for k, vs in attributes.items() if any(v.strip() for v in vs)},
+    )
+
+
+def _require_category(db: Session, category_id: str) -> Category:
+    category = db.get(Category, category_id)
+    if category is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "NOT_FOUND", "message": f"Category with id {category_id} not found"},
+        )
+    return category
+
+
+def _clean_search(search: str | None) -> str | None:
+    if search is None:
+        return None
+    trimmed = search.strip()
+    if len(trimmed) < 4:
+        raise _bad_request("Search query must be at least 3 characters")
+    return trimmed
+
+
+def _available_skus(card: dict[str, Any]) -> list[dict[str, Any]]:
+    return [s for s in card.get("skus", []) if int(s.get("active_quantity") or 0) > 0]
+
+
+def _card_min_price(card: dict[str, Any]) -> int | None:
+    prices = [int(s["price"]) for s in _available_skus(card)]
+    return min(prices) if prices else None
+
+
+def _card_discount(card: dict[str, Any]) -> int:
+    return max((int(s.get("discount") or 0) for s in _available_skus(card)), default=0)
+
+
+def _serialize_card(card: dict[str, Any], category: Category | None, rating: float) -> dict[str, Any] | None:
+    min_price = _card_min_price(card)
+    if min_price is None:
+        return None
+    images = [
+        ref
+        for ref in (
+            _image_ref([{"url": i["url"], "ordering": i.get("ordering", 0), "id": i.get("id")}])
+            for i in sorted(card.get("images", []), key=lambda i: i.get("ordering", 0))
+        )
+        if ref
+    ]
+    return {
+        "id": card["id"],
+        "name": card["title"],
+        "title": card["title"],
+        "slug": card.get("slug", ""),
+        "min_price": min_price,
+        "price": min_price,
+        "old_price": None,
+        "has_stock": True,
+        "in_stock": True,
+        "is_in_cart": False,
+        "rating": rating,
+        "reviews_count": 0,
+        "images": images,
+        "image": images[0]["url"] if images else "",
+        "category": {
+            "id": card["category_id"],
+            "name": category.name if category else "",
+            "parent_id": category.parent_id if category else None,
+            "level": 0,
+            "path": [category.name] if category else [],
+        },
+        "seller": {"id": card["seller_id"], "display_name": "Seller"},
+    }
+
+
+def _ratings(db: Session, product_ids: list[str]) -> dict[str, float]:
+    if not product_ids:
+        return {}
+    rows = db.execute(select(Product.id, Product.rating).where(Product.id.in_(product_ids))).all()
+    return {pid: float(rating or 0.0) for pid, rating in rows}
+
+
+def _categories(db: Session, category_ids: set[str]) -> dict[str, Category]:
+    if not category_ids:
+        return {}
+    return {c.id: c for c in db.scalars(select(Category).where(Category.id.in_(category_ids))).all()}
+
+
+def list_catalog_products(
+    db: Session,
+    b2b: B2BClient,
+    *,
+    catalog_filter: CatalogFilter,
+    sort: str | None,
+    search: str | None,
+    limit: int,
+    offset: int,
+) -> dict[str, Any]:
+    if sort and sort not in ALLOWED_SORTS:
+        raise _bad_request(ALLOWED_SORTS_MESSAGE)
+    search = _clean_search(search)
+    if catalog_filter.category_id:
+        _require_category(db, catalog_filter.category_id)
+    sort = sort or DEFAULT_SORT
+
+    params = catalog_filter.to_b2b_params()
+    if search:
+        params.append(("search", search))
+
+    if sort in B2B_SORTS:
+        page = b2b.list_public_products(
+            [*params, ("sort", B2B_SORTS[sort]), ("limit", str(limit)), ("offset", str(offset))]
+        )
+        page_ids = [item["id"] for item in page["items"]]
+        total = int(page["total_count"])
+        cards = b2b.batch_public_products(page_ids)
+        ordered_cards = [cards[pid] for pid in page_ids if pid in cards]
+    else:
+        # rating lives in B2C and discount is a SKU field B2B cannot sort by: rank the whole B2B selection here.
+        all_ids = b2b.list_all_public_product_ids(params)
+        cards = b2b.batch_public_products(all_ids)
+        ratings = _ratings(db, list(cards))
+        ranked = [cards[pid] for pid in all_ids if pid in cards]
+        key = (
+            (lambda c: ratings.get(c["id"], 0.0))
+            if sort == "rating"
+            else (lambda c: _card_discount(c))
+        )
+        ranked.sort(key=key, reverse=True)
+        total = len(ranked)
+        ordered_cards = ranked[offset : offset + limit]
+
+    ratings = _ratings(db, [c["id"] for c in ordered_cards])
+    categories = _categories(db, {c["category_id"] for c in ordered_cards})
+    items = [
+        item
+        for item in (
+            _serialize_card(c, categories.get(c["category_id"]), ratings.get(c["id"], 0.0))
+            for c in ordered_cards
+        )
+        if item is not None
+    ]
+    return {"items": items, "total_count": total, "limit": limit, "offset": offset}
+
+
+def _card_pairs(card: dict[str, Any]) -> set[tuple[str, str]]:
+    pairs = {(_norm_key(c["name"]), _norm_value(c["value"])) for c in card.get("characteristics", [])}
+    for sku in card.get("skus", []):
+        pairs |= {(_norm_key(c["name"]), _norm_value(c["value"])) for c in sku.get("characteristics", [])}
+    return pairs
+
+
+def get_facets(
+    db: Session,
+    b2b: B2BClient,
+    *,
+    category_id: str,
+    catalog_filter: CatalogFilter,
+    search: str | None = None,
+) -> dict[str, Any]:
+    """Facet counters over the products that match the *current* selection (category + applied filters)."""
+    _require_category(db, category_id)
+    search = _clean_search(search)
+    selection = CatalogFilter(
+        category_id=category_id,
+        price_min=catalog_filter.price_min,
+        price_max=catalog_filter.price_max,
+        seller_id=catalog_filter.seller_id,
+        attributes=catalog_filter.attributes,
+    )
+    params = selection.to_b2b_params()
+    if search:
+        params.append(("search", search))
+    ids = b2b.list_all_public_product_ids(params)
+    cards = b2b.batch_public_products(ids)
+    pairs_by_product = [_card_pairs(cards[pid]) for pid in ids if pid in cards]
+
+    filters = list(
+        db.scalars(
+            select(CategoryFilter)
+            .where(CategoryFilter.category_id == category_id)
+            .options(selectinload(CategoryFilter.values))
+        ).all()
+    )
+    filter_meta: list[dict[str, Any]] = []
+    facets: list[dict[str, Any]] = []
+    for filt in filters:
+        values = [v.value for v in filt.values]
+        filter_meta.append(
+            {"id": filt.id, "name": filt.name, "type": filt.filter_type, "value": values}
+        )
+        keys = {_norm_key(filt.slug or ""), _norm_key(filt.name)} - {""}
+        facets.append(
+            {
+                "name": filt.slug or filt.name,
+                "values": [
+                    {
+                        "value": value,
+                        "count": sum(
+                            1
+                            for pairs in pairs_by_product
+                            if any((key, _norm_value(value)) in pairs for key in keys)
+                        ),
+                    }
+                    for value in values
+                ],
+            }
+        )
+    return {"category_id": category_id, "filters": filter_meta, "facets": facets}

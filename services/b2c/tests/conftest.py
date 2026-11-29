@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import uuid
 
 import pytest
@@ -21,6 +22,7 @@ from app.models import (
     FilterValue,
     PaymentMethod,
     Product,
+    ProductCharacteristic,
     ProductFilterValue,
     ProductImage,
     SKU,
@@ -61,60 +63,140 @@ class FakeB2BCatalog:
         self.unavailable = False
         self.expose_hidden = False
         self.calls: list[list[str]] = []
+        self.list_calls: list[list[tuple[str, str]]] = []
 
-    def batch_products(self, product_ids):
+    def _card(self, product):
+        status = self.statuses.get(product.id, product.status)
+        skus = [
+            {
+                "id": sku.id,
+                "product_id": product.id,
+                "name": sku.name,
+                "price": self.prices.get(sku.id, sku.price),
+                "discount": (sku.old_price - sku.price) if sku.old_price and sku.old_price > sku.price else 0,
+                "stock_quantity": self.stock.get(sku.id, sku.active_quantity),
+                "active_quantity": self.stock.get(sku.id, sku.active_quantity),
+                "article": sku.sku_code,
+                "images": [{"url": i.url, "ordering": i.ordering} for i in sku.images],
+                "characteristics": [
+                    {"id": c.id, "name": c.name, "value": c.value} for c in sku.characteristics
+                ],
+            }
+            for sku in product.skus
+            if not sku.deleted and sku.id not in self.removed_skus
+        ]
+        visible = (
+            status == "MODERATED"
+            and not product.deleted
+            and any(s["active_quantity"] > 0 for s in skus)
+        )
+        card = {
+            "id": product.id,
+            "seller_id": product.seller_id,
+            "category_id": product.category_id,
+            "title": product.title,
+            "slug": product.slug,
+            "description": product.description,
+            "status": status,
+            "images": [{"url": i.url, "ordering": i.ordering} for i in product.images],
+            "characteristics": [
+                {"id": c.id, "name": c.name, "value": c.value} for c in product.characteristics
+            ],
+            "skus": skus,
+            "created_at": product.created_at.isoformat(),
+            "updated_at": product.updated_at.isoformat(),
+        }
+        return card, visible
+
+    def _fail_if_unavailable(self):
         from fastapi import HTTPException
 
-        self.calls.append(list(product_ids))
         if self.unavailable:
             raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "down"})
+
+    def batch_products(self, product_ids):
+        self.calls.append(list(product_ids))
+        self._fail_if_unavailable()
         cards = []
         for product_id in dict.fromkeys(product_ids):
             self.db.expire_all()
             product = self.db.get(Product, product_id)
             if product is None:
                 continue
-            status = self.statuses.get(product.id, product.status)
-            skus = [
-                {
-                    "id": sku.id,
-                    "product_id": product.id,
-                    "name": sku.name,
-                    "price": self.prices.get(sku.id, sku.price),
-                    "discount": 0,
-                    "stock_quantity": self.stock.get(sku.id, sku.active_quantity),
-                    "active_quantity": self.stock.get(sku.id, sku.active_quantity),
-                    "article": sku.sku_code,
-                    "images": [{"url": i.url, "ordering": i.ordering} for i in sku.images],
-                    "characteristics": [],
-                }
-                for sku in product.skus
-                if not sku.deleted and sku.id not in self.removed_skus
-            ]
-            visible = (
-                status == "MODERATED"
-                and not product.deleted
-                and any(s["active_quantity"] > 0 for s in skus)
-            )
-            if not (visible or self.expose_hidden):
-                continue
-            cards.append(
-                {
-                    "id": product.id,
-                    "seller_id": str(uuid.uuid4()),
-                    "category_id": product.category_id,
-                    "title": product.title,
-                    "slug": product.slug,
-                    "description": product.description,
-                    "status": status,
-                    "images": [{"url": i.url, "ordering": i.ordering} for i in product.images],
-                    "characteristics": [],
-                    "skus": skus,
-                    "created_at": "2026-01-01T00:00:00+00:00",
-                    "updated_at": "2026-01-01T00:00:00+00:00",
-                }
-            )
+            card, visible = self._card(product)
+            if visible or self.expose_hidden:
+                cards.append(card)
         return cards
+
+    def _subtree(self, category_id):
+        ids, frontier = {category_id}, [category_id]
+        while frontier:
+            children = [c.id for c in self.db.query(Category).filter(Category.parent_id.in_(frontier))]
+            frontier = [c for c in children if c not in ids]
+            ids.update(frontier)
+        return ids
+
+    def list_products(self, params):
+        """Mirrors B2B GET /public/products: visibility, category subtree, search, price over available SKUs,
+        seller, characteristic filters, sort, then pagination with total_count before slicing."""
+        self.list_calls.append(list(params))
+        self._fail_if_unavailable()
+        q: dict[str, list[str]] = {}
+        for key, value in params:
+            q.setdefault(key, []).append(value)
+        one = lambda k, d=None: q[k][0] if k in q else d  # noqa: E731
+        self.db.expire_all()
+        norm_key = lambda v: re.sub(r"[^a-z0-9]+", "_", v.strip().lower()).strip("_")  # noqa: E731
+        matched = []
+        for product in self.db.query(Product).all():
+            card, visible = self._card(product)
+            if not visible:
+                continue
+            if one("category_id") and product.category_id not in self._subtree(one("category_id")):
+                continue
+            if one("seller_id") and product.seller_id != one("seller_id"):
+                continue
+            if one("search"):
+                needle = one("search").lower()
+                if needle not in product.title.lower() and needle not in product.description.lower():
+                    continue
+            price = min(s["price"] for s in card["skus"] if s["active_quantity"] > 0)
+            if one("min_price") is not None and price < int(one("min_price")):
+                continue
+            if one("max_price") is not None and price > int(one("max_price")):
+                continue
+            pairs = {(norm_key(c["name"]), c["value"].strip().lower()) for c in card["characteristics"]}
+            for sku in card["skus"]:
+                pairs |= {(norm_key(c["name"]), c["value"].strip().lower()) for c in sku["characteristics"]}
+            wanted = {
+                norm_key(k[len("filters[") : -1]): {v.strip().lower() for v in vs}
+                for k, vs in q.items()
+                if k.startswith("filters[")
+            }
+            if not all(any((k, v) in pairs for v in vals) for k, vals in wanted.items()):
+                continue
+            reserved = sum(s.reserved_quantity for s in product.skus)
+            matched.append((product, price, reserved))
+        matched.sort(key=lambda m: (m[0].created_at, m[0].id), reverse=True)
+        sort = one("sort", "created_desc")
+        if sort == "price_asc":
+            matched.sort(key=lambda m: m[1])
+        elif sort == "price_desc":
+            matched.sort(key=lambda m: m[1], reverse=True)
+        elif sort == "popular":
+            matched.sort(key=lambda m: m[2], reverse=True)
+        limit, offset = int(one("limit", 20)), int(one("offset", 0))
+        return {
+            "items": [
+                {"id": p.id, "title": p.title, "slug": p.slug, "status": "MODERATED",
+                 "category_id": p.category_id, "min_price": price, "cover_image": None,
+                 "created_at": p.created_at.isoformat()}
+                for p, price, _ in matched[offset : offset + limit]
+            ],
+            "total_count": len(matched),
+            "limit": limit,
+            "offset": offset,
+        }
 
 
 @pytest.fixture()
@@ -246,6 +328,8 @@ def seeded_catalog(db_session, category):
     )
     db_session.add(ProductFilterValue(product_id=p1.id, filter_id=filt.id, value="Apple"))
     db_session.add(ProductFilterValue(product_id=p2.id, filter_id=filt.id, value="Samsung"))
+    db_session.add(ProductCharacteristic(product_id=p1.id, name="Brand", value="Apple"))
+    db_session.add(ProductCharacteristic(product_id=p2.id, name="Brand", value="Samsung"))
     db_session.commit()
     return {
         "category": category,
