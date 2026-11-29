@@ -18,3 +18,12 @@
 
 - **Конкурентность**: FOR UPDATE сериализует конфликтующие checkout по одним SKU и предотвращает double-sell последнего остатка.
 - **Сложность**: один request-path без retry-оркестрации и без 2PC; идемпотентность отдельно через `idempotency_key`.
+
+## Дополнение (фидбек ментора): конкурентность на SQLite
+
+`SELECT ... FOR UPDATE` на SQLite (дефолтный `DATABASE_URL`) ничего не блокирует, поэтому read-check-write по остатку допускал oversell. Теперь:
+
+- reserve/unreserve выполняются под процессным `RLock`, а SKU читаются в порядке `id` с `FOR UPDATE` (на PostgreSQL это даёт построчную сериализацию без дедлоков);
+- сама мутация — условный `UPDATE skus SET reserved_quantity = reserved_quantity ± q WHERE ... stock - reserved >= q` (для unreserve `reserved >= q`); `rowcount != 1` → откат всей транзакции и `409`. Счётчик корректен и при нескольких процессах;
+- идемпотентность: запись `IdempotencyRecord` (unique `scope+key`) коммитится вместе с резервом; при `IntegrityError` транзакция откатывается и возвращается сохранённый успешный результат победителя. Ключ reserve старше 1 часа считается новым (TTL по OpenAPI);
+- события в B2C — transactional outbox (topic `b2c_events`), доставка после commit с ретраями под тем же `idempotency_key`; недоставленное событие не ломает резерв.
