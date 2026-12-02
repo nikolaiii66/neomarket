@@ -93,6 +93,28 @@ def test_empty_images_returns_201(client, auth_headers, category_id):
     assert data["images"] == []
 
 
+def test_invalid_image_body_returns_422(client, auth_headers, category_id):
+    """OpenAPI treats a malformed image as an invalid request body → 422, not 400."""
+    cases = [
+        [{"ordering": 0}],  # missing url
+        [{"url": 123, "ordering": 0}],  # wrong url type
+        "not-a-list",  # images must be an array
+        [{"url": "/s3/x.jpg", "ordering": "first"}],  # wrong ordering type
+    ]
+    for images in cases:
+        response = client.post(
+            "/api/v1/products",
+            headers=auth_headers,
+            json={
+                "title": "Test",
+                "description": "Test",
+                "category_id": category_id,
+                "images": images,
+            },
+        )
+        assert response.status_code == 422, (images, response.status_code, response.text)
+
+
 def test_missing_description_returns_422(client, auth_headers, category_id):
     response = client.post(
         "/api/v1/products",

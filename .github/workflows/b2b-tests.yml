@@ -27,7 +27,7 @@ jobs:
         run: |
           python -m pytest -q \
             tests/test_us_b2b_01_create_product.py \
-            -k "create_product_returns_201_with_created_status or seller_id_taken_from_jwt or characteristic_id_matches_saved_and_seller_read or missing_images_returns_201 or empty_images_returns_201 or missing_description_returns_422 or missing_category_returns_400 or unknown_category_returns_400"
+            -k "create_product_returns_201_with_created_status or seller_id_taken_from_jwt or characteristic_id_matches_saved_and_seller_read or missing_images_returns_201 or empty_images_returns_201 or invalid_image_body_returns_422 or missing_description_returns_422 or missing_category_returns_400 or unknown_category_returns_400"
       - name: Run US-B2B-02 DoD tests
         run: |
           python -m pytest -q \
