@@ -2,17 +2,23 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
+import time
 from datetime import datetime, timezone
 from uuid import uuid4
 
 import httpx
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import settings
 from app.models import OutboxEvent, Product, SKU
 
 logger = logging.getLogger(__name__)
+
+_relay_stop = threading.Event()
+_relay_thread: threading.Thread | None = None
+_relay_lock = threading.Lock()
 
 MODERATION_TOPIC = "moderation"
 MODERATION_EVENTS_PATH = "/api/v1/b2b/events"
@@ -188,3 +194,63 @@ def safe_dispatch_pending_b2c_events(db: Session) -> None:
     except Exception:  # noqa: BLE001 - delivery must never fail the inventory request
         logger.exception("b2c outbox dispatch failed")
         db.rollback()
+
+
+def relay_pending_outbox(db: Session) -> int:
+    """One relay tick: deliver any pending moderation/B2C outbox rows.
+
+    Used by the background worker so a temporary Moderation outage is healed without
+    another seller write. Safe to call from tests with the request session.
+    """
+    delivered = 0
+    delivered += dispatch_pending_moderation_events(db)
+    delivered += dispatch_pending_b2c_events(db)
+    return delivered
+
+
+def run_outbox_relay_once(session_factory: sessionmaker | None = None) -> int:
+    from app.db import SessionLocal
+
+    factory = session_factory or SessionLocal
+    db = factory()
+    try:
+        return relay_pending_outbox(db)
+    except Exception:  # noqa: BLE001 - relay must never crash the worker loop
+        logger.exception("outbox relay tick failed")
+        db.rollback()
+        return 0
+    finally:
+        db.close()
+
+
+def start_outbox_relay() -> None:
+    """Daemon thread: periodically relays pending outbox events after downstream recovery."""
+    global _relay_thread
+    interval = float(settings.outbox_relay_interval_seconds)
+    if interval <= 0:
+        return
+    with _relay_lock:
+        if _relay_thread is not None and _relay_thread.is_alive():
+            return
+        _relay_stop.clear()
+
+        def _loop() -> None:
+            while not _relay_stop.wait(interval):
+                run_outbox_relay_once()
+
+        _relay_thread = threading.Thread(target=_loop, name="b2b-outbox-relay", daemon=True)
+        _relay_thread.start()
+        logger.info("outbox relay started (interval=%ss)", interval)
+
+
+def stop_outbox_relay() -> None:
+    global _relay_thread
+    _relay_stop.set()
+    thread = _relay_thread
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=max(float(settings.outbox_relay_interval_seconds), 1) + 1)
+    _relay_thread = None
+
+
+def outbox_relay_running() -> bool:
+    return _relay_thread is not None and _relay_thread.is_alive()

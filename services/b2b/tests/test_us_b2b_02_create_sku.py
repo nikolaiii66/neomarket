@@ -127,6 +127,39 @@ def test_failed_delivery_stays_pending_and_is_retried_with_same_key(
     assert moderation_calls[0]["json"]["idempotency_key"] == moderation_calls[1]["json"]["idempotency_key"]
 
 
+def test_pending_event_delivers_after_moderation_recovers_without_seller_action(
+    client, auth_headers, category_id, db_session, moderation_calls, monkeypatch
+):
+    """Temporary Moderation outage: relay delivers PRODUCT_CREATED without another seller write."""
+    from app.outbox import outbox_relay_running, relay_pending_outbox
+
+    assert outbox_relay_running()  # lifespan starts the background relay
+
+    down = True
+
+    def flaky_post(url, json=None, headers=None, timeout=None):
+        if down:
+            return httpx.Response(503)
+        moderation_calls.append({"url": url, "json": json, "headers": headers})
+        return httpx.Response(202, json={"status": "accepted"})
+
+    monkeypatch.setattr(httpx, "post", flaky_post)
+    product = _create_product(client, auth_headers, category_id)
+    assert _add_sku(client, auth_headers, product["id"]).status_code == 201
+
+    events = _outbox(db_session)
+    assert len(events) == 1 and events[0].delivered_at is None
+    assert moderation_calls == []  # never reached Moderation while down
+
+    down = False  # Moderation is back — no seller retry, only the outbox relay tick
+    assert relay_pending_outbox(db_session) == 1
+    db_session.expire_all()
+    assert _outbox(db_session)[0].delivered_at is not None
+    assert len(moderation_calls) == 1
+    assert moderation_calls[0]["json"]["event_type"] == "PRODUCT_CREATED"
+    assert moderation_calls[0]["json"]["payload"]["product_id"] == product["id"]
+
+
 def test_second_sku_no_state_change(client, auth_headers, category_id, db_session, moderation_calls):
     product = _create_product(client, auth_headers, category_id)
     first = _add_sku(client, auth_headers, product["id"], title="128GB")
@@ -204,8 +237,52 @@ def test_add_sku_to_hard_blocked_returns_403(client, auth_headers, category_id, 
     assert response.json()["code"] == "hard_blocked"
 
 
-def test_missing_image_returns_400(client, auth_headers, category_id):
+def test_missing_images_returns_201(client, auth_headers, category_id):
+    """OpenAPI SKUCreate: images default []; not required."""
     product = _create_product(client, auth_headers, category_id)
+    response = client.post(
+        "/api/v1/skus",
+        headers=auth_headers,
+        json={"product_id": product["id"], "name": "128GB", "price": 1000},
+    )
+    assert response.status_code == 201
+    assert response.json()["images"] == []
+    assert _status(client, auth_headers, product["id"]) == "ON_MODERATION"
+
+
+def test_empty_images_returns_201(client, auth_headers, category_id):
+    product = _create_product(client, auth_headers, category_id)
+    response = client.post(
+        "/api/v1/skus",
+        headers=auth_headers,
+        json={"product_id": product["id"], "name": "128GB", "price": 1000, "images": []},
+    )
+    assert response.status_code == 201
+    assert response.json()["images"] == []
+
+
+def test_invalid_image_body_returns_422(client, auth_headers, category_id):
+    """OpenAPI createSku errors: only 422 for invalid body (not 400)."""
+    product = _create_product(client, auth_headers, category_id)
+    cases = [
+        [{"ordering": 0}],  # missing url
+        [{"url": 123, "ordering": 0}],
+        "not-a-list",
+        [{"url": "/s3/x.jpg", "ordering": "first"}],
+    ]
+    for images in cases:
+        response = client.post(
+            "/api/v1/skus",
+            headers=auth_headers,
+            json={"product_id": product["id"], "name": "128GB", "price": 1000, "images": images},
+        )
+        assert response.status_code == 422, (images, response.status_code, response.text)
+
+
+def test_article_longer_than_255_is_accepted_and_persisted(client, auth_headers, category_id):
+    """OpenAPI article is string|null with no maxLength."""
+    product = _create_product(client, auth_headers, category_id)
+    article = "A" * 300
     response = client.post(
         "/api/v1/skus",
         headers=auth_headers,
@@ -213,13 +290,14 @@ def test_missing_image_returns_400(client, auth_headers, category_id):
             "product_id": product["id"],
             "name": "128GB",
             "price": 1000,
-            "images": [],
+            "article": article,
+            "images": [{"url": "/s3/sku.jpg"}],
         },
     )
-    assert response.status_code == 400
-    body = response.json()
-    assert body["code"] == "INVALID_REQUEST"
-    assert "image" in body["message"].lower()
+    assert response.status_code == 201, response.text
+    assert response.json()["article"] == article
+    got = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()
+    assert got["skus"][0]["article"] == article
 
 
 def test_create_sku_returns_201_per_openapi_sku_response(client, auth_headers, category_id, db_session):

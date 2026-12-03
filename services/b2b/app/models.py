@@ -102,7 +102,8 @@ class SKU(Base):
     price: Mapped[int] = mapped_column(Integer, nullable=False)
     discount: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     cost_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    article: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # OpenAPI leaves article unbounded; Text persists values beyond VARCHAR(255).
+    article: Mapped[str | None] = mapped_column(Text, nullable=True)
     stock_quantity: Mapped[int] = mapped_column(Integer, default=0)
     reserved_quantity: Mapped[int] = mapped_column(Integer, default=0)
     deleted: Mapped[bool] = mapped_column(Boolean, default=False)

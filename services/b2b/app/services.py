@@ -111,8 +111,6 @@ def create_sku(db: Session, seller_id: str, payload: SKUCreate) -> tuple[SKU, Pr
         raise _err(403, "forbidden", "Not your product")
     if product.status == "HARD_BLOCKED":
         raise _err(403, "hard_blocked", "Product is hard-blocked")
-    if payload.images is None or len(payload.images) < 1:
-        raise _err(400, "INVALID_REQUEST", "At least one image is required")
 
     # US-B2B-02 state machine:
     #   CREATED (first SKU)    -> ON_MODERATION + PRODUCT_CREATED

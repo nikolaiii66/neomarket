@@ -22,3 +22,7 @@
 ## Дополнение (фидбек ментора)
 
 Outbox теперь не только пишется, но и доставляется: `app/outbox.py` после коммита отправляет `PRODUCT_CREATED` / `PRODUCT_EDITED` в `POST /api/v1/b2b/events` Moderation (`X-Service-Key`, тело по `moderation/openapi.yaml`). Доставка best-effort и не блокирует ответ продавцу; при ошибке событие остаётся pending и повторяется с тем же `idempotency_key` (порядок по товару сохраняется — relay останавливается на первом сбое).
+
+## Дополнение (повторный фидбек ментора)
+
+Фоновый **outbox relay** (`start_outbox_relay` в lifespan, интервал `OUTBOX_RELAY_INTERVAL_SECONDS`) периодически вызывает `relay_pending_outbox`: после временного сбоя Moderation событие `PRODUCT_CREATED` доставляется без повторного действия продавца. `images` у SKU необязательны; невалидное тело → 422; `article` без `maxLength` персистится как Text.
