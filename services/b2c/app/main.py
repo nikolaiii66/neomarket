@@ -26,6 +26,12 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
             status_code=400,
             content={"code": "INVALID_REQUEST", "message": "email and password are required"},
         )
+    # OpenAPI BadRequest (400 Error) for malformed bodies; cart/business problems stay 422.
+    if request.method == "POST" and path == "/api/v1/orders":
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID_REQUEST", "message": "Invalid order request body"},
+        )
     return JSONResponse(
         status_code=422,
         content={"code": "validation_error", "message": str(exc.errors())},

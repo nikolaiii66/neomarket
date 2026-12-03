@@ -276,6 +276,15 @@ class OrderItem(Base):
     order: Mapped[Order] = relationship(back_populates="items")
 
 
+class ReserveKeyEpoch(Base):
+    """Bumps the B2B reserve idempotency key after a released hold so a replay cannot reuse a stale confirmation."""
+
+    __tablename__ = "reserve_key_epochs"
+
+    order_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    epoch: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+
 class IncomingB2BEvent(Base):
     """Idempotency ledger for POST /api/v1/b2b/events (TTL is application-side; key is unique forever)."""
 
