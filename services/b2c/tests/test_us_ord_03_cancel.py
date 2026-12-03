@@ -10,6 +10,7 @@ from app.b2b_client import B2BClient, set_b2b_client
 from app.config import settings
 from app.models import CartItem, Order, OrderItem
 from app.serializers import append_status_history
+from app.services import retry_cancel_unreserve
 
 
 def _seed_order(db_session, buyer_id, address, payment_method, sku, product, status="PAID"):
@@ -185,31 +186,62 @@ def test_cancel_releases_stock_reserved_in_b2b(
     assert b2b_catalog.unreserve_calls[0]["order_id"] == order_id
 
 
-def test_repeated_unreserve_for_same_order_does_not_increase_stock_twice(
+def test_buyer_rerequest_while_cancel_pending_refuses_with_current_status(
     client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, b2b_catalog
 ):
+    """Canon: buyer retry during in-progress cancel is refused; warehouse retry is a separate path."""
     sku = seeded_catalog["skus"][0]
     before = sku.active_quantity
     order_id = _checkout(client, auth_headers, buyer_id, address, payment_method, sku, db_session)
 
     b2b_catalog.fail_unreserve = True
     pending = client.post(f"/api/v1/orders/{order_id}/cancel", headers=auth_headers)
-    assert pending.json()["status"] == "CANCEL_PENDING"
+    assert pending.status_code == 200 and pending.json()["status"] == "CANCEL_PENDING"
     db_session.refresh(sku)
     assert sku.active_quantity == before - 2  # nothing released while B2B is failing
 
+    buyer_retry = client.post(f"/api/v1/orders/{order_id}/cancel", headers=auth_headers)
+    assert buyer_retry.status_code == 409
+    body = buyer_retry.json()
+    assert body["code"] == "CANCEL_NOT_ALLOWED"
+    assert body["details"]["current_status"] == "CANCEL_PENDING"
+    assert len(b2b_catalog.unreserve_calls) == 1  # buyer retry must not call warehouse again
+
+    # Internal/worker path finishes the cancel (OpenAPI: worker retries unreserve).
     b2b_catalog.fail_unreserve = False
-    retried = client.post(f"/api/v1/orders/{order_id}/cancel", headers=auth_headers)
-    assert retried.status_code == 200 and retried.json()["status"] == "CANCELLED"
-    assert [h["status"] for h in retried.json()["status_history"]] == [
-        "PAID",
-        "CANCEL_PENDING",
-        "CANCELLED",
-    ]
+    finished = retry_cancel_unreserve(db_session, b2b_catalog, order_id)
+    assert finished["status"] == "CANCELLED"
+    assert [h["status"] for h in finished["status_history"]] == ["PAID", "CANCEL_PENDING", "CANCELLED"]
+
     again = client.post(f"/api/v1/orders/{order_id}/cancel", headers=auth_headers)
-    assert again.status_code == 409  # already CANCELLED, no second unreserve
+    assert again.status_code == 409 and again.json()["details"]["current_status"] == "CANCELLED"
     items = [{"sku_id": sku.id, "quantity": 2}]
-    b2b_catalog.unreserve(order_id=order_id, items=items)  # B2B-level replay of the same order_id
+    b2b_catalog.unreserve(order_id=order_id, items=items)  # B2B-level idempotent replay
+    db_session.refresh(sku)
+    assert (sku.active_quantity, sku.reserved_quantity) == (before, 0)
+
+
+def test_repeated_unreserve_for_same_order_does_not_increase_stock_twice(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, b2b_catalog
+):
+    """Worker retry of unreserve is idempotent per order_id (stock returned once)."""
+    from fastapi import HTTPException
+
+    sku = seeded_catalog["skus"][0]
+    before = sku.active_quantity
+    order_id = _checkout(client, auth_headers, buyer_id, address, payment_method, sku, db_session)
+
+    b2b_catalog.fail_unreserve = True
+    assert client.post(f"/api/v1/orders/{order_id}/cancel", headers=auth_headers).json()["status"] == "CANCEL_PENDING"
+    b2b_catalog.fail_unreserve = False
+    assert retry_cancel_unreserve(db_session, b2b_catalog, order_id)["status"] == "CANCELLED"
+    # Second worker call on already-CANCELLED order is refused; B2B unreserve alone stays idempotent.
+    with pytest.raises(HTTPException) as excinfo:
+        retry_cancel_unreserve(db_session, b2b_catalog, order_id)
+    assert excinfo.value.status_code == 409
+    assert excinfo.value.detail["details"]["current_status"] == "CANCELLED"
+    items = [{"sku_id": sku.id, "quantity": 2}]
+    b2b_catalog.unreserve(order_id=order_id, items=items)
     db_session.refresh(sku)
     assert (sku.active_quantity, sku.reserved_quantity) == (before, 0)
 
@@ -274,10 +306,13 @@ def test_cancel_pending_does_not_restore_cart_until_cancelled(
     pending = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers, json={"restore_cart": True})
     assert pending.json()["status"] == "CANCEL_PENDING"
     assert client.get("/api/v1/cart", headers=auth_headers).json()["items"] == []
+    # Buyer cannot finish cancel while pending; cart restore only after worker completes to CANCELLED.
+    refused = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers, json={"restore_cart": True})
+    assert refused.status_code == 409 and refused.json()["details"]["current_status"] == "CANCEL_PENDING"
+    assert client.get("/api/v1/cart", headers=auth_headers).json()["items"] == []
     b2b_catalog.fail_unreserve = False
-    done = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers, json={"restore_cart": True})
-    assert done.json()["status"] == "CANCELLED"
-    assert len(client.get("/api/v1/cart", headers=auth_headers).json()["items"]) == 1
+    assert retry_cancel_unreserve(db_session, b2b_catalog, order.id)["status"] == "CANCELLED"
+    assert client.get("/api/v1/cart", headers=auth_headers).json()["items"] == []
 
 
 def test_cancelled_order_address_has_no_null_optional_fields(
