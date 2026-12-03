@@ -23,8 +23,11 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _http_error(status: int, code: str, message: str) -> HTTPException:
-    return HTTPException(status_code=status, detail={"code": code, "message": message})
+def _http_error(status: int, code: str, message: str, details: Any = None) -> HTTPException:
+    body: dict[str, Any] = {"code": code, "message": message}
+    if details is not None:
+        body["details"] = details
+    return HTTPException(status_code=status, detail=body)
 
 
 def has_skus(snapshot: dict) -> bool:
@@ -165,6 +168,24 @@ def send_moderation_event(db: Session, card: ModerationCard, payload: dict, even
 
     try:
         deliver_moderation_event(event, request_payload)
+    except httpx.HTTPStatusError as exc:
+        db.rollback()
+        # B2B refused because a seller edit is saved but PRODUCT_EDITED is not delivered yet.
+        if exc.response is not None and exc.response.status_code == 409:
+            detail = {}
+            try:
+                detail = exc.response.json() if exc.response.content else {}
+            except Exception:
+                detail = {}
+            code = str(detail.get("code") or "")
+            if code in {"product_edited_pending", "PRODUCT_EDITED_PENDING"}:
+                raise _http_error(
+                    409,
+                    "PRODUCT_CHANGED",
+                    "Product was edited; wait for re-review before approving",
+                    details=detail.get("details") or {"b2b_code": code},
+                ) from None
+        raise _http_error(500, "B2B_EVENT_FAILED", "Could not deliver moderation decision to B2B") from None
     except Exception:
         db.rollback()
         raise _http_error(500, "B2B_EVENT_FAILED", "Could not deliver moderation decision to B2B") from None

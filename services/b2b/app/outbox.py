@@ -56,6 +56,27 @@ def moderation_snapshot(product: Product) -> dict:
     }
 
 
+def has_pending_product_edited(db: Session, product_id: str) -> bool:
+    """True when a seller PRODUCT_EDITED is saved in the outbox but not yet delivered to Moderation."""
+    pending = db.scalars(
+        select(OutboxEvent)
+        .where(OutboxEvent.topic == MODERATION_TOPIC, OutboxEvent.delivered_at.is_(None))
+        .order_by(OutboxEvent.created_at, OutboxEvent.id)
+    ).all()
+    for event in pending:
+        try:
+            body = json.loads(event.payload_json or "{}")
+        except json.JSONDecodeError:
+            continue
+        if body.get("event_type") != "PRODUCT_EDITED":
+            continue
+        payload = body.get("payload") or {}
+        pid = payload.get("product_id") or body.get("product_id")
+        if str(pid) == str(product_id):
+            return True
+    return False
+
+
 def enqueue_moderation_event(
     db: Session,
     event_type: str,

@@ -55,6 +55,38 @@ def test_moderated_event_clears_blocking_data(
     assert data["field_reports"] == []
 
 
+def test_approve_refused_while_product_edited_pending_delivery(
+    client, auth_headers, category_id, moderation_headers, db_session, monkeypatch
+):
+    """Seller edit saved + PRODUCT_EDITED still in outbox → prior MODERATED must not publish."""
+    product = create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product["id"])
+    moderate_product(client, moderation_headers, product["id"], "MODERATED")
+
+    # Keep the edit notification undelivered (Moderation still thinks the old card is IN_REVIEW).
+    monkeypatch.setattr(settings, "moderation_base_url", "")
+    edited = client.put(
+        f"/api/v1/products/{product['id']}",
+        headers=auth_headers,
+        json={"title": "Changed during review", "description": "Desc"},
+    )
+    assert edited.status_code == 200
+    db_session.expire_all()
+    pending = [
+        json.loads(row.payload_json)
+        for row in db_session.scalars(select(OutboxEvent)).all()
+        if row.delivered_at is None
+    ]
+    assert any(p.get("event_type") == "PRODUCT_EDITED" for p in pending)
+
+    refused = client.post(EVENTS, headers=moderation_headers, json=_event_body(product["id"], "MODERATED"))
+    assert refused.status_code == 409
+    assert refused.json()["code"] == "product_edited_pending"
+    data = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()
+    assert data["status"] == "ON_MODERATION"
+    assert data["title"] == "Changed during review"
+
+
 def test_blocked_soft_saves_field_reports(
     client, auth_headers, category_id, moderation_headers, db_session
 ):

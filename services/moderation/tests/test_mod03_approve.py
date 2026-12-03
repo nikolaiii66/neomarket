@@ -157,6 +157,30 @@ def _decision_state(db_session, card):
     return card.status, [e for e in events if e.delivered]
 
 
+def test_approve_refused_when_b2b_edit_pending_delivery(client, db_session, b2b_recipient) -> None:
+    """Edit saved in B2B but PRODUCT_EDITED not delivered yet → approve must refuse (not publish)."""
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id, status=ModerationCard.Status.IN_REVIEW)
+    b2b_recipient.status_code = 409
+    b2b_recipient.response_json = {
+        "code": "product_edited_pending",
+        "message": "Seller edit is pending delivery to moderation; approve would publish an unreviewed card",
+    }
+
+    response = client.post(
+        f"/api/v1/products/{card.product_id}/approve",
+        json={},
+        headers=moderator_headers(moderator_id),
+    )
+
+    assert response.status_code == 409
+    assert response.json()["code"] == "PRODUCT_CHANGED"
+    status, delivered = _decision_state(db_session, card)
+    assert status == ModerationCard.Status.IN_REVIEW
+    assert delivered == []
+    assert card.assigned_moderator_id == moderator_id
+
+
 @pytest.mark.parametrize("route", ["product", "ticket"])
 def test_approve_without_configured_b2b_keeps_ticket_in_review(client, db_session, b2b_recipient, route) -> None:
     settings.b2b_base_url = ""

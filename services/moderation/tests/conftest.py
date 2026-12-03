@@ -35,6 +35,7 @@ class B2BRecipient:
     def __init__(self) -> None:
         self.calls: list[dict] = []
         self.status_code = 200
+        self.response_json: dict | None = None
         self.error: Exception | None = None
 
     def post(self, url, json=None, headers=None, timeout=None, **_kwargs):
@@ -42,9 +43,16 @@ class B2BRecipient:
         if self.error is not None:
             raise self.error
 
+        body = self.response_json
+        status = self.status_code
+
         class Response:
-            status_code = self.status_code
+            status_code = status
             request = None
+            content = b"{}" if body is not None else b""
+
+            def json(self):
+                return body if body is not None else {}
 
         return Response()
 
