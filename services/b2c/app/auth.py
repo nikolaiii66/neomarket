@@ -80,3 +80,14 @@ def optional_buyer(
     if not authorization:
         return None
     return require_buyer(authorization)
+
+
+def require_service_key(
+    x_service_key: Annotated[str | None, Header(alias="X-Service-Key")] = None,
+) -> str:
+    if not x_service_key or x_service_key != settings.service_key:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "UNAUTHORIZED", "message": "X-Service-Key is required"},
+        )
+    return x_service_key

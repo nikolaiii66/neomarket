@@ -274,3 +274,17 @@ class OrderItem(Base):
     image_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
 
     order: Mapped[Order] = relationship(back_populates="items")
+
+
+class IncomingB2BEvent(Base):
+    """Idempotency ledger for POST /api/v1/b2b/events (TTL is application-side; key is unique forever)."""
+
+    __tablename__ = "incoming_b2b_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    idempotency_key: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    product_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    sku_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    payload_text: Mapped[str] = mapped_column("payload", Text, default="{}", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)

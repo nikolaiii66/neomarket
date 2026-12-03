@@ -1,0 +1,135 @@
+"""B2C ingest for B2B outbox events (SKU_OUT_OF_STOCK, PRODUCT_BLOCKED, …)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import select
+
+from app.config import settings
+from app.models import CartItem, IncomingB2BEvent, Product, SKU
+
+
+SERVICE_HEADERS = {"X-Service-Key": "dev-service-key"}
+
+
+def _event(event_type: str, payload: dict, *, key: str | None = None) -> dict:
+    return {
+        "event_type": event_type,
+        "idempotency_key": key or str(uuid4()),
+        "occurred_at": datetime.now(timezone.utc).isoformat(),
+        "payload": payload,
+    }
+
+
+@pytest.fixture(autouse=True)
+def _service_key(monkeypatch):
+    monkeypatch.setattr(settings, "service_key", "dev-service-key")
+
+
+def test_sku_out_of_stock_zeros_local_quantity_and_clears_cart(
+    client, db_session, cart_with_item, auth_headers
+):
+    sku = cart_with_item["sku"]
+    assert sku.active_quantity > 0
+    assert db_session.scalar(select(CartItem).where(CartItem.sku_id == sku.id)) is not None
+
+    response = client.post(
+        "/api/v1/b2b/events",
+        headers=SERVICE_HEADERS,
+        json=_event(
+            "SKU_OUT_OF_STOCK",
+            {"sku_id": sku.id, "product_id": sku.product_id, "available_quantity": 0},
+        ),
+    )
+    assert response.status_code == 202
+    assert response.json()["status"] == "accepted"
+    db_session.expire_all()
+    assert db_session.get(SKU, sku.id).active_quantity == 0
+    assert db_session.scalar(select(CartItem).where(CartItem.sku_id == sku.id)) is None
+
+
+def test_product_blocked_marks_product_and_clears_cart(
+    client, db_session, cart_with_item
+):
+    product = cart_with_item["product"]
+    sku = cart_with_item["sku"]
+    assert product.status == "MODERATED"
+
+    response = client.post(
+        "/api/v1/b2b/events",
+        headers=SERVICE_HEADERS,
+        json=_event(
+            "PRODUCT_BLOCKED",
+            {"product_id": product.id, "reason": "policy"},
+        ),
+    )
+    assert response.status_code == 202
+    db_session.expire_all()
+    assert db_session.get(Product, product.id).status == "BLOCKED"
+    assert db_session.scalar(select(CartItem).where(CartItem.sku_id == sku.id)) is None
+
+
+def test_product_hard_blocked_and_deleted(client, db_session, seeded_catalog):
+    product = seeded_catalog["products"][0]
+
+    hard = client.post(
+        "/api/v1/b2b/events",
+        headers=SERVICE_HEADERS,
+        json=_event("PRODUCT_HARD_BLOCKED", {"product_id": product.id}),
+    )
+    assert hard.status_code == 202
+    db_session.expire_all()
+    assert db_session.get(Product, product.id).status == "HARD_BLOCKED"
+
+    deleted = client.post(
+        "/api/v1/b2b/events",
+        headers=SERVICE_HEADERS,
+        json=_event("PRODUCT_DELETED", {"product_id": product.id}),
+    )
+    assert deleted.status_code == 202
+    db_session.expire_all()
+    assert db_session.get(Product, product.id).deleted is True
+
+
+def test_duplicate_idempotency_key_returns_409(client, seeded_catalog):
+    sku = seeded_catalog["skus"][0]
+    key = str(uuid4())
+    body = _event(
+        "SKU_OUT_OF_STOCK",
+        {"sku_id": sku.id, "product_id": sku.product_id, "available_quantity": 0},
+        key=key,
+    )
+    assert client.post("/api/v1/b2b/events", headers=SERVICE_HEADERS, json=body).status_code == 202
+    again = client.post("/api/v1/b2b/events", headers=SERVICE_HEADERS, json=body)
+    assert again.status_code == 409
+    assert again.json()["code"] == "DUPLICATE_EVENT"
+
+
+def test_missing_service_key_returns_401(client, seeded_catalog):
+    sku = seeded_catalog["skus"][0]
+    response = client.post(
+        "/api/v1/b2b/events",
+        json=_event(
+            "SKU_OUT_OF_STOCK",
+            {"sku_id": sku.id, "product_id": sku.product_id, "available_quantity": 0},
+        ),
+    )
+    assert response.status_code == 401
+
+
+def test_unknown_sku_still_accepted_for_delivery(client, db_session):
+    """B2B may notify about a SKU B2C has not mirrored yet — accept so outbox can clear."""
+    body = _event(
+        "SKU_OUT_OF_STOCK",
+        {"sku_id": str(uuid4()), "product_id": str(uuid4()), "available_quantity": 0},
+    )
+    response = client.post("/api/v1/b2b/events", headers=SERVICE_HEADERS, json=body)
+    assert response.status_code == 202
+    row = db_session.scalar(
+        select(IncomingB2BEvent).where(IncomingB2BEvent.idempotency_key == body["idempotency_key"])
+    )
+    assert row is not None
+    assert row.event_type == "SKU_OUT_OF_STOCK"

@@ -5,8 +5,8 @@
 - `POST /api/v1/inventory/reserve` — all-or-nothing, `idempotency_key` (TTL 1 час), ответ `200 {order_id, status: RESERVED, reserved_at}`
 - `POST /api/v1/inventory/unreserve` — компенсация, ответ `200 {order_id, status: UNRESERVED, processed_at}`
 - количества одного SKU в запросе суммируются и сверяются с одним доступным остатком
-- `409` при нехватке остатка (`INSUFFICIENT_STOCK`) и для SKU заблокированного/удалённого товара (`PRODUCT_BLOCKED`, даже при остатке); смешанные причины — `RESERVE_CONFLICT`; в `details.skus` — список проблемных SKU `{sku_id, reason, requested, available}`; ничего не резервируется
-- при `active_quantity → 0` — outbox-событие `SKU_OUT_OF_STOCK` в формате B2C `B2BEvent` (`idempotency_key`, `occurred_at`, `payload{sku_id, product_id, available_quantity}`), доставка `POST {B2C_BASE_URL}/api/v1/b2b/events` с `X-Service-Key` и ретраями с тем же ключом
+- `409` при нулевом остатке (`OUT_OF_STOCK`), при положительном но недостаточном (`INSUFFICIENT_STOCK`) и для SKU заблокированного/удалённого товара (`PRODUCT_BLOCKED`, даже при остатке); смешанные причины — `RESERVE_CONFLICT`; в `details.skus` — список проблемных SKU `{sku_id, reason, requested, available}`; ничего не резервируется
+- при `active_quantity → 0` — outbox-событие `SKU_OUT_OF_STOCK` в формате B2C `B2BEvent` (`idempotency_key`, `occurred_at`, `payload{sku_id, product_id, available_quantity}`), доставка `POST {B2C_BASE_URL}/api/v1/b2b/events` с `X-Service-Key`; фоновый outbox relay и ручной `relay_pending_outbox` доставляют pending без нового B2B write; B2C принимает событие на том же пути (вместе с `PRODUCT_BLOCKED` / hard / deleted)
 - конкуренция: процессный lock + защищённые `UPDATE ... WHERE stock - reserved >= qty` (работает на SQLite, где `FOR UPDATE` — no-op); одинаковый `idempotency_key` из параллельных запросов — один резерв, проигравший получает сохранённый `200`
 
 ### DoD tests
@@ -17,9 +17,9 @@
 - `sku_out_of_stock_event_emitted`
 - `unreserve_restores_quantities`
 
-Дополнительно (фидбек ментора): `reserve_sums_duplicate_sku_quantities`, `reserve_blocked_product_returns_409_even_with_stock`, `reserve_conflict_lists_all_problem_skus_and_reserves_nothing`, `unreserve_conflict_lists_problem_skus`, `sku_out_of_stock_is_delivered_to_b2c`, `reserve_unique_key_conflict_returns_stored_success`, `reserve_idempotency_key_expires_after_ttl`, а также конкурентные тесты `test_us_b2b_08_inventory_concurrency.py` (файловая SQLite).
+Дополнительно (фидбек ментора): `reserve_sums_duplicate_sku_quantities`, `reserve_blocked_product_returns_409_even_with_stock`, `reserve_conflict_lists_all_problem_skus_and_reserves_nothing`, `unreserve_conflict_lists_problem_skus`, `sku_out_of_stock_is_delivered_to_b2c`, `reserve_unique_key_conflict_returns_stored_success`, `reserve_idempotency_key_expires_after_ttl`, `pending_b2c_event_delivers_after_outage_without_new_b2b_traffic`, `reserve_zero_stock_returns_409_out_of_stock`, а также конкурентные тесты `test_us_b2b_08_inventory_concurrency.py` (файловая SQLite). B2C: `tests/test_us_b2b_events_ingest.py`.
 
-GHA: `b2b-tests`. Локально: `cd services/b2b && python3 -m pytest -q` → 73 passed.
+GHA: `b2b-tests`, `b2c-tests`.
 
 ### ADR — all-or-nothing
 

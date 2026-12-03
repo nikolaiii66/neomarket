@@ -354,6 +354,81 @@ def test_sku_out_of_stock_delivery_retries_with_same_idempotency_key(
     assert sent[0]["idempotency_key"] == sent[1]["idempotency_key"]
 
 
+def test_pending_b2c_event_delivers_after_outage_without_new_b2b_traffic(
+    client, auth_headers, category_id, moderation_headers, b2c_headers, db_session, monkeypatch
+):
+    """Temporary B2C outage: outbox relay delivers SKU_OUT_OF_STOCK without another reserve/write."""
+    from app.outbox import outbox_relay_running, relay_pending_outbox
+
+    assert outbox_relay_running()
+
+    monkeypatch.setattr(settings, "b2c_base_url", B2C_URL)
+    monkeypatch.setattr(settings, "b2c_service_key", "test-b2c-key")
+    sent = []
+    down = True
+
+    def flaky_post(url, json=None, headers=None, timeout=None):
+        if url.startswith(B2C_URL):
+            if down:
+                return httpx.Response(503)
+            sent.append({"url": url, "json": json, "headers": headers})
+            return httpx.Response(202, json={"status": "accepted"})
+        return httpx.Response(202)
+
+    monkeypatch.setattr(httpx, "post", flaky_post)
+    sku = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=1)
+    assert _reserve(client, b2c_headers, [(sku["id"], 1)]).status_code == 200
+
+    row = next(
+        e
+        for e in db_session.scalars(select(OutboxEvent)).all()
+        if json.loads(e.payload_json)["event_type"] == "SKU_OUT_OF_STOCK"
+    )
+    assert row.delivered_at is None
+    assert sent == []  # never reached B2C while down
+
+    down = False  # B2C recovered — no new reserve; only the relay tick
+    assert relay_pending_outbox(db_session) == 1
+    db_session.expire_all()
+    assert row.delivered_at is not None or db_session.get(OutboxEvent, row.id).delivered_at is not None
+    assert len(sent) == 1
+    assert sent[0]["json"]["event_type"] == "SKU_OUT_OF_STOCK"
+    assert sent[0]["headers"]["X-Service-Key"] == "test-b2c-key"
+
+
+def test_reserve_zero_stock_returns_409_out_of_stock(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """available==0 is OUT_OF_STOCK; available>0 but short is INSUFFICIENT_STOCK (separate reasons)."""
+    empty = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=0)
+    short = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=2)
+
+    zero = _reserve(client, b2c_headers, [(empty["id"], 1)])
+    assert zero.status_code == 409
+    assert zero.json()["code"] == "OUT_OF_STOCK"
+    assert zero.json()["details"]["skus"] == [
+        {"sku_id": empty["id"], "reason": "OUT_OF_STOCK", "requested": 1, "available": 0}
+    ]
+
+    # Exhaust remaining units so a later reserve also sees available=0
+    assert _reserve(client, b2c_headers, [(short["id"], 2)]).status_code == 200
+    exhausted = _reserve(client, b2c_headers, [(short["id"], 1)])
+    assert exhausted.status_code == 409
+    assert exhausted.json()["code"] == "OUT_OF_STOCK"
+    assert exhausted.json()["details"]["skus"] == [
+        {"sku_id": short["id"], "reason": "OUT_OF_STOCK", "requested": 1, "available": 0}
+    ]
+
+    # Positive shortfall stays INSUFFICIENT_STOCK
+    partial = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=1)
+    insufficient = _reserve(client, b2c_headers, [(partial["id"], 3)])
+    assert insufficient.status_code == 409
+    assert insufficient.json()["code"] == "INSUFFICIENT_STOCK"
+    assert insufficient.json()["details"]["skus"] == [
+        {"sku_id": partial["id"], "reason": "INSUFFICIENT_STOCK", "requested": 3, "available": 1}
+    ]
+
+
 def test_reserve_idempotency_key_expires_after_ttl(
     client, auth_headers, category_id, moderation_headers, b2c_headers, db_session
 ):
