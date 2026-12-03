@@ -63,6 +63,8 @@ class FakeB2BCatalog:
         # Products/SKUs that exist only in B2B (not mirrored in the B2C test DB).
         self.remote_products: dict[str, dict] = {}
         self.remote_skus: dict[str, dict] = {}
+        # Categories that exist only in B2B (split DBs from B2C local Category rows).
+        self.remote_categories: set[str] = set()
         self.unavailable = False
         self.expose_hidden = False
         self.calls: list[list[str]] = []
@@ -294,6 +296,13 @@ class FakeB2BCatalog:
             ids.update(frontier)
         return ids
 
+    def category_exists(self, category_id: str) -> bool:
+        self._fail_if_unavailable()
+        if category_id in self.remote_categories:
+            return True
+        self.db.expire_all()
+        return self.db.get(Category, category_id) is not None
+
     def list_products(self, params):
         """Mirrors B2B GET /public/products: visibility, category subtree, search, price over available SKUs,
         seller, characteristic filters, sort, then pagination with total_count before slicing."""
@@ -303,8 +312,22 @@ class FakeB2BCatalog:
         for key, value in params:
             q.setdefault(key, []).append(value)
         one = lambda k, d=None: q[k][0] if k in q else d  # noqa: E731
+        if one("category_id") and not self.category_exists(one("category_id")):
+            from fastapi import HTTPException
+
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "NOT_FOUND", "message": f"Category with id {one('category_id')} not found"},
+            )
         self.db.expire_all()
-        norm_key = lambda v: re.sub(r"[^a-z0-9]+", "_", v.strip().lower()).strip("_")  # noqa: E731
+        # Preserve Unicode letters (Cyrillic names); [^a-z0-9] used to collapse them to "" and mix attributes.
+        aliases = {"brand": "brand", "бренд": "brand", "memory": "memory", "память": "memory",
+                   "color": "color", "цвет": "color"}
+
+        def norm_key(v: str) -> str:
+            key = re.sub(r"[^\w]+", "_", v.strip().casefold(), flags=re.UNICODE).strip("_")
+            return aliases.get(key, key)
+
         matched = []
         for product in self.db.query(Product).all():
             card, visible = self._card(product)
@@ -323,11 +346,11 @@ class FakeB2BCatalog:
                 continue
             if one("max_price") is not None and price > int(one("max_price")):
                 continue
-            pairs = {(norm_key(c["name"]), c["value"].strip().lower()) for c in card["characteristics"]}
+            pairs = {(norm_key(c["name"]), c["value"].strip().casefold()) for c in card["characteristics"]}
             for sku in card["skus"]:
-                pairs |= {(norm_key(c["name"]), c["value"].strip().lower()) for c in sku["characteristics"]}
+                pairs |= {(norm_key(c["name"]), c["value"].strip().casefold()) for c in sku["characteristics"]}
             wanted = {
-                norm_key(k[len("filters[") : -1]): {v.strip().lower() for v in vs}
+                norm_key(k[len("filters[") : -1]): {v.strip().casefold() for v in vs}
                 for k, vs in q.items()
                 if k.startswith("filters[")
             }

@@ -18,7 +18,13 @@ class B2BCatalogApi(Protocol):
         """Returns ProductPublicResponse cards for cart enrichment (non-deleted; may be blocked/zero-stock)."""
 
     def list_products(self, params: list[tuple[str, str]]) -> dict[str, Any]:
-        """GET /api/v1/public/products: {items, total_count, limit, offset} over visible products."""
+        """GET /api/v1/public/products: {items, total_count, limit, offset} over visible products.
+
+        Raises 404 NOT_FOUND when ``category_id`` is unknown in B2B.
+        """
+
+    def category_exists(self, category_id: str) -> bool:
+        """True when the category id exists in the B2B catalog DB (split from B2C)."""
 
     def get_product(self, product_id: str) -> dict[str, Any] | None:
         """GET /api/v1/public/products/{id}: the card, or None when B2B does not show the product (404)."""
@@ -69,9 +75,31 @@ class HttpB2BCatalogApi:
             )
         except httpx.HTTPError as exc:
             raise _b2b_unavailable() from exc
+        if response.status_code == 404:
+            try:
+                detail = response.json()
+            except ValueError:
+                detail = {"code": "NOT_FOUND", "message": "Category not found"}
+            raise HTTPException(status_code=404, detail=detail)
         if response.status_code != 200:
             raise _b2b_unavailable()
         return response.json()
+
+    def category_exists(self, category_id: str) -> bool:
+        try:
+            response = httpx.get(
+                settings.b2b_base_url.rstrip("/") + "/api/v1/public/products",
+                params=[("category_id", category_id), ("limit", "1"), ("offset", "0")],
+                headers={"X-Service-Key": settings.b2b_service_key},
+                timeout=settings.b2b_timeout_seconds,
+            )
+        except httpx.HTTPError as exc:
+            raise _b2b_unavailable() from exc
+        if response.status_code == 404:
+            return False
+        if response.status_code != 200:
+            raise _b2b_unavailable()
+        return True
 
 
     def get_product(self, product_id: str) -> dict[str, Any] | None:
@@ -211,6 +239,10 @@ class B2BClient:
     def list_public_products(self, params: list[tuple[str, str]]) -> dict[str, Any]:
         self.raise_if_unavailable()
         return self.catalog().list_products(params)
+
+    def category_exists(self, category_id: str) -> bool:
+        self.raise_if_unavailable()
+        return self.catalog().category_exists(category_id)
 
     def get_public_product(self, product_id: str) -> dict[str, Any] | None:
         self.raise_if_unavailable()

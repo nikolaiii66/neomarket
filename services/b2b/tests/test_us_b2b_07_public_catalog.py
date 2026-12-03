@@ -356,3 +356,36 @@ def test_public_sku_returns_storefront_variant(
     )
     assert client.get(f"/api/v1/public/skus/{empty_sku['id']}", headers=b2c_headers).status_code == 404
     assert client.get(f"/api/v1/public/skus/{uuid4()}", headers=b2c_headers).status_code == 404
+
+
+def test_catalog_unknown_category_returns_404(client, b2c_headers, category_id):
+    missing = str(uuid4())
+    response = client.get(CATALOG, headers=b2c_headers, params={"category_id": missing})
+    assert response.status_code == 404
+    assert response.json()["code"] == "NOT_FOUND"
+
+    empty_ok = client.get(CATALOG, headers=b2c_headers, params={"category_id": category_id})
+    assert empty_ok.status_code == 200
+    assert empty_ok.json()["items"] == []
+    assert empty_ok.json()["total_count"] == 0
+
+
+def test_catalog_cyrillic_filter_names_stay_distinct(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """Two Cyrillic attribute names with the same value must not mix when filtering."""
+    first, _ = _publish(
+        client, auth_headers, moderation_headers, category_id, title="ByBrand",
+        characteristics=[{"name": "Бренд", "value": "Apple"}],
+    )
+    second, _ = _publish(
+        client, auth_headers, moderation_headers, category_id, title="ByShade",
+        characteristics=[{"name": "Оттенок", "value": "Apple"}],
+    )
+
+    def ids(query: str) -> set[str]:
+        return set(_ids(client.get(f"{CATALOG}?{query}", headers=b2c_headers)))
+
+    assert ids("filters[Бренд]=Apple") == {first["id"]}
+    assert ids("filters[Оттенок]=Apple") == {second["id"]}
+    assert ids("filters[Бренд]=Apple&filters[Оттенок]=Apple") == set()
