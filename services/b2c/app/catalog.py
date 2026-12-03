@@ -41,12 +41,25 @@ def _bad_request(message: str) -> HTTPException:
     return HTTPException(status_code=400, detail={"code": "INVALID_REQUEST", "message": message})
 
 
+# Keep Unicode letters so Cyrillic characteristic names stay distinct when matching/forwarding.
+# OpenAPI filter keys are English (filters[brand]); canon examples use "Бренд" — alias both to one key.
+_CHARACTERISTIC_KEY_ALIASES = {
+    "brand": "brand",
+    "бренд": "brand",
+    "memory": "memory",
+    "память": "memory",
+    "color": "color",
+    "цвет": "color",
+}
+
+
 def _norm_key(value: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "_", value.strip().lower()).strip("_")
+    key = re.sub(r"[^\w]+", "_", value.strip().casefold(), flags=re.UNICODE).strip("_")
+    return _CHARACTERISTIC_KEY_ALIASES.get(key, key)
 
 
 def _norm_value(value: str) -> str:
-    return value.strip().lower()
+    return value.strip().casefold()
 
 
 @dataclass
@@ -127,14 +140,14 @@ def parse_catalog_filter(query_items: list[tuple[str, str]]) -> CatalogFilter:
     )
 
 
-def _require_category(db: Session, category_id: str) -> Category:
-    category = db.get(Category, category_id)
-    if category is None:
+def _require_category(db: Session, b2b: B2BClient, category_id: str) -> Category | None:
+    """Category existence is decided by B2B (split DBs). Local row is optional (name/facets)."""
+    if not b2b.category_exists(category_id):
         raise HTTPException(
             status_code=404,
             detail={"code": "NOT_FOUND", "message": f"Category with id {category_id} not found"},
         )
-    return category
+    return db.get(Category, category_id)
 
 
 def _clean_search(search: str | None) -> str | None:
@@ -283,7 +296,7 @@ def list_catalog_products(
         raise _bad_request(ALLOWED_SORTS_MESSAGE)
     search = _clean_search(search)
     if catalog_filter.category_id:
-        _require_category(db, catalog_filter.category_id)
+        _require_category(db, b2b, catalog_filter.category_id)
     sort = sort or DEFAULT_SORT
 
     params = catalog_filter.to_b2b_params()
@@ -342,7 +355,7 @@ def get_facets(
     search: str | None = None,
 ) -> dict[str, Any]:
     """Facet counters over the products that match the *current* selection (category + applied filters)."""
-    _require_category(db, category_id)
+    _require_category(db, b2b, category_id)
     search = _clean_search(search)
     selection = CatalogFilter(
         category_id=category_id,

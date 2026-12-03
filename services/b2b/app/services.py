@@ -290,6 +290,9 @@ def list_public_products(
             return [], 0
         stmt = stmt.where(Product.id.in_(ids))
     if category_id:
+        # Split B2B/B2C DBs: unknown category → 404; existing empty category → empty page (200).
+        if db.get(Category, category_id) is None:
+            raise _err(404, "NOT_FOUND", f"Category with id {category_id} not found")
         stmt = stmt.where(Product.category_id.in_(_category_subtree(db, category_id)))
     if seller_id:
         stmt = stmt.where(Product.seller_id == seller_id)

@@ -467,3 +467,50 @@ def test_category_with_only_hidden_products_is_still_200(client, db_session, cat
     response = client.get("/api/v1/catalog/products", params={"category_id": category.id})
     assert response.status_code == 200
     assert response.json()["items"] == []
+
+
+def test_b2b_only_category_is_200_empty_not_404(client, b2b_catalog):
+    """Category exists in B2B but not in the B2C Category table → empty page, not 404."""
+    remote_id = str(uuid.uuid4())
+    b2b_catalog.remote_categories.add(remote_id)
+    for url in ("/api/v1/catalog/products", "/api/v1/products"):
+        response = client.get(url, params={"category_id": remote_id})
+        assert response.status_code == 200, response.text
+        assert response.json() == {"items": [], "total_count": 0, "limit": 20, "offset": 0}
+    facets = client.get("/api/v1/catalog/facets", params={"category_id": remote_id})
+    assert facets.status_code == 200
+    assert facets.json()["category_id"] == remote_id
+    assert facets.json()["facets"] == []
+
+
+def test_forwarded_cyrillic_attribute_filters_stay_distinct(client, db_session, category, b2b_catalog):
+    """B2C→B2B filter forwarding must keep Cyrillic names distinct (no collapse to empty key)."""
+    from app.models import ProductCharacteristic
+
+    brand_prod, _ = _make_product(db_session, category_id=category.id, title="Brand Apple", price=1000, stock=2)
+    shade_prod, _ = _make_product(db_session, category_id=category.id, title="Shade Apple", price=1100, stock=2)
+    db_session.add_all(
+        [
+            ProductCharacteristic(product_id=brand_prod.id, name="Бренд", value="Apple"),
+            ProductCharacteristic(product_id=shade_prod.id, name="Оттенок", value="Apple"),
+        ]
+    )
+    db_session.commit()
+
+    by_brand = client.get(
+        "/api/v1/catalog/products",
+        params=[("category_id", category.id), ("filter[attributes][Бренд]", "Apple")],
+    )
+    assert by_brand.status_code == 200
+    assert [i["id"] for i in by_brand.json()["items"]] == [brand_prod.id]
+
+    by_shade = client.get(
+        "/api/v1/catalog/products",
+        params=[("category_id", category.id), ("filter[attributes][Оттенок]", "Apple")],
+    )
+    assert by_shade.status_code == 200
+    assert [i["id"] for i in by_shade.json()["items"]] == [shade_prod.id]
+
+    # Exact forwarded query keys preserved for B2B
+    assert any(k == "filters[Бренд]" for k, _ in b2b_catalog.list_calls[-2])
+    assert any(k == "filters[Оттенок]" for k, _ in b2b_catalog.list_calls[-1])
