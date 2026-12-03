@@ -14,7 +14,7 @@ from app.config import settings
 from app.db import Base, ensure_columns
 from app.models import Address, Buyer, CartItem, Order, OrderItem
 from app.schemas import AddressResponse
-from app.services import _request_hash
+from app.services import _b2b_idempotency_key, _request_hash
 
 
 def checkout(client, headers, address, payment_method, key=None, **extra):
@@ -141,8 +141,9 @@ def test_checkout_reserves_stock_in_b2b_with_order_id_and_key(
     assert response.status_code == 201
     assert len(b2b_catalog.reserve_calls) == 1
     call = b2b_catalog.reserve_calls[0]
-    assert call["order_id"] == response.json()["id"]
-    assert call["idempotency_key"] == key
+    order_id = response.json()["id"]
+    assert call["order_id"] == order_id
+    assert call["idempotency_key"] == _b2b_idempotency_key(key, order_id, 0)
     assert call["items"] == [{"sku_id": sku.id, "quantity": 2}]
     db_session.refresh(sku)
     assert sku.active_quantity == before - 2  # B2B stock changed
@@ -180,9 +181,10 @@ def test_reserve_call_hits_b2b_inventory_endpoint(
     reserve = next(c for c in sent if c["url"].endswith("/inventory/reserve"))
     assert reserve["url"] == "http://b2b.test/api/v1/inventory/reserve"
     assert reserve["headers"] == {"X-Service-Key": "svc-key"}
+    order_id = response.json()["id"]
     assert reserve["json"] == {
-        "idempotency_key": key,
-        "order_id": response.json()["id"],
+        "idempotency_key": _b2b_idempotency_key(key, order_id, 0),
+        "order_id": order_id,
         "items": [{"sku_id": cart_with_item["sku"].id, "quantity": 2}],
     }
 
@@ -441,7 +443,7 @@ def test_checkout_order_id_is_stable_for_the_same_buyer_and_key(
     assert checkout(client, auth_headers, address, payment_method, key=key).status_code == 201
     first, second = b2b_catalog.reserve_calls
     assert first["order_id"] == second["order_id"]
-    assert first["idempotency_key"] == second["idempotency_key"] == key
+    assert first["idempotency_key"] == second["idempotency_key"]
 
 
 def test_order_address_with_blank_optional_lines_matches_response_schema(
@@ -506,3 +508,169 @@ def test_startup_upgrades_existing_db_with_orders_missing_new_columns():
         order = session.scalar(select(Order).where(Order.id == "o1").options(selectinload(Order.items)))
         assert order.items[0].name == "Old item"
         assert order.items[0].product_title == "" and order.items[0].sku_code is None
+
+
+def test_matching_snapshot_with_shortage_returns_reserve_failed(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session
+):
+    """Early-known shortage + matching snapshot must be RESERVE_FAILED (per-line), not cart 422."""
+    sku = cart_with_item["sku"]
+    cart_with_item["item"].quantity = 5
+    db_session.commit()
+    b2b_catalog.stock[sku.id] = 2
+    snap = snapshot_of(cart_with_item, quantity=5)
+    response = checkout(client, auth_headers, address, payment_method, items_snapshot=snap)
+    assert response.status_code == 409
+    body = response.json()
+    assert body["code"] == "RESERVE_FAILED"
+    assert body["details"]["failed_items"] == [
+        {"sku_id": sku.id, "reason": "INSUFFICIENT_STOCK", "requested": 5, "available": 2}
+    ]
+    assert len(b2b_catalog.reserve_calls) == 1
+    assert len(client.get("/api/v1/cart", headers=auth_headers).json()["items"]) == 1
+
+
+def test_snapshot_at_current_price_confirms_stale_add_price(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session
+):
+    """items_snapshot with the live B2B price confirms checkout; stale unit_price_at_add must not block."""
+    sku = cart_with_item["sku"]
+    old = sku.price
+    new = old + 700
+    cart_with_item["item"].unit_price_at_add = old
+    db_session.commit()
+    b2b_catalog.prices[sku.id] = new
+    snap = snapshot_of(cart_with_item, unit_price=new)
+    response = checkout(client, auth_headers, address, payment_method, items_snapshot=snap)
+    assert response.status_code == 201, response.text
+    assert response.json()["items"][0]["unit_price"] == new
+
+
+def test_invalid_order_body_returns_400_invalid_request(client, auth_headers):
+    response = client.post(
+        "/api/v1/orders",
+        headers={**auth_headers, "Idempotency-Key": str(uuid.uuid4())},
+        json={"address_id": "not-a-uuid", "payment_method_id": str(uuid.uuid4())},
+    )
+    assert response.status_code == 400
+    assert response.json()["code"] == "INVALID_REQUEST"
+
+
+def test_empty_cart_with_nonempty_snapshot_is_cart_changed(
+    client, auth_headers, address, payment_method, cart_with_item
+):
+    """Empty cart + client snapshot means the cart changed — not a bare empty-cart 400."""
+    snap = snapshot_of(cart_with_item)
+    # Clear the cart while keeping a snapshot the client still holds.
+    assert client.delete(f"/api/v1/cart/items/{cart_with_item['sku'].id}", headers=auth_headers).status_code == 200
+    assert client.get("/api/v1/cart", headers=auth_headers).json()["items"] == []
+    response = checkout(client, auth_headers, address, payment_method, items_snapshot=snap)
+    assert response.status_code == 422
+    body = response.json()
+    assert body["code"] == "CART_SNAPSHOT_MISMATCH"
+    assert body["details"]["mismatches"]
+
+
+def test_loser_rereads_winner_when_first_lookup_misses_and_cart_empty(
+    client, auth_headers, cart_with_item, address, payment_method, db_session, buyer_id, monkeypatch
+):
+    """Concurrent loser must return the winner's order even if the cart was already cleared."""
+    from app import services
+
+    key = str(uuid.uuid4())
+    body = {
+        "address_id": address.id,
+        "payment_method_id": payment_method.id,
+        "comment": None,
+        "items_snapshot": None,
+    }
+    winner_id = str(uuid.uuid4())
+    db_session.add(
+        Order(
+            id=winner_id,
+            buyer_id=buyer_id,
+            status="PAID",
+            number="NM-WINNER2",
+            address_id=address.id,
+            payment_method_id=payment_method.id,
+            idempotency_key=key,
+            idempotency_request_hash=_request_hash(body),
+            subtotal=1,
+            total=1,
+        )
+    )
+    for item in list(db_session.scalars(select(CartItem).where(CartItem.user_id == buyer_id)).all()):
+        db_session.delete(item)
+    db_session.commit()
+
+    calls = {"n": 0}
+    real = services._order_by_idempotency_key
+
+    def flaky(db, idem_key):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None
+        return real(db, idem_key)
+
+    monkeypatch.setattr(services, "_order_by_idempotency_key", flaky)
+    response = client.post(
+        "/api/v1/orders", headers={**auth_headers, "Idempotency-Key": key}, json=body
+    )
+    assert response.status_code == 201
+    assert response.json()["id"] == winner_id
+
+
+def test_released_reserve_is_requeryed_live_on_replay(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, monkeypatch
+):
+    """If the order write fails and the reserve is released, replay must take a fresh live hold."""
+    from sqlalchemy.orm import Session
+
+    key = str(uuid.uuid4())
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    real_commit = Session.commit
+    blow_once = {"armed": True}
+
+    def flaky_commit(self):
+        if blow_once["armed"] and any(isinstance(obj, Order) for obj in self.new):
+            blow_once["armed"] = False
+            raise RuntimeError("order write failed")
+        return real_commit(self)
+
+    monkeypatch.setattr(Session, "commit", flaky_commit)
+    with pytest.raises(RuntimeError, match="order write failed"):
+        checkout(client, auth_headers, address, payment_method, key=key)
+    assert b2b_catalog.unreserve_calls, "failed write must release the reservation"
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == 0
+
+    second = checkout(client, auth_headers, address, payment_method, key=key)
+    assert second.status_code == 201, second.text
+    assert len(b2b_catalog.reserve_calls) >= 2
+    # Distinct B2B keys: epoch bumped after release so the stale confirmation cannot be reused.
+    keys = [c["idempotency_key"] for c in b2b_catalog.reserve_calls if c["order_id"] == second.json()["id"]]
+    assert len(set(keys)) >= 2
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty
+
+
+def test_add_and_order_b2b_only_sku_without_preloaded_catalog(
+    client, auth_headers, address, payment_method, b2b_catalog, db_session
+):
+    """B2B-published catalog SKU: add + order with no prior B2C Product/SKU rows."""
+    from app.models import Product, SKU
+
+    _card, sku = b2b_catalog.register_remote_variant(stock=3, price=3333, title="Remote Only Phone")
+    assert db_session.get(SKU, sku["id"]) is None
+    assert db_session.get(Product, sku["product_id"]) is None
+    added = client.post(
+        "/api/v1/cart/items",
+        json={"sku_id": sku["id"], "quantity": 1},
+        headers=auth_headers,
+    )
+    assert added.status_code == 200, added.text
+    order = checkout(client, auth_headers, address, payment_method)
+    assert order.status_code == 201, order.text
+    assert order.json()["items"][0]["sku_id"] == sku["id"]
+    assert order.json()["items"][0]["unit_price"] == 3333

@@ -25,6 +25,7 @@ from app.models import (
     OrderItem,
     PaymentMethod,
     Product,
+    ReserveKeyEpoch,
     SKU,
 )
 from app.serializers import (
@@ -386,11 +387,28 @@ def _order_id_for(buyer_id: str, idempotency_key: str) -> str:
     return str(uuid5(NAMESPACE_URL, f"neomarket:order:{buyer_id}:{idempotency_key}"))
 
 
-def _b2b_idempotency_key(idempotency_key: str, order_id: str) -> str:
-    try:
-        return str(UUID(idempotency_key))
-    except ValueError:
-        return str(uuid5(NAMESPACE_URL, f"neomarket:reserve:{order_id}:{idempotency_key}"))
+def _order_by_idempotency_key(db: Session, idempotency_key: str) -> Order | None:
+    return db.scalar(select(Order).where(Order.idempotency_key == idempotency_key))
+
+
+def _reserve_epoch(db: Session, order_id: str) -> int:
+    row = db.get(ReserveKeyEpoch, order_id)
+    return int(row.epoch) if row is not None else 0
+
+
+def _bump_reserve_epoch(db: Session, order_id: str) -> None:
+    """After releasing a hold, next reserve must not reuse B2B's cached confirmation for the old key."""
+    row = db.get(ReserveKeyEpoch, order_id)
+    if row is None:
+        db.add(ReserveKeyEpoch(order_id=order_id, epoch=1))
+    else:
+        row.epoch = int(row.epoch) + 1
+    db.commit()
+
+
+def _b2b_idempotency_key(idempotency_key: str, order_id: str, epoch: int = 0) -> str:
+    """Reserve key bound to order + epoch. Epoch bumps after unreserve so a stale confirmation cannot pay."""
+    return str(uuid5(NAMESPACE_URL, f"neomarket:reserve:{order_id}:{idempotency_key}:{epoch}"))
 
 
 def _load_order(db: Session, order_id: str) -> Order | None:
@@ -414,6 +432,16 @@ def _replay_existing(db: Session, existing: Order, buyer_id: str, req_hash: str)
     return serialize_order(_load_order(db, existing.id)), 201  # type: ignore[arg-type]
 
 
+def _replay_if_created(
+    db: Session, idempotency_key: str, buyer_id: str, req_hash: str
+) -> tuple[dict, int] | None:
+    """Second look for a winner that committed while this request was in flight (cart may already be empty)."""
+    existing = _order_by_idempotency_key(db, idempotency_key)
+    if existing is None:
+        return None
+    return _replay_existing(db, existing, buyer_id, req_hash)
+
+
 def _snapshot_mismatches(snapshot: list[dict], cart_items: list[CartItem], enrichment: dict[str, dict]) -> list[dict]:
     """Compares the client's items_snapshot with the cart as B2B prices it right now."""
     expected: dict[str, dict] = {}
@@ -424,7 +452,7 @@ def _snapshot_mismatches(snapshot: list[dict], cart_items: list[CartItem], enric
     current: dict[str, dict] = {}
     for item in cart_items:
         data = enrichment.get(item.sku_id)
-        price = int(data["price"]) if data and data.get("live") else item.unit_price_at_add
+        price = int(data["price"]) if data and data.get("live") and data.get("price") is not None else item.unit_price_at_add
         entry = current.setdefault(item.sku_id, {"quantity": 0, "unit_price": price})
         entry["quantity"] += item.quantity
     mismatches = []
@@ -449,7 +477,7 @@ def _snapshot_mismatches(snapshot: list[dict], cart_items: list[CartItem], enric
 
 def _snapshot_mismatch_error(validation: dict, mismatches: list[dict]) -> HTTPException:
     """422 in the published CartValidationResponse shape (+ code/message/details for the mismatch)."""
-    issues = list(validation["issues"])
+    issues = list(validation.get("issues") or [])
     for m in mismatches:
         snap, cur = m["snapshot"], m["current"]
         if snap and cur and snap["unit_price"] != cur["unit_price"]:
@@ -472,17 +500,42 @@ def _snapshot_mismatch_error(validation: dict, mismatches: list[dict]) -> HTTPEx
                     "new_value": cur["quantity"],
                 }
             )
+        if (snap and cur is None) or (cur and snap is None):
+            issues.append(
+                {
+                    "sku_id": m["sku_id"],
+                    "type": "QUANTITY_REDUCED",
+                    "message": "Cart contents changed since items_snapshot",
+                    "old_value": (snap or {}).get("quantity"),
+                    "new_value": (cur or {}).get("quantity", 0),
+                }
+            )
     return HTTPException(
         status_code=422,
         detail={
             "is_valid": False,
-            "cart": validation["cart"],
+            "cart": validation.get("cart") or {"items": [], "items_count": 0, "subtotal": 0, "total_amount": 0, "is_valid": True},
             "issues": issues,
             "code": "CART_SNAPSHOT_MISMATCH",
             "message": "items_snapshot does not match the current cart",
             "details": {"mismatches": mismatches},
         },
     )
+
+
+def _moderated_live(data: dict | None) -> bool:
+    """Catalog identity is live and sellable status-wise (stock may still be short)."""
+    return bool(
+        data
+        and data.get("live")
+        and not data.get("product_deleted")
+        and not data.get("sku_missing")
+        and data.get("product_status") == "MODERATED"
+    )
+
+
+_SHORTAGE_ISSUE_TYPES = frozenset({"OUT_OF_STOCK", "QUANTITY_REDUCED"})
+_PRICE_ISSUE_TYPES = frozenset({"PRICE_CHANGED"})
 
 
 def create_order(
@@ -493,7 +546,7 @@ def create_order(
     idempotency_key: str,
 ) -> tuple[dict, int]:
     req_hash = _request_hash(payload)
-    existing = db.scalar(select(Order).where(Order.idempotency_key == idempotency_key))
+    existing = _order_by_idempotency_key(db, idempotency_key)
     if existing:
         return _replay_existing(db, existing, buyer_id, req_hash)
 
@@ -509,31 +562,69 @@ def create_order(
     if not payment:
         raise _err(404, "NOT_FOUND", "Payment method not found")
 
+    snapshot = payload.get("items_snapshot")
     cart_items = list(db.scalars(_cart_query(buyer_id, None)).all())
     if not cart_items:
+        # Winner may have committed (and cleared the cart) since our first idempotency lookup.
+        replay = _replay_if_created(db, idempotency_key, buyer_id, req_hash)
+        if replay is not None:
+            return replay
+        if snapshot:
+            # Non-empty client snapshot vs empty cart = cart changed, not "buy from empty cart".
+            empty_validation = {
+                "is_valid": False,
+                "cart": {"items": [], "items_count": 0, "subtotal": 0, "total_amount": 0, "is_valid": True},
+                "issues": [],
+            }
+            mismatches = _snapshot_mismatches(snapshot, [], {})
+            raise _snapshot_mismatch_error(empty_validation, mismatches)
         raise _err(400, "INVALID_REQUEST", "Cart is empty")
 
     # One B2B read feeds validation, the snapshot check and the order prices, so they cannot disagree.
     enrichment = b2b.enrich_skus(db, [i.sku_id for i in cart_items])
     validation = validate_cart(db, b2b, buyer_id, None, items=cart_items, enrichment=enrichment)
-    if not validation["is_valid"] or any(
-        not _live_sellable(enrichment.get(i.sku_id)) for i in cart_items
-    ):
-        raise HTTPException(status_code=422, detail=validation)
-    snapshot = payload.get("items_snapshot")
+
     if snapshot is not None:
         mismatches = _snapshot_mismatches(snapshot, cart_items, enrichment)
         if mismatches:
+            replay = _replay_if_created(db, idempotency_key, buyer_id, req_hash)
+            if replay is not None:
+                return replay
             raise _snapshot_mismatch_error(validation, mismatches)
+        # Matching snapshot confirms current B2B prices (stale unit_price_at_add no longer blocks).
+        # Known shortage with a matching snapshot goes to B2B reserve → RESERVE_FAILED, not cart 422.
+        blocking = [
+            i
+            for i in validation["issues"]
+            if i["type"] not in _PRICE_ISSUE_TYPES | _SHORTAGE_ISSUE_TYPES
+        ]
+        if blocking or any(not _moderated_live(enrichment.get(i.sku_id)) for i in cart_items):
+            replay = _replay_if_created(db, idempotency_key, buyer_id, req_hash)
+            if replay is not None:
+                return replay
+            raise HTTPException(
+                status_code=422,
+                detail={**validation, "issues": blocking or validation["issues"]},
+            )
+    else:
+        if not validation["is_valid"] or any(not _live_sellable(enrichment.get(i.sku_id)) for i in cart_items):
+            replay = _replay_if_created(db, idempotency_key, buyer_id, req_hash)
+            if replay is not None:
+                return replay
+            raise HTTPException(status_code=422, detail=validation)
 
     order_id = _order_id_for(buyer_id, idempotency_key)
+    # B2B-only catalog variants must be mirrored before order rows are written.
+    for item in cart_items:
+        b2b.ensure_local_sku(db, item.sku_id)
     totals: dict[str, int] = {}
     for item in cart_items:
         totals[item.sku_id] = totals.get(item.sku_id, 0) + item.quantity
     reserve_items = [{"sku_id": sku_id, "quantity": qty} for sku_id, qty in totals.items()]
+    reserve_key = _b2b_idempotency_key(idempotency_key, order_id, _reserve_epoch(db, order_id))
     reserve_result = b2b.reserve(
         order_id=order_id,
-        idempotency_key=_b2b_idempotency_key(idempotency_key, order_id),
+        idempotency_key=reserve_key,
         items=reserve_items,
     )
     if not reserve_result.get("reserved"):
@@ -590,23 +681,27 @@ def create_order(
     except IntegrityError:
         # A concurrent request with the same key won the unique constraint: hand back its order.
         db.rollback()
-        winner = db.scalar(select(Order).where(Order.idempotency_key == idempotency_key))
+        winner = _order_by_idempotency_key(db, idempotency_key)
         if winner is None:
-            _release_reservation(b2b, order_id, reserve_items)
+            _release_reservation(db, b2b, order_id, reserve_items)
             raise
         return _replay_existing(db, winner, buyer_id, req_hash)
     except Exception:
         db.rollback()
-        _release_reservation(b2b, order_id, reserve_items)
+        _release_reservation(db, b2b, order_id, reserve_items)
         raise
     return serialize_order(_load_order(db, order_id)), 201  # type: ignore[arg-type]
 
 
-def _release_reservation(b2b: B2BClient, order_id: str, items: list[dict]) -> None:
+def _release_reservation(db: Session, b2b: B2BClient, order_id: str, items: list[dict]) -> None:
     try:
         b2b.unreserve(order_id=order_id, items=items)
     except HTTPException:
         logger.error("could not release B2B reservation for failed order %s", order_id)
+    try:
+        _bump_reserve_epoch(db, order_id)
+    except Exception:
+        logger.error("could not bump reserve epoch for order %s", order_id)
 
 
 # US-ORD-03 DoD: buyer cancel allowed only from CREATED/PAID (ASSEMBLING → 409).

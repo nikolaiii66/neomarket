@@ -197,13 +197,23 @@ class FakeB2BCatalog:
         problems = []
         for sku_id, qty in requested.items():
             sku = self.db.get(SKU, sku_id)
-            if sku is None or sku.deleted:
+            remote = self.remote_skus.get(sku_id)
+            if (sku is None or sku.deleted) and remote is None:
                 problems.append({"sku_id": sku_id, "reason": "SKU_NOT_FOUND", "requested": qty, "available": 0})
                 continue
-            product = self.db.get(Product, sku.product_id)
-            status = self.statuses.get(product.id, product.status)
-            available = self.stock.get(sku_id, sku.active_quantity)
-            if product.deleted or status in {"BLOCKED", "HARD_BLOCKED"}:
+            if sku is not None:
+                product = self.db.get(Product, sku.product_id)
+                status = self.statuses.get(product.id, product.status)
+                available = self.stock.get(sku_id, sku.active_quantity)
+                deleted = product.deleted
+                product_id = product.id
+            else:
+                card = self.remote_products.get(remote["product_id"], {})
+                product_id = remote["product_id"]
+                status = self.statuses.get(product_id, card.get("status", "MODERATED"))
+                available = self.stock.get(sku_id, int(remote.get("active_quantity") or 0))
+                deleted = False
+            if deleted or status in {"BLOCKED", "HARD_BLOCKED"}:
                 problems.append(
                     {"sku_id": sku_id, "reason": "PRODUCT_BLOCKED", "requested": qty, "available": available}
                 )
@@ -215,11 +225,15 @@ class FakeB2BCatalog:
             return {"reserved": False, "failed_items": problems}
         for sku_id, qty in requested.items():
             sku = self.db.get(SKU, sku_id)
+            remote = self.remote_skus.get(sku_id)
             if sku_id in self.stock:
                 self.stock[sku_id] -= qty
-            else:
+            elif sku is not None:
                 sku.active_quantity -= qty
-            sku.reserved_quantity += qty
+            elif remote is not None:
+                remote["active_quantity"] = int(remote.get("active_quantity") or 0) - qty
+            if sku is not None:
+                sku.reserved_quantity += qty
         self.db.commit()
         result = {"reserved": True}
         self._reserve_results[idempotency_key] = result
@@ -235,6 +249,10 @@ class FakeB2BCatalog:
         if order_id in self._unreserved_orders:
             return  # B2B unreserve is idempotent per order_id: a repeat releases nothing
         self._unreserved_orders.add(order_id)
+        # Drop cached reserve confirmations for this order so a released hold is never treated as live.
+        stale_keys = {c["idempotency_key"] for c in self.reserve_calls if c["order_id"] == order_id}
+        for key in stale_keys:
+            self._reserve_results.pop(key, None)
         self.db.expire_all()
         for item in items:
             sku = self.db.get(SKU, item["sku_id"])
