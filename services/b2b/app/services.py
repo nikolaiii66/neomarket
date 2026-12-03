@@ -638,35 +638,91 @@ def _ensure_blocking_reason(db: Session, reason_id: str) -> BlockingReason:
     return reason
 
 
+_MODERATION_LOCK = threading.RLock()
+
+
+def _validate_moderation_decision(payload: ModerationEventRequest) -> None:
+    """Request-body rules run even when the product is already HARD_BLOCKED (immutability ≠ skip validation)."""
+    if payload.event_type == "BLOCKED" and not payload.blocking_reason_id:
+        raise _err(400, "validation_error", "blocking_reason_id is required for BLOCKED")
+
+
 def apply_moderation_event(db: Session, payload: ModerationEventRequest) -> dict:
     req_hash = _hash_payload(payload.model_dump(mode="json"))
+    # Body rules run before any status short-circuit (HARD_BLOCKED immutability must not skip validation).
+    _validate_moderation_decision(payload)
 
     def compute():
-        product = _load_product(db, str(payload.product_id))
+        product = db.scalar(
+            select(Product)
+            .where(Product.id == str(payload.product_id))
+            .options(
+                selectinload(Product.images),
+                selectinload(Product.characteristics),
+                selectinload(Product.field_reports),
+                selectinload(Product.blocking_reason),
+                selectinload(Product.skus).selectinload(SKU.images),
+                selectinload(Product.skus).selectinload(SKU.characteristics),
+            )
+            .with_for_update()
+        )
         if not product:
             raise _err(404, "not_found", "Product not found")
+
         if product.status == "HARD_BLOCKED":
-            # Terminal: neither a later approve nor a soft block may change it, and no new events are emitted.
+            # Terminal after a valid body: neither approve nor soft block may change it or emit events.
             return {"status": product.status, "product_id": product.id}, 200
 
         if payload.event_type == "MODERATED":
-            product.status = "MODERATED"
-            product.blocking_reason_id = None
-            product.moderator_comment = payload.moderator_comment
+            # Conditional write: a hard block committed under the lock is never overwritten.
+            cleared = db.execute(
+                update(Product)
+                .where(Product.id == product.id, Product.status != "HARD_BLOCKED")
+                .values(
+                    status="MODERATED",
+                    blocking_reason_id=None,
+                    moderator_comment=payload.moderator_comment,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if cleared.rowcount != 1:
+                db.refresh(product)
+                return {"status": product.status, "product_id": product.id}, 200
             product.field_reports.clear()
+            db.refresh(product)
         elif payload.event_type == "BLOCKED":
-            if not payload.blocking_reason_id:
-                raise _err(400, "validation_error", "blocking_reason_id is required for BLOCKED")
-            if payload.hard_block:
-                product.status = "HARD_BLOCKED"
-            else:
-                product.status = "BLOCKED"
             reason_id = str(payload.blocking_reason_id)
             # The reason is a reference-catalog row owned by Moderation: it is resolved once and never
             # rewritten with decision-specific data (that lives in product.moderator_comment / field_reports).
             _ensure_blocking_reason(db, reason_id)
-            product.blocking_reason_id = reason_id
-            product.moderator_comment = payload.moderator_comment
+            new_status = "HARD_BLOCKED" if payload.hard_block else "BLOCKED"
+            if payload.hard_block:
+                # Hard always wins over soft/approve racing in this process.
+                applied = db.execute(
+                    update(Product)
+                    .where(Product.id == product.id)
+                    .values(
+                        status="HARD_BLOCKED",
+                        blocking_reason_id=reason_id,
+                        moderator_comment=payload.moderator_comment,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+            else:
+                applied = db.execute(
+                    update(Product)
+                    .where(Product.id == product.id, Product.status != "HARD_BLOCKED")
+                    .values(
+                        status="BLOCKED",
+                        blocking_reason_id=reason_id,
+                        moderator_comment=payload.moderator_comment,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+            if applied.rowcount != 1:
+                db.refresh(product)
+                return {"status": product.status, "product_id": product.id}, 200
+            db.refresh(product)
             product.field_reports.clear()
             for fr in payload.field_reports or []:
                 product.field_reports.append(
@@ -679,10 +735,13 @@ def apply_moderation_event(db: Session, payload: ModerationEventRequest) -> dict
                 )
             # Canon: cascade PRODUCT_BLOCKED to B2C on soft and hard block (idempotent per moderation event).
             enqueue_product_blocked(db, product, payload.moderator_comment)
+            product.status = new_status
         db.flush()
         return {"status": product.status, "product_id": product.id}, 200
 
-    body, status = _idempotent(db, "moderation_event", str(payload.idempotency_key), req_hash, compute)
+    # Hold the lock through commit so an in-flight approve/soft cannot overwrite a hard block on SQLite.
+    with _MODERATION_LOCK:
+        body, status = _idempotent(db, "moderation_event", str(payload.idempotency_key), req_hash, compute)
     safe_dispatch_pending_b2c_events(db)
     return body
 
