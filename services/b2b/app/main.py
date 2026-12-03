@@ -31,14 +31,13 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
             status_code=400,
             content={"code": "VALIDATION_ERROR", "message": f"Invalid moderation event: {sorted(fields)}"},
         )
-    # Canon/DoD: product/SKU create field issues → 400 INVALID_REQUEST.
+    # Canon/DoD: product create remaps a few field issues → 400 INVALID_REQUEST.
+    # Invalid image bodies stay 422 (OpenAPI request validation; mentor feedback on PR #14).
     if request.method == "POST" and path.endswith("/api/v1/products"):
-        # Missing/invalid description stays a plain 422 (mentor feedback on US-B2B-01).
-        if "description" not in fields and fields & {"category_id", "images", "title"}:
+        # description / images schema failures are plain 422.
+        if not (fields & {"description", "images"}) and fields & {"category_id", "title"}:
             if "category_id" in fields:
                 message = "category_id must be a valid UUID"
-            elif "images" in fields:
-                message = "Invalid images"
             else:
                 message = "Invalid request"
             return JSONResponse(
