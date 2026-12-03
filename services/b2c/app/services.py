@@ -69,7 +69,10 @@ BLOCKED_STATUSES = {"BLOCKED", "HARD_BLOCKED"}
 
 
 def _unavailable_reason(data: dict | None, quantity: int) -> str | None:
-    """Compute why a cart line cannot be checked out. Never stored in DB."""
+    """Compute why a cart line cannot be checked out. Never stored in DB.
+
+    Block / return-to-moderation are not out of stock: status comes from the B2B batch card.
+    """
     if not data:
         return "PRODUCT_DELETED"
     if data.get("product_deleted") or data.get("sku_missing"):
@@ -79,9 +82,6 @@ def _unavailable_reason(data: dict | None, quantity: int) -> str | None:
         return "PRODUCT_BLOCKED"
     if status != "MODERATED":
         return "PRODUCT_ON_MODERATION"
-    if not data.get("live"):
-        # MODERATED but not returned by the B2B storefront: nothing left to buy.
-        return "OUT_OF_STOCK"
     available_qty = int(data.get("active_quantity") or 0)
     if available_qty <= 0 or available_qty < quantity:
         return "OUT_OF_STOCK"
@@ -89,7 +89,22 @@ def _unavailable_reason(data: dict | None, quantity: int) -> str | None:
 
 
 def _live_sellable(data: dict | None) -> bool:
-    return bool(data and data["live"] and data["product_status"] == "MODERATED" and not data["product_deleted"])
+    return bool(
+        data
+        and not data.get("product_deleted")
+        and not data.get("sku_missing")
+        and data.get("product_status") == "MODERATED"
+        and int(data.get("active_quantity") or 0) > 0
+    )
+
+
+def _available_for_qty_change(data: dict | None) -> int:
+    """Stock that can be set on an existing cart line. Blocked/missing → 0 (409), not 404."""
+    if not data or data.get("product_deleted") or data.get("sku_missing"):
+        return 0
+    if data.get("product_status") != "MODERATED":
+        return 0
+    return max(int(data.get("active_quantity") or 0), 0)
 
 
 def _build_cart_response(
@@ -185,10 +200,11 @@ def add_cart_item(
     quantity: int,
 ) -> dict:
     user_id, session_id = resolve_cart_identity(user_id, session_id)
-    enrichment = b2b.enrich_skus(db, [sku_id])
-    data = enrichment.get(sku_id)
+    # Resolve via B2B (incl. B2B-only SKUs); mirror locally only after the SKU is sellable.
+    data = b2b.enrich_skus(db, [sku_id]).get(sku_id)
     if not _live_sellable(data):
         raise _err(404, "NOT_FOUND", "SKU not found or unavailable")
+    b2b.ensure_local_sku(db, sku_id)
 
     existing = db.scalar(
         select(CartItem).where(
@@ -235,9 +251,8 @@ def update_cart_item(
         raise _err(404, "NOT_FOUND", "Cart item not found")
     enrichment = b2b.enrich_skus(db, [sku_id])
     data = enrichment.get(sku_id)
-    if not _live_sellable(data):
-        raise _err(404, "NOT_FOUND", "SKU not found or unavailable")
-    if data["active_quantity"] < quantity:
+    # OpenAPI: missing cart line → 404; existing line with zero/insufficient stock → 409.
+    if _available_for_qty_change(data) < quantity:
         raise _err(409, "INSUFFICIENT_STOCK", "Not enough stock")
     item.quantity = quantity
     item.updated_at = datetime.now(timezone.utc)

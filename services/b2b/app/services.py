@@ -338,13 +338,18 @@ def get_public_product(db: Session, product_id: str) -> Product:
 
 
 def batch_public_products(db: Session, product_ids: list[str]) -> list[Product]:
-    """Visible subset of the requested ids, in request order (duplicates collapsed, no 404 for hidden)."""
+    """Cart/batch lookup: non-deleted products in request order (duplicates collapsed).
+
+    Unlike the storefront list, blocked / on-moderation / zero-stock cards are returned so B2C can
+    label unavailability as PRODUCT_BLOCKED / PRODUCT_ON_MODERATION / OUT_OF_STOCK instead of treating
+    every disappearance as zero stock. Fully deleted and unknown ids are omitted (no 404).
+    """
     unique_ids = list(dict.fromkeys(product_ids))
     if not unique_ids:
         return []
     stmt = (
         select(Product)
-        .where(Product.id.in_(unique_ids))
+        .where(Product.id.in_(unique_ids), Product.deleted.is_(False))
         .options(
             selectinload(Product.images),
             selectinload(Product.characteristics),
@@ -352,8 +357,26 @@ def batch_public_products(db: Session, product_ids: list[str]) -> list[Product]:
             selectinload(Product.skus).selectinload(SKU.characteristics),
         )
     )
-    by_id = {p.id: p for p in db.scalars(stmt).all() if is_visible_for_b2c(p)}
+    by_id = {p.id: p for p in db.scalars(stmt).all()}
     return [by_id[i] for i in unique_ids if i in by_id]
+
+
+def get_public_sku(db: Session, sku_id: str) -> SKU:
+    """Storefront SKU by id (OpenAPI getPublicSku). Only when the parent product is B2C-visible."""
+    sku = db.scalar(
+        select(SKU)
+        .where(SKU.id == sku_id, SKU.deleted.is_(False))
+        .options(
+            selectinload(SKU.images),
+            selectinload(SKU.characteristics),
+            selectinload(SKU.product).selectinload(Product.images),
+            selectinload(SKU.product).selectinload(Product.characteristics),
+            selectinload(SKU.product).selectinload(Product.skus),
+        )
+    )
+    if not sku or not is_visible_for_b2c(sku.product):
+        raise _err(404, "not_found", "SKU not found")
+    return sku
 
 
 def _hash_payload(data: dict) -> str:
@@ -755,6 +778,8 @@ __all__ = [
     "delete_product_for_seller",
     "list_public_products",
     "get_public_product",
+    "batch_public_products",
+    "get_public_sku",
     "reserve",
     "unreserve",
     "apply_moderation_event",

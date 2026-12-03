@@ -139,7 +139,9 @@ def test_catalog_excludes_deleted_and_zero_stock_products(
         headers=b2c_headers,
         json={"product_ids": [visible["id"], deleted["id"], empty["id"]]},
     )
-    assert [p["id"] for p in batch.json()] == [visible["id"]]
+    # Batch is for cart enrichment: zero-stock stays (so B2C can say OUT_OF_STOCK); deleted is omitted.
+    assert [p["id"] for p in batch.json()] == [visible["id"], empty["id"]]
+    assert next(p for p in batch.json() if p["id"] == empty["id"])["skus"][0]["active_quantity"] == 0
 
 
 def test_catalog_pagination_reports_total_count(
@@ -300,9 +302,11 @@ def test_batch_ids_returns_visible_subset(
     )
     assert response.status_code == 200
     cards = response.json()
-    assert [c["id"] for c in cards] == [second["id"], first["id"]]  # request order, hidden/unknown skipped
+    # Cart batch returns non-deleted cards (incl. ON_MODERATION) so status is visible; unknown ids skipped.
+    assert [c["id"] for c in cards] == [second["id"], hidden["id"], first["id"]]
+    assert next(c for c in cards if c["id"] == hidden["id"])["status"] == "ON_MODERATION"
 
-    card = cards[1]
+    card = next(c for c in cards if c["id"] == first["id"])
     for field in (
         "id", "seller_id", "category_id", "title", "slug", "description", "status", "images",
         "characteristics", "skus", "created_at", "updated_at",
@@ -333,3 +337,22 @@ def test_batch_validates_product_ids(client, b2c_headers):
     too_many = [str(uuid4()) for _ in range(101)]
     assert client.post(BATCH, headers=b2c_headers, json={"product_ids": too_many}).status_code == 422
     assert client.post(BATCH, headers=b2c_headers, json={"product_ids": ["not-a-uuid"]}).status_code == 422
+
+
+def test_public_sku_returns_storefront_variant(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    product, sku = _publish(client, auth_headers, moderation_headers, category_id, title="SkuCard")
+    ok = client.get(f"/api/v1/public/skus/{sku['id']}", headers=b2c_headers)
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["id"] == sku["id"]
+    assert body["product_id"] == product["id"]
+    assert body["active_quantity"] == 3
+    assert "cost_price" not in body
+
+    empty, empty_sku = _publish(
+        client, auth_headers, moderation_headers, category_id, title="EmptySku", stock=0
+    )
+    assert client.get(f"/api/v1/public/skus/{empty_sku['id']}", headers=b2c_headers).status_code == 404
+    assert client.get(f"/api/v1/public/skus/{uuid4()}", headers=b2c_headers).status_code == 404

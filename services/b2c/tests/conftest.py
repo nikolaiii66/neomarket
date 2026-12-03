@@ -60,6 +60,9 @@ class FakeB2BCatalog:
         self.stock: dict[str, int] = {}
         self.statuses: dict[str, str] = {}
         self.removed_skus: set[str] = set()
+        # Products/SKUs that exist only in B2B (not mirrored in the B2C test DB).
+        self.remote_products: dict[str, dict] = {}
+        self.remote_skus: dict[str, dict] = {}
         self.unavailable = False
         self.expose_hidden = False
         self.calls: list[list[str]] = []
@@ -72,6 +75,42 @@ class FakeB2BCatalog:
         self.before_reserve = None
         self._reserve_results: dict[str, dict] = {}
         self._unreserved_orders: set[str] = set()
+
+    def register_remote_variant(self, *, product_id: str | None = None, sku_id: str | None = None, **sku_fields):
+        """Register a storefront product+SKU that is not present in the B2C tables."""
+        import uuid as _uuid
+
+        product_id = product_id or str(_uuid.uuid4())
+        sku_id = sku_id or str(_uuid.uuid4())
+        sku = {
+            "id": sku_id,
+            "product_id": product_id,
+            "name": sku_fields.get("name", "Remote SKU"),
+            "price": sku_fields.get("price", 1500),
+            "discount": 0,
+            "stock_quantity": sku_fields.get("stock", 5),
+            "active_quantity": sku_fields.get("stock", 5),
+            "article": sku_fields.get("article", "REMOTE"),
+            "images": sku_fields.get("images", [{"id": str(_uuid.uuid4()), "url": "/s3/remote.jpg", "ordering": 0}]),
+            "characteristics": [],
+        }
+        card = {
+            "id": product_id,
+            "seller_id": str(_uuid.uuid4()),
+            "category_id": sku_fields.get("category_id", str(_uuid.uuid4())),
+            "title": sku_fields.get("title", "Remote Phone"),
+            "slug": "remote-phone",
+            "description": "",
+            "status": sku_fields.get("status", "MODERATED"),
+            "images": sku["images"],
+            "characteristics": [],
+            "skus": [sku],
+            "created_at": "2024-01-01T00:00:00+00:00",
+            "updated_at": "2024-01-01T00:00:00+00:00",
+        }
+        self.remote_products[product_id] = card
+        self.remote_skus[sku_id] = sku
+        return card, sku
 
     def _card(self, product):
         status = self.statuses.get(product.id, product.status)
@@ -209,18 +248,43 @@ class FakeB2BCatalog:
             raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "down"})
 
     def batch_products(self, product_ids):
+        """Cart batch: return non-deleted cards with live status/stock (blocked/zero-stock included)."""
         self.calls.append(list(product_ids))
         self._fail_if_unavailable()
         cards = []
         for product_id in dict.fromkeys(product_ids):
+            if product_id in self.remote_products:
+                cards.append(self.remote_products[product_id])
+                continue
             self.db.expire_all()
             product = self.db.get(Product, product_id)
-            if product is None:
+            if product is None or product.deleted:
                 continue
-            card, visible = self._card(product)
-            if visible or self.expose_hidden:
-                cards.append(card)
+            card, _visible = self._card(product)
+            cards.append(card)
         return cards
+
+    def get_sku(self, sku_id: str):
+        """Mirrors B2B GET /api/v1/public/skus/{id}: visible storefront SKU or None."""
+        self._fail_if_unavailable()
+        if sku_id in self.remote_skus:
+            sku = self.remote_skus[sku_id]
+            card = self.remote_products.get(sku["product_id"])
+            if card and card["status"] == "MODERATED" and int(sku.get("active_quantity") or 0) > 0:
+                return sku
+            return None
+        self.db.expire_all()
+        sku = self.db.get(SKU, sku_id)
+        if sku is None or sku.deleted or sku_id in self.removed_skus:
+            return None
+        product = self.db.get(Product, sku.product_id)
+        if product is None:
+            return None
+        card, visible = self._card(product)
+        if not visible:
+            return None
+        live = next((s for s in card["skus"] if s["id"] == sku_id), None)
+        return live
 
     def _subtree(self, category_id):
         ids, frontier = {category_id}, [category_id]
