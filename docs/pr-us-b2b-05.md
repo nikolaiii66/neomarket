@@ -31,3 +31,7 @@ GHA: `b2b-tests`. Локально: `cd services/b2b && python3 -m pytest -q` �
 ### OpenAPI
 
 Соответствует `URFU2026-NeoMarket/neomarket-protocols` `b2b/openapi.yaml` → `ProductDetailResponse` (`blocking_reason` nullable с `title`, `field_reports`, `blocked`). Отдельный protocols-PR не нужен — схема GET `/products/{id}` уже опубликована.
+
+### Mentor follow-up — blocking_reason.comment
+
+On a blocked seller card, `blocking_reason.comment` is the **moderator decision comment** for that product (not the catalog/dictionary description). `blocking_reason.title` stays the reference reason title. Two products with the same reason and different comments therefore show different `blocking_reason.comment` values.

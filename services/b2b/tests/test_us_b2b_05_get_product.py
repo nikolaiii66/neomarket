@@ -50,6 +50,9 @@ def test_get_blocked_product_returns_blocking_reason_and_field_reports(
     assert data["blocked"] is True
     assert data["blocking_reason"] is not None
     assert data["blocking_reason"]["title"]
+    # helpers.moderate_product uses moderator_comment "Blurry product photos" on soft block
+    assert data["blocking_reason"]["comment"] == "Blurry product photos"
+    assert data["moderator_comment"] == "Blurry product photos"
     assert isinstance(data["field_reports"], list)
     assert len(data["field_reports"]) == 1
     assert data["field_reports"][0]["field_name"] == "images"
@@ -115,10 +118,12 @@ def _seller_get(client, auth_headers, product_id):
 def test_shared_reason_with_different_comments_does_not_cross_contaminate(
     client, auth_headers, category_id, moderation_headers, monkeypatch
 ):
+    """Same catalog reason, two products: seller sees each decision's comment, not dictionary text."""
     import httpx
 
     reason_id = str(uuid4())
-    catalog = [{"id": reason_id, "title": "Poor media", "description": "Photos are unusable", "hard_block": False}]
+    dictionary_text = "Photos are unusable"
+    catalog = [{"id": reason_id, "title": "Poor media", "description": dictionary_text, "hard_block": False}]
     monkeypatch.setattr(httpx, "get", lambda *a, **k: httpx.Response(200, json=catalog))
 
     first = create_product(client, auth_headers, category_id, title="A")
@@ -131,12 +136,18 @@ def test_shared_reason_with_different_comments_does_not_cross_contaminate(
     _block(client, moderation_headers, second["id"], reason_id, "Second: wrong angle")
 
     after = _seller_get(client, auth_headers, first["id"])
-    assert after["blocking_reason"] == before["blocking_reason"]
-    assert after["blocking_reason"] == {"id": reason_id, "title": "Poor media", "comment": "Photos are unusable"}
-    assert after["moderator_comment"] == "First: photo is blurry"
-
     other = _seller_get(client, auth_headers, second["id"])
-    assert other["blocking_reason"] == after["blocking_reason"]
+
+    # Reference title is shared and stable; decision comment is per product.
+    assert after["blocking_reason"]["id"] == other["blocking_reason"]["id"] == reason_id
+    assert after["blocking_reason"]["title"] == other["blocking_reason"]["title"] == "Poor media"
+    assert after["blocking_reason"] == before["blocking_reason"]
+    assert after["blocking_reason"]["comment"] == "First: photo is blurry"
+    assert other["blocking_reason"]["comment"] == "Second: wrong angle"
+    assert after["blocking_reason"]["comment"] != other["blocking_reason"]["comment"]
+    assert after["blocking_reason"]["comment"] != dictionary_text
+    assert other["blocking_reason"]["comment"] != dictionary_text
+    assert after["moderator_comment"] == "First: photo is blurry"
     assert other["moderator_comment"] == "Second: wrong angle"
 
 
@@ -150,14 +161,19 @@ def test_reason_unknown_to_catalog_is_not_overwritten_by_decision_comment(
     before = _seller_get(client, auth_headers, first["id"])["blocking_reason"]
     assert before["id"] == reason_id
     assert before["title"] and before["title"] != "First comment"
+    assert before["comment"] == "First comment"
 
     second = create_product(client, auth_headers, category_id, title="B")
     create_sku(client, auth_headers, second["id"])
     _block(client, moderation_headers, second["id"], reason_id, "Another comment")
 
     card = _seller_get(client, auth_headers, first["id"])
-    assert card["blocking_reason"] == before
+    assert card["blocking_reason"]["id"] == before["id"]
+    assert card["blocking_reason"]["title"] == before["title"]  # catalog/neutral title unchanged
+    assert card["blocking_reason"]["comment"] == "First comment"  # first decision preserved
     assert card["moderator_comment"] == "First comment"
+    other = _seller_get(client, auth_headers, second["id"])
+    assert other["blocking_reason"]["comment"] == "Another comment"
 
 
 def test_field_report_keeps_sku_id_and_product_level_report_has_none(
