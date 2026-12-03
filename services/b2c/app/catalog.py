@@ -17,7 +17,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from app.b2b_client import B2BClient, _image_ref
+from app.b2b_client import B2BClient, _image_refs
 from app.models import Category, CategoryFilter, Product
 from app.serializers import FORBIDDEN_BUYER_SKU_FIELDS
 from app.schemas import ALLOWED_SORTS, ALLOWED_SORTS_MESSAGE
@@ -163,27 +163,46 @@ def _available_skus(card: dict[str, Any]) -> list[dict[str, Any]]:
     return [s for s in card.get("skus", []) if int(s.get("active_quantity") or 0) > 0]
 
 
+def _price_anchor(skus: list[dict[str, Any]], *, allow_oos: bool = False) -> dict[str, Any] | None:
+    """SKU that defines card price/old_price/discount: cheapest in-stock, or cheapest overall when OOS."""
+    in_stock = [s for s in skus if int(s.get("active_quantity") or s.get("available_quantity") or 0) > 0]
+    pool = in_stock if in_stock else (skus if allow_oos else [])
+    if not pool:
+        return None
+    return min(pool, key=lambda s: int(s["price"]))
+
+
 def _card_min_price(card: dict[str, Any]) -> int | None:
     prices = [int(s["price"]) for s in _available_skus(card)]
     return min(prices) if prices else None
 
 
 def _card_discount(card: dict[str, Any]) -> int:
+    # Sort-by-discount ranks by the largest available SKU discount (existing CAT-01 behavior).
     return max((int(s.get("discount") or 0) for s in _available_skus(card)), default=0)
 
 
-def _serialize_card(card: dict[str, Any], category: Category | None, rating: float) -> dict[str, Any] | None:
-    min_price = _card_min_price(card)
-    if min_price is None:
+def _b2b_list_price(price: int, discount: int) -> int | None:
+    """B2B ``discount`` is kopecks off the current price → strikethrough list price is price + discount."""
+    return price + discount if discount > 0 else None
+
+
+def _serialize_card(
+    card: dict[str, Any],
+    category: Category | None,
+    rating: float,
+    *,
+    allow_oos: bool = False,
+) -> dict[str, Any] | None:
+    anchor = _price_anchor(card.get("skus", []), allow_oos=allow_oos)
+    if anchor is None:
         return None
-    images = [
-        ref
-        for ref in (
-            _image_ref([{"url": i["url"], "ordering": i.get("ordering", 0), "id": i.get("id")}])
-            for i in sorted(card.get("images", []), key=lambda i: i.get("ordering", 0))
-        )
-        if ref
-    ]
+    min_price = int(anchor["price"])
+    discount = int(anchor.get("discount") or 0)
+    has_stock = bool(_available_skus(card))
+    images = _image_refs(
+        [{"url": i["url"], "ordering": i.get("ordering", 0), "id": i.get("id"), "alt": i.get("alt")} for i in card.get("images", [])]
+    )
     return {
         "id": card["id"],
         "name": card["title"],
@@ -191,9 +210,10 @@ def _serialize_card(card: dict[str, Any], category: Category | None, rating: flo
         "slug": card.get("slug", ""),
         "min_price": min_price,
         "price": min_price,
-        "old_price": None,
-        "has_stock": True,
-        "in_stock": True,
+        "old_price": _b2b_list_price(min_price, discount),
+        "discount": discount,
+        "has_stock": has_stock,
+        "in_stock": has_stock,
         "is_in_cart": False,
         "rating": rating,
         "reviews_count": 0,
@@ -212,13 +232,14 @@ def _serialize_card(card: dict[str, Any], category: Category | None, rating: flo
 
 def _sku_out(sku: dict[str, Any]) -> dict[str, Any]:
     """CatalogSku (b2c/openapi.yaml) from a B2B SKU; seller-internal fields are never copied."""
-    images = [
-        _image_ref([{"url": i["url"], "ordering": i.get("ordering", 0), "id": i.get("id")}])
-        for i in sorted(sku.get("images", []), key=lambda i: i.get("ordering", 0))
-    ]
-    images = [i for i in images if i]
+    images = _image_refs(
+        [
+            {"url": i["url"], "ordering": i.get("ordering", 0), "id": i.get("id"), "alt": i.get("alt")}
+            for i in sku.get("images", [])
+        ]
+    )
     price = int(sku["price"])
-    discount = int(sku.get("discount") or 0)
+    discount = max(int(sku.get("discount") or 0), 0)
     available = max(int(sku.get("active_quantity") or 0), 0)
     characteristics = [{"name": c["name"], "value": c["value"]} for c in sku.get("characteristics", [])]
     payload = {
@@ -226,7 +247,7 @@ def _sku_out(sku: dict[str, Any]) -> dict[str, Any]:
         "name": sku["name"],
         "sku_code": sku.get("article") or sku["id"],
         "price": price,
-        "old_price": price + discount if discount > 0 else None,
+        "old_price": _b2b_list_price(price, discount),
         "discount": discount,
         "available_quantity": available,
         "active_quantity": available,
@@ -241,28 +262,33 @@ def _sku_out(sku: dict[str, Any]) -> dict[str, Any]:
 
 
 def get_product_card(db: Session, b2b: B2BClient, product_id: str) -> dict[str, Any]:
-    """Buyer product card built from the live B2B card (not from B2C tables)."""
+    """Buyer product card built from the live B2B card (not from B2C tables).
+
+    Fully out-of-stock moderated products still open (``has_stock=false``); list cards omit them.
+    """
     card = b2b.get_public_product(product_id)
     if card is None or card.get("status") != "MODERATED":
         raise HTTPException(
             status_code=404, detail={"code": "NOT_FOUND", "message": "Product not found"}
         )
     category = _categories(db, {card["category_id"]}).get(card["category_id"])
-    base = _serialize_card(card, category, _ratings(db, [card["id"]]).get(card["id"], 0.0))
+    base = _serialize_card(
+        card,
+        category,
+        _ratings(db, [card["id"]]).get(card["id"], 0.0),
+        allow_oos=True,
+    )
     if base is None:
         raise HTTPException(
             status_code=404, detail={"code": "NOT_FOUND", "message": "Product not found"}
         )
-    # Unavailable SKUs stay in the card (marked in_stock=false); only available ones define min_price.
+    # Unavailable SKUs stay in the card (marked in_stock=false); price/discount follow the anchor SKU.
     skus = [_sku_out(s) for s in card.get("skus", [])]
-    old_prices = [s["old_price"] for s in skus if s["old_price"] and s["in_stock"]]
     characteristics = [{"name": c["name"], "value": c["value"]} for c in card.get("characteristics", [])]
     return {
         **base,
         "description": card["description"],
         "status": card["status"],
-        "discount": max((s["discount"] for s in skus if s["in_stock"]), default=0),
-        "old_price": min(old_prices) if old_prices else None,
         "attributes": {c["name"]: c["value"] for c in characteristics},
         "characteristics": characteristics,
         "skus": skus,

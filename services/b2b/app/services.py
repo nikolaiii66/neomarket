@@ -44,7 +44,12 @@ from app.outbox import (
     safe_dispatch_pending_b2c_events,
     safe_dispatch_pending_moderation_events,
 )
-from app.serializers import catalog_min_price, is_visible_for_b2c, serialize_product
+from app.serializers import (
+    catalog_min_price,
+    is_moderated_public_product,
+    is_visible_for_b2c,
+    serialize_product,
+)
 
 DEFAULT_REASON_TITLE = "Blocking reason"
 BLOCKED_STATUSES = ("BLOCKED", "HARD_BLOCKED")
@@ -334,8 +339,12 @@ def list_public_products(
 
 
 def get_public_product(db: Session, product_id: str) -> Product:
+    """Direct deep link: moderated non-deleted cards open even when every SKU is out of stock.
+
+    Catalog list / short cards still use ``is_visible_for_b2c`` (stock required).
+    """
     product = _load_product(db, product_id)
-    if not product or not is_visible_for_b2c(product):
+    if not product or not is_moderated_public_product(product):
         raise _err(404, "not_found", "Product not found")
     return product
 

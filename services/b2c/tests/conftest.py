@@ -158,15 +158,20 @@ class FakeB2BCatalog:
         return card, visible
 
     def get_product(self, product_id):
-        """Mirrors B2B GET /public/products/{id}: the card of a visible product, else None (404)."""
+        """Mirrors B2B GET /public/products/{id}: moderated non-deleted card (OOS allowed); else None (404).
+
+        Catalog list still requires stock via ``_card`` visibility; deep links open OOS cards.
+        """
         self.card_calls.append(product_id)
         self._fail_if_unavailable()
         self.db.expire_all()
         product = self.db.get(Product, product_id)
-        if product is None:
+        if product is None or product.deleted:
             return None
-        card, visible = self._card(product)
-        return card if visible else None
+        card, _visible = self._card(product)
+        if card.get("status") != "MODERATED":
+            return None
+        return card
 
     def reserve(self, *, order_id, idempotency_key, items):
         """Mirrors B2B POST /inventory/reserve: all-or-nothing, summed per SKU, idempotent by key.

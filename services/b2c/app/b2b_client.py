@@ -200,18 +200,38 @@ def _b2b_unavailable() -> HTTPException:
     )
 
 
+def _normalize_ordering(raw: Any) -> int:
+    """B2C OpenAPI ImageRef.ordering is an integer with minimum 0."""
+    try:
+        return max(0, int(0 if raw is None else raw))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _image_refs(images: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """ImageRef list: sort by B2B ordering, clamp negatives, reindex 0..n-1, mark first as main."""
+    ordered = sorted(
+        (i for i in images if i.get("url")),
+        key=lambda i: (_normalize_ordering(i.get("ordering")), str(i.get("url") or "")),
+    )
+    refs: list[dict[str, Any]] = []
+    for idx, image in enumerate(ordered):
+        refs.append(
+            {
+                "id": image.get("id") or str(uuid5(NAMESPACE_URL, image["url"])),
+                "url": image["url"],
+                "alt": image.get("alt") or "",
+                "ordering": idx,
+                "is_main": idx == 0,
+            }
+        )
+    return refs
+
+
 def _image_ref(images: list[dict[str, Any]]) -> dict[str, Any] | None:
     """ImageRef (b2c/openapi.yaml) for the first image by ordering; None when there is no image."""
-    if not images:
-        return None
-    first = sorted(images, key=lambda i: i.get("ordering", 0))[0]
-    return {
-        "id": first.get("id") or str(uuid5(NAMESPACE_URL, first["url"])),
-        "url": first["url"],
-        "alt": first.get("alt") or "",
-        "ordering": first.get("ordering", 0),
-        "is_main": first.get("ordering", 0) == 0,
-    }
+    refs = _image_refs(images)
+    return refs[0] if refs else None
 
 
 @dataclass

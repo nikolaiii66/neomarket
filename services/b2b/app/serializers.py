@@ -143,9 +143,13 @@ def serialize_public_short(product: Product) -> ProductPublicShortOut:
     )
 
 
+def is_moderated_public_product(product: Product) -> bool:
+    """Direct-link readable on the storefront: moderated and not deleted (stock may be zero)."""
+    return (not product.deleted) and product.status == "MODERATED"
+
+
 def is_visible_for_b2c(product: Product) -> bool:
-    if product.deleted or product.status != "MODERATED":
-        return False
-    if product.status == "HARD_BLOCKED":
+    """List/catalog visibility: moderated, not deleted, and at least one SKU with active stock."""
+    if not is_moderated_public_product(product):
         return False
     return any((not s.deleted) and (s.stock_quantity - s.reserved_quantity) > 0 for s in product.skus)

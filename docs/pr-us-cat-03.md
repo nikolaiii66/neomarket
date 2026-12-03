@@ -1,5 +1,5 @@
-# US-CAT-03 — mentor fixes
+# US-CAT-03 — mentor fixes (r2)
 
-1. **ImageRef.** Product and SKU `images` are arrays of `{id, url, alt, ordering, is_main}` (required: `id`, `url`, `ordering`). When B2B has no image id, a stable UUID is derived from the URL. `image` (main URL) stays as a convenience field.
-2. **Fresh B2B card.** `GET /api/v1/products/{id}` and `/catalog/products/{id}` read `GET {B2B}/api/v1/public/products/{id}` (X-Service-Key) on every request. B2B 404 (not MODERATED, blocked, deleted, nothing in stock) is a 404 for the buyer, so approve/block in B2B is visible immediately; B2B failure is 503 `B2B_UNAVAILABLE`, never 404. B2C tables only supply the category name and the buyer-side rating. The local product serializers were removed.
-3. **min_price.** `min_price`/`price` take only SKUs with `available_quantity > 0`; unavailable SKUs stay in `skus` with `in_stock=false`. Card discount/old_price also consider available SKUs only.
+1. **Direct link vs list.** Catalog list still requires at least one in-stock SKU. `GET /api/v1/public/products/{id}` (B2B) and the B2C product card open moderated non-deleted products even when every variant is out of stock (`has_stock`/`in_stock=false`).
+2. **Price / discount.** B2B `discount` is kopecks off the current price. B2C `old_price` is `price + discount` (or null). Card-level `price`/`old_price`/`discount` follow the cheapest in-stock SKU (or the cheapest SKU when fully OOS) so strikethrough is not inflated by a pricier discounted variant.
+3. **ImageRef ordering.** Product and SKU images are sorted by B2B ordering, clamped to OpenAPI `minimum: 0`, reindexed `0..n-1`, with the first marked `is_main`.

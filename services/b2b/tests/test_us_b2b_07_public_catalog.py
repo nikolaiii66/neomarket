@@ -144,6 +144,20 @@ def test_catalog_excludes_deleted_and_zero_stock_products(
     assert next(p for p in batch.json() if p["id"] == empty["id"])["skus"][0]["active_quantity"] == 0
 
 
+def test_public_product_direct_link_allows_zero_stock(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """List hides fully OOS products; GET by id still returns the moderated card for deep links."""
+    empty, _ = _publish(client, auth_headers, moderation_headers, category_id, title="SoldOut", stock=0)
+    assert empty["id"] not in _ids(client.get(CATALOG, headers=b2c_headers))
+    response = client.get(f"{CATALOG}/{empty['id']}", headers=b2c_headers)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["id"] == empty["id"]
+    assert body["status"] == "MODERATED"
+    assert body["skus"] and all(s["active_quantity"] == 0 for s in body["skus"])
+
+
 def test_catalog_pagination_reports_total_count(
     client, auth_headers, category_id, moderation_headers, b2c_headers
 ):
