@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     b2c_service_key: str = "dev-service-key"
     b2c_timeout_seconds: float = 3.0
     reserve_idempotency_ttl_seconds: int = 3600
+    # Background outbox relay: redelivers pending events after Moderation/B2C recover
+    # without requiring another seller action. <=0 disables the thread (tests can call relay_once).
+    outbox_relay_interval_seconds: float = 2.0
 
 
 settings = Settings()

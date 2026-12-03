@@ -6,7 +6,8 @@
 - SKU к товару `MODERATED`/`BLOCKED`: товар возвращается в `ON_MODERATION` и уходит `PRODUCT_EDITED` (blocking data сбрасываются)
 - SKU к товару, уже находящемуся в `ON_MODERATION` (в т.ч. второй SKU): статус не меняется, событие не отправляется
 - `HARD_BLOCKED` → `403`
-- пустые/отсутствующие `images` → `400 INVALID_REQUEST`
+- `images` необязательны (OpenAPI default `[]`); невалидное тело `images` → `422`
+- `article` без ограничения длины (OpenAPI); outbox-relay доставляет pending-события после восстановления Moderation без действия продавца
 
 ### DoD tests
 
@@ -14,7 +15,9 @@
 - `first_sku_emits_created_event_to_moderation`
 - `second_sku_no_state_change`
 - `add_sku_to_hard_blocked_returns_403`
-- `missing_image_returns_400`
+- `missing_images_returns_201` / `empty_images_returns_201` / `invalid_image_body_returns_422`
+- `article_longer_than_255_is_accepted_and_persisted`
+- `pending_event_delivers_after_moderation_recovers_without_seller_action`
 
 Схема SKU по `b2b/openapi.yaml`: `SKUCreate.name` (не `title`), `cost_price: null`, `discount`, `article`; `SKUResponse` с `name`, `discount`, `active_quantity`, `article`, `created_at`, `updated_at`, `id` характеристик.
 

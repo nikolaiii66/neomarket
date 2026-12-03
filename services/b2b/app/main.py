@@ -1,13 +1,28 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.db import Base, engine
+from app.outbox import start_outbox_relay, stop_outbox_relay
 from app.routes import router
 
-app = FastAPI(title="NeoMarket B2B API", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    start_outbox_relay()
+    try:
+        yield
+    finally:
+        stop_outbox_relay()
+
+
+app = FastAPI(title="NeoMarket B2B API", version="0.1.0", lifespan=lifespan)
 app.include_router(router)
 
+# Keep create_all for import-time / TestClient paths that skip lifespan startup.
 Base.metadata.create_all(bind=engine)
 
 
@@ -44,12 +59,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
                 status_code=400,
                 content={"code": "INVALID_REQUEST", "message": message},
             )
-    if request.method == "POST" and path.endswith("/api/v1/skus"):
-        if "images" in fields:
-            return JSONResponse(
-                status_code=400,
-                content={"code": "INVALID_REQUEST", "message": "At least one image is required"},
-            )
+    # SKU create: OpenAPI lists only 201/403/422 — invalid images stay 422.
     return JSONResponse(
         status_code=422,
         content={"code": "validation_error", "message": str(errors)},

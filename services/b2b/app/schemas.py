@@ -58,10 +58,11 @@ class SKUCreate(BaseModel):
     price: int = Field(ge=0)
     discount: int = Field(default=0, ge=0)
     cost_price: int | None = None
-    article: str | None = Field(default=None, max_length=255)
+    # OpenAPI: article is string|null with no maxLength — do not reject longer values.
+    article: str | None = None
     stock_quantity: int = Field(default=0, ge=0)
-    # Optional at schema so empty/missing images become canon 400 in service, not FastAPI 422.
-    images: list[ImageIn] | None = None
+    # OpenAPI: images default []; not required. Invalid image bodies stay 422.
+    images: list[ImageIn] = Field(default_factory=list)
     characteristics: list[CharacteristicIn] = Field(default_factory=list)
 
 
