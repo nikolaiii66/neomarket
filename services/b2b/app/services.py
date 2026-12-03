@@ -40,6 +40,7 @@ from app.outbox import (
     enqueue_moderation_event,
     enqueue_product_blocked,
     enqueue_sku_out_of_stock,
+    has_pending_product_edited,
     moderation_snapshot,
     safe_dispatch_pending_b2c_events,
     safe_dispatch_pending_moderation_events,
@@ -709,6 +710,13 @@ def apply_moderation_event(db: Session, payload: ModerationEventRequest) -> dict
             return {"status": product.status, "product_id": product.id}, 200
 
         if payload.event_type == "MODERATED":
+            # Seller edit already persisted but PRODUCT_EDITED not delivered yet → refuse prior approve.
+            if has_pending_product_edited(db, product.id):
+                raise _err(
+                    409,
+                    "product_edited_pending",
+                    "Seller edit is pending delivery to moderation; approve would publish an unreviewed card",
+                )
             # Conditional write: a hard block committed under the lock is never overwritten.
             cleared = db.execute(
                 update(Product)
