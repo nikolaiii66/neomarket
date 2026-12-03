@@ -7,9 +7,7 @@ import pytest
 
 from app.b2b_client import B2BClient, HttpB2BCatalogApi, set_b2b_client
 from app.config import settings
-from app.models import SKU, SKUImage
 from app.serializers import FORBIDDEN_BUYER_SKU_FIELDS
-from tests.conftest import _make_product
 
 
 def assert_image_ref(image):
@@ -162,10 +160,58 @@ def test_card_for_product_unknown_to_b2c_tables_comes_from_b2b(client, product_c
     assert body["min_price"] == min(s["price"] for s in body["skus"] if s["in_stock"])
 
 
-def test_product_with_no_stock_left_in_b2b_is_not_found(client, product_card_data, b2b_catalog):
+def test_product_with_no_stock_left_in_b2b_opens_as_oos(client, product_card_data, b2b_catalog):
+    """Direct link stays open when the last variant sells out; catalog list still hides it."""
     product = product_card_data["base_product"]
     b2b_catalog.stock.update({s.id: 0 for s in product_card_data["skus"]})
-    assert client.get(f"/api/v1/products/{product.id}").status_code == 404
+    response = client.get(f"/api/v1/products/{product.id}")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["has_stock"] is False
+    assert body["in_stock"] is False
+    assert body["skus"] and all(not s["in_stock"] and s["available_quantity"] == 0 for s in body["skus"])
+    listed = client.get("/api/v1/catalog/products", params={"category_id": product.category_id}).json()
+    assert product.id not in {item["id"] for item in listed["items"]}
+
+
+def test_card_old_price_follows_min_price_sku_not_max_discount(client, product_card_data, db_session):
+    """Product strikethrough/list price follows the cheapest in-stock SKU (B2B discount semantics)."""
+    cheap, pricey = product_card_data["skus"]
+    cheap.price = 1000
+    cheap.old_price = None
+    pricey.price = 5000
+    pricey.old_price = 9000  # FakeB2B discount = 4000 — must not inflate the card next to 1000
+    db_session.commit()
+
+    body = client.get(f"/api/v1/products/{product_card_data['base_product'].id}").json()
+    assert body["min_price"] == 1000
+    assert body["price"] == 1000
+    assert body["old_price"] is None
+    assert body["discount"] == 0
+    by_id = {s["id"]: s for s in body["skus"]}
+    assert by_id[cheap.id]["old_price"] is None and by_id[cheap.id]["discount"] == 0
+    assert by_id[pricey.id]["old_price"] == 9000 and by_id[pricey.id]["discount"] == 4000
+
+
+def test_image_ordering_clamped_to_openapi_minimum(client, product_card_data, db_session):
+    from app.models import ProductImage
+
+    product = product_card_data["base_product"]
+    sku = product_card_data["skus"][0]
+    product.images[0].ordering = -3
+    product.images.append(ProductImage(url="https://cdn.example/extra-product.jpg", ordering=-1, is_main=False))
+    sku.images[0].ordering = -5
+    db_session.commit()
+
+    body = client.get(f"/api/v1/products/{product.id}").json()
+    orderings = [img["ordering"] for img in body["images"]]
+    assert orderings == list(range(len(orderings)))
+    assert all(img["ordering"] >= 0 for img in body["images"])
+    assert body["images"][0]["is_main"] is True
+    assert sum(1 for img in body["images"] if img.get("is_main")) == 1
+    sku_imgs = next(s["images"] for s in body["skus"] if s["id"] == sku.id)
+    assert [img["ordering"] for img in sku_imgs] == list(range(len(sku_imgs)))
+    assert all(img["ordering"] >= 0 for img in sku_imgs)
 
 
 def test_unknown_product_is_404(client):
