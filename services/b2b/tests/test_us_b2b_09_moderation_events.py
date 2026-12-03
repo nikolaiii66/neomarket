@@ -294,10 +294,13 @@ def test_shared_blocking_reason_does_not_leak_between_cards(
 
     card_a = client.get(f"/api/v1/products/{first['id']}", headers=auth_headers).json()
     card_b = client.get(f"/api/v1/products/{second['id']}", headers=auth_headers).json()
-    assert card_a["blocking_reason"] == card_b["blocking_reason"]
-    assert card_a["blocking_reason"]["id"] == reason
-    assert "Second" not in json.dumps(card_a["blocking_reason"])
-    assert "First" not in json.dumps(card_b["blocking_reason"])
+    # Shared catalog reason id/title; decision comment is per product (seller-card canon).
+    assert card_a["blocking_reason"]["id"] == card_b["blocking_reason"]["id"] == reason
+    assert card_a["blocking_reason"]["title"] == card_b["blocking_reason"]["title"]
+    assert card_a["blocking_reason"]["comment"] == "First: blurry"
+    assert card_b["blocking_reason"]["comment"] == "Second: wrong angle"
+    assert card_a["moderator_comment"] == "First: blurry"
+    assert card_b["moderator_comment"] == "Second: wrong angle"
 
 
 @pytest.mark.parametrize("path", ["/api/v1/moderation/events", "/api/v1/events/moderation"])

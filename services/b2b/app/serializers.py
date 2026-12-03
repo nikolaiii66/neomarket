@@ -41,18 +41,15 @@ def serialize_sku(sku: SKU) -> SKUOut:
 def serialize_product(product: Product) -> ProductOut:
     blocked = product.status in {"BLOCKED", "HARD_BLOCKED"}
     reason_out = None
-    if product.blocking_reason is not None:
+    if product.blocking_reason is not None or product.blocking_reason_id:
+        # Canon (ProductDetailResponse): title = reference-catalog reason;
+        # comment = this decision's moderator explanation (not the dictionary description).
+        reason_id = product.blocking_reason_id or (product.blocking_reason.id if product.blocking_reason else None)
+        title = product.blocking_reason.title if product.blocking_reason is not None else "Blocking reason"
         reason_out = BlockingReasonOut(
-            id=UUID(product.blocking_reason.id),
-            title=product.blocking_reason.title,
-            comment=product.blocking_reason.comment,
-        )
-    elif product.blocking_reason_id:
-        # Fallback if reason row missing but FK id present.
-        reason_out = BlockingReasonOut(
-            id=UUID(product.blocking_reason_id),
-            title="Blocking reason",
-            comment="",
+            id=UUID(reason_id),
+            title=title,
+            comment=product.moderator_comment or "",
         )
     return ProductOut(
         id=UUID(product.id),
