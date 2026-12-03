@@ -19,6 +19,7 @@ from app.schemas import (
     ReserveRequest,
     SKUCreate,
     SKUOut,
+    SKUPublicOut,
     UnreserveRequest,
 )
 from app import services
@@ -27,6 +28,7 @@ from app.serializers import (
     serialize_public_short,
     serialize_service_product,
     serialize_sku,
+    serialize_sku_service,
 )
 
 router = APIRouter()
@@ -168,6 +170,15 @@ def public_products_batch(
 ):
     products = services.batch_public_products(db, [str(x) for x in payload.product_ids])
     return [serialize_service_product(p) for p in products]
+
+
+@router.get("/api/v1/public/skus/{sku_id}", response_model=SKUPublicOut)
+def public_sku(
+    sku_id: UUID,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[str, Depends(service_any)],
+):
+    return serialize_sku_service(services.get_public_sku(db, str(sku_id)))
 
 
 @router.get("/api/v1/public/products/{product_id}", response_model=ProductServiceOut)

@@ -438,3 +438,87 @@ def test_vanished_sku_keeps_line_with_product_uuid(
     item = client.get("/api/v1/cart", headers=auth_headers).json()["items"][0]
     assert item["product_id"] == product.id
     assert item["is_available"] is False
+
+
+def test_add_and_order_b2b_only_sku(
+    client, auth_headers, address, payment_method, b2b_catalog, db_session
+):
+    """Card → cart → order for a SKU that exists only in B2B (no prior B2C mirror)."""
+    from app.models import Product, SKU
+
+    _card, sku = b2b_catalog.register_remote_variant(stock=4, price=2500, title="B2B-only Phone")
+    assert db_session.get(SKU, sku["id"]) is None
+    assert db_session.get(Product, sku["product_id"]) is None
+
+    added = client.post(
+        "/api/v1/cart/items",
+        json={"sku_id": sku["id"], "quantity": 2},
+        headers=auth_headers,
+    )
+    assert added.status_code == 200, added.text
+    line = added.json()["items"][0]
+    assert line["sku_id"] == sku["id"]
+    assert line["product_id"] == sku["product_id"]
+    assert line["quantity"] == 2
+    assert line["unit_price"] == 2500
+    assert line["is_available"] is True
+    # Shared dependency: local mirror now exists for order/FK.
+    assert db_session.get(SKU, sku["id"]) is not None
+
+    order = client.post(
+        "/api/v1/orders",
+        headers={**auth_headers, "Idempotency-Key": str(uuid.uuid4())},
+        json={
+            "address_id": address.id,
+            "payment_method_id": payment_method.id,
+        },
+    )
+    assert order.status_code == 201, order.text
+    body = order.json()
+    assert body["status"] == "PAID"
+    assert body["items"][0]["sku_id"] == sku["id"]
+    assert body["items"][0]["quantity"] == 2
+    assert client.get("/api/v1/cart", headers=auth_headers).json()["items"] == []
+
+
+@pytest.mark.parametrize(
+    "status,reason",
+    [
+        ("BLOCKED", "PRODUCT_BLOCKED"),
+        ("HARD_BLOCKED", "PRODUCT_BLOCKED"),
+        ("ON_MODERATION", "PRODUCT_ON_MODERATION"),
+    ],
+)
+def test_b2b_status_change_is_not_out_of_stock(
+    client, auth_headers, cart_with_item, b2b_catalog, status, reason
+):
+    """Disappearance-from-listing via block/moderation must not be labeled OUT_OF_STOCK."""
+    product = cart_with_item["product"]
+    b2b_catalog.statuses[product.id] = status  # B2B status only; local mirror may still say MODERATED
+    item = client.get("/api/v1/cart", headers=auth_headers).json()["items"][0]
+    assert item["is_available"] is False
+    assert item["unavailable_reason"] == reason
+    assert item["unavailable_reason"] != "OUT_OF_STOCK"
+    assert item["line_total"] == 0
+
+
+def test_qty_change_zero_stock_returns_409_not_404(
+    client, auth_headers, cart_with_item, b2b_catalog
+):
+    sku = cart_with_item["sku"]
+    b2b_catalog.stock[sku.id] = 0
+    response = client.patch(
+        f"/api/v1/cart/items/{sku.id}",
+        json={"quantity": 1},
+        headers=auth_headers,
+    )
+    assert response.status_code == 409
+    assert response.json()["code"] == "INSUFFICIENT_STOCK"
+
+    missing = client.patch(
+        f"/api/v1/cart/items/{uuid.uuid4()}",
+        json={"quantity": 1},
+        headers=auth_headers,
+    )
+    assert missing.status_code == 404
+    assert missing.json()["code"] == "NOT_FOUND"

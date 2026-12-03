@@ -10,18 +10,21 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import settings
-from app.models import Product, SKU
+from app.models import Category, Product, ProductImage, SKU, SKUImage
 
 
 class B2BCatalogApi(Protocol):
     def batch_products(self, product_ids: list[str]) -> list[dict[str, Any]]:
-        """Returns ProductPublicResponse cards (b2b/openapi.yaml) for the visible subset of product ids."""
+        """Returns ProductPublicResponse cards for cart enrichment (non-deleted; may be blocked/zero-stock)."""
 
     def list_products(self, params: list[tuple[str, str]]) -> dict[str, Any]:
         """GET /api/v1/public/products: {items, total_count, limit, offset} over visible products."""
 
     def get_product(self, product_id: str) -> dict[str, Any] | None:
         """GET /api/v1/public/products/{id}: the card, or None when B2B does not show the product (404)."""
+
+    def get_sku(self, sku_id: str) -> dict[str, Any] | None:
+        """GET /api/v1/public/skus/{id}: storefront SKU, or None when not found / not visible."""
 
     def reserve(self, *, order_id: str, idempotency_key: str, items: list[dict[str, Any]]) -> dict[str, Any]:
         """POST /api/v1/inventory/reserve (all-or-nothing).
@@ -75,6 +78,21 @@ class HttpB2BCatalogApi:
         try:
             response = httpx.get(
                 settings.b2b_base_url.rstrip("/") + f"/api/v1/public/products/{product_id}",
+                headers={"X-Service-Key": settings.b2b_service_key},
+                timeout=settings.b2b_timeout_seconds,
+            )
+        except httpx.HTTPError as exc:
+            raise _b2b_unavailable() from exc
+        if response.status_code == 404:
+            return None
+        if response.status_code != 200:
+            raise _b2b_unavailable()
+        return response.json()
+
+    def get_sku(self, sku_id: str) -> dict[str, Any] | None:
+        try:
+            response = httpx.get(
+                settings.b2b_base_url.rstrip("/") + f"/api/v1/public/skus/{sku_id}",
                 headers={"X-Service-Key": settings.b2b_service_key},
                 timeout=settings.b2b_timeout_seconds,
             )
@@ -219,12 +237,89 @@ class B2BClient:
             return {}
         return {card["id"]: card for card in self.catalog().batch_products(unique)}
 
+    def resolve_sku_product_id(self, db: Session, sku_id: str) -> str | None:
+        """Map sku_id → product_id via local mirror or B2B GET /public/skus/{id}."""
+        local = db.get(SKU, sku_id)
+        if local is not None:
+            return local.product_id
+        remote = self.catalog().get_sku(sku_id)
+        if remote is None:
+            return None
+        return str(remote["product_id"])
+
+    def ensure_local_sku(self, db: Session, sku_id: str) -> dict[str, Any] | None:
+        """Upsert a local Product/SKU mirror for a sellable B2B catalog variant (cart FK + order path)."""
+        self.raise_if_unavailable()
+        enrichment = self.enrich_skus(db, [sku_id]).get(sku_id)
+        if not enrichment or enrichment.get("product_deleted") or enrichment.get("sku_missing"):
+            return enrichment
+        if enrichment.get("product_status") != "MODERATED":
+            return enrichment
+        self._upsert_local_from_enrichment(db, enrichment)
+        return enrichment
+
+    def _upsert_local_from_enrichment(self, db: Session, data: dict[str, Any]) -> None:
+        product_id = str(data["product_id"])
+        sku_id = str(data["sku_id"])
+        product = db.get(Product, product_id)
+        if product is None:
+            category_id = None
+            # Prefer category from a fresh B2B card when creating the mirror.
+            cards = self.catalog().batch_products([product_id])
+            if cards:
+                category_id = str(cards[0].get("category_id") or "")
+                if category_id and db.get(Category, category_id) is None:
+                    db.add(Category(id=category_id, name="Imported", slug=category_id[:8]))
+            if not category_id:
+                # Fallback stub category so the FK is satisfied.
+                category_id = str(uuid5(NAMESPACE_URL, f"b2c-cat-{product_id}"))
+                if db.get(Category, category_id) is None:
+                    db.add(Category(id=category_id, name="Imported", slug="imported"))
+            product = Product(
+                id=product_id,
+                category_id=category_id,
+                title=data["product_title"],
+                slug=str(data["product_title"]).lower().replace(" ", "-")[:80] or product_id[:8],
+                status=data["product_status"],
+            )
+            db.add(product)
+            db.flush()
+            image = data.get("image")
+            if image and image.get("url"):
+                db.add(ProductImage(product_id=product_id, url=image["url"], ordering=0, is_main=True))
+        else:
+            product.status = data["product_status"]
+            product.title = data["product_title"] or product.title
+
+        sku = db.get(SKU, sku_id)
+        if sku is None:
+            sku = SKU(
+                id=sku_id,
+                product_id=product_id,
+                name=data["sku_name"],
+                sku_code=data.get("sku_code") or "",
+                price=int(data["price"] or 0),
+                active_quantity=int(data.get("active_quantity") or 0),
+            )
+            db.add(sku)
+            db.flush()
+            image = data.get("image")
+            if image and image.get("url"):
+                db.add(SKUImage(sku_id=sku_id, url=image["url"], ordering=0, is_main=True))
+        else:
+            sku.name = data["sku_name"] or sku.name
+            sku.sku_code = data.get("sku_code") or sku.sku_code
+            if data.get("price") is not None:
+                sku.price = int(data["price"])
+            sku.active_quantity = int(data.get("active_quantity") or 0)
+        db.flush()
+
     def enrich_skus(self, db: Session, sku_ids: list[str]) -> dict[str, dict[str, Any]]:
         """Live view of SKUs for the cart: price, stock and status come from B2B at call time.
 
-        The local B2C tables only provide identity (sku -> product_id) and a last-known hint that is used
-        to label lines the B2B storefront no longer returns. B2B hides non-MODERATED, deleted and fully
-        out-of-stock products, so such lines come back with ``live=False``.
+        Local B2C rows are only an identity cache. Batch returns non-deleted cards (including blocked /
+        on-moderation / zero-stock) so unavailability reasons stay accurate. SKUs unknown locally are
+        resolved via GET /public/skus/{id}.
         """
         self.raise_if_unavailable()
         unique_ids = list(dict.fromkeys(sku_ids))
@@ -239,13 +334,27 @@ class B2BClient:
             )
         ).all()
         local = {sku.id: sku for sku in rows}
-        product_ids = sorted({sku.product_id for sku in rows})
-        cards = {c["id"]: c for c in self.catalog().batch_products(product_ids)} if product_ids else {}
+
+        product_ids: list[str] = []
+        remote_sku: dict[str, dict[str, Any]] = {}
+        for sku_id in unique_ids:
+            if sku_id in local:
+                product_ids.append(local[sku_id].product_id)
+                continue
+            remote = self.catalog().get_sku(sku_id)
+            if remote is not None:
+                remote_sku[sku_id] = remote
+                product_ids.append(str(remote["product_id"]))
+
+        cards = {c["id"]: c for c in self.catalog().batch_products(list(dict.fromkeys(product_ids)))} if product_ids else {}
 
         result: dict[str, dict[str, Any]] = {}
-        for sku_id, sku in local.items():
-            product = sku.product
-            card = cards.get(sku.product_id)
+        for sku_id in unique_ids:
+            sku = local.get(sku_id)
+            product_id = sku.product_id if sku is not None else (
+                str(remote_sku[sku_id]["product_id"]) if sku_id in remote_sku else None
+            )
+            card = cards.get(product_id) if product_id else None
             live_sku = None
             if card is not None:
                 live_sku = next((s for s in card.get("skus", []) if s["id"] == sku_id), None)
@@ -255,7 +364,9 @@ class B2BClient:
                     "live": True,
                     "sku_missing": False,
                     "sku_name": live_sku["name"],
-                    "sku_code": live_sku.get("article") or sku.sku_code or sku_id,
+                    "sku_code": live_sku.get("article")
+                    or (sku.sku_code if sku is not None else None)
+                    or sku_id,
                     "price": int(live_sku["price"]),
                     "active_quantity": int(live_sku["active_quantity"]),
                     "product_id": card["id"],
@@ -265,6 +376,10 @@ class B2BClient:
                     "image": _image_ref((live_sku.get("images") or []) or (card.get("images") or [])),
                 }
                 continue
+            if sku is None:
+                # Unknown to B2C and not returned by B2B — treat as gone.
+                continue
+            product = sku.product
             local_images = [
                 {"id": i.id, "url": i.url, "ordering": i.ordering} for i in (sku.images or product.images)
             ]
@@ -279,7 +394,7 @@ class B2BClient:
                 "product_id": product.id,
                 "product_title": product.title,
                 "product_status": card["status"] if card is not None else product.status,
-                "product_deleted": bool(product.deleted or sku.deleted),
+                "product_deleted": bool(product.deleted or sku.deleted or card is None),
                 "image": _image_ref(local_images),
             }
         return result
