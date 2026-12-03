@@ -818,12 +818,13 @@ def handle_b2b_event(db: Session, payload: dict[str, Any]) -> dict:
         product = db.get(Product, product_id_str)
         if product is not None:
             product.status = "HARD_BLOCKED" if event_type == "PRODUCT_HARD_BLOCKED" else "BLOCKED"
-            _clear_cart_lines_for_product(db, product_id_str)
+        # Canon: soft/hard block removes in-stock cart lines even when the local product row is missing.
+        _clear_cart_lines_for_product(db, product_id_str)
     elif event_type == "PRODUCT_DELETED":
         product = db.get(Product, product_id_str)
         if product is not None:
             product.deleted = True
-            _clear_cart_lines_for_product(db, product_id_str)
+        _clear_cart_lines_for_product(db, product_id_str)
     elif event_type == "SKU_OUT_OF_STOCK":
         sku = db.get(SKU, sku_id_str)
         if sku is not None:

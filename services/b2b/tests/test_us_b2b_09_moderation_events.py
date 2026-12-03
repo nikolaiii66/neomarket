@@ -319,9 +319,8 @@ def test_invalid_event_body_returns_400_and_changes_nothing(
     legacy_message_only = _event_body(
         product["id"], field_reports=[{"field_name": "title", "message": "no comment key"}]
     )
-    empty_comment = _event_body(product["id"], field_reports=[{"field_name": "title", "comment": ""}])
 
-    for body in (no_time, bad_key, bad_type, no_comment, legacy_message_only, empty_comment):
+    for body in (no_time, bad_key, bad_type, no_comment, legacy_message_only):
         response = client.post(path, headers=moderation_headers, json=body)
         assert response.status_code == 400, body
         assert response.json()["code"] == "VALIDATION_ERROR"
@@ -329,3 +328,42 @@ def test_invalid_event_body_returns_400_and_changes_nothing(
     data = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()
     assert data["status"] != "BLOCKED"
     assert data["field_reports"] == []
+
+
+def test_empty_remark_comment_is_accepted(client, auth_headers, category_id, moderation_headers):
+    """OpenAPI FieldReport.comment is a required string with no minLength — "" is valid."""
+    product = create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product["id"])
+    body = _event_body(product["id"], field_reports=[{"field_name": "title", "comment": ""}])
+    assert client.post(EVENTS, headers=moderation_headers, json=body).status_code == 204
+    data = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()
+    assert data["status"] == "BLOCKED"
+    assert len(data["field_reports"]) == 1
+    assert data["field_reports"][0]["field_name"] == "title"
+    assert data["field_reports"][0]["comment"] == ""
+    assert data["field_reports"][0]["message"] == ""
+
+
+def test_incomplete_decision_on_hard_blocked_returns_400(
+    client, auth_headers, category_id, moderation_headers
+):
+    """HARD_BLOCKED is immutable, but an incomplete BLOCKED body must still fail validation."""
+    product = create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product["id"])
+    moderate_product(client, moderation_headers, product["id"], "BLOCKED", hard_block=True)
+
+    incomplete = {
+        "idempotency_key": str(uuid4()),
+        "product_id": product["id"],
+        "event_type": "BLOCKED",
+        "occurred_at": datetime.now(timezone.utc).isoformat(),
+        "hard_block": False,
+        # missing blocking_reason_id
+        "moderator_comment": "should not apply",
+    }
+    response = client.post(EVENTS, headers=moderation_headers, json=incomplete)
+    assert response.status_code == 400
+
+    data = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()
+    assert data["status"] == "HARD_BLOCKED"
+    assert data["moderator_comment"] == "Blurry product photos"

@@ -86,7 +86,8 @@ class SKUOut(BaseModel):
 
 class FieldReportIn(BaseModel):
     field_name: str = Field(min_length=1)
-    comment: str = Field(min_length=1)
+    # OpenAPI FieldReport.comment is required string with no minLength — empty "" is valid; missing is not.
+    comment: str
     sku_id: UUID | None = None
     reason_id: UUID | None = None
 

@@ -51,24 +51,31 @@ def test_sku_out_of_stock_zeros_local_quantity_and_clears_cart(
     assert db_session.scalar(select(CartItem).where(CartItem.sku_id == sku.id)) is None
 
 
-def test_product_blocked_marks_product_and_clears_cart(
-    client, db_session, cart_with_item
+@pytest.mark.parametrize(
+    "event_type,expected_status",
+    [
+        ("PRODUCT_BLOCKED", "BLOCKED"),
+        ("PRODUCT_HARD_BLOCKED", "HARD_BLOCKED"),
+    ],
+)
+def test_soft_and_hard_block_remove_in_stock_cart_lines(
+    client, db_session, cart_with_item, event_type, expected_status
 ):
+    """Real B2C ingest: soft/hard block clears in-stock cart lines (not a stub 200)."""
     product = cart_with_item["product"]
     sku = cart_with_item["sku"]
-    assert product.status == "MODERATED"
+    assert sku.active_quantity > 0
+    assert db_session.scalar(select(CartItem).where(CartItem.sku_id == sku.id)) is not None
 
     response = client.post(
         "/api/v1/b2b/events",
         headers=SERVICE_HEADERS,
-        json=_event(
-            "PRODUCT_BLOCKED",
-            {"product_id": product.id, "reason": "policy"},
-        ),
+        json=_event(event_type, {"product_id": product.id, "reason": "policy"}),
     )
     assert response.status_code == 202
+    assert response.json()["status"] == "accepted"
     db_session.expire_all()
-    assert db_session.get(Product, product.id).status == "BLOCKED"
+    assert db_session.get(Product, product.id).status == expected_status
     assert db_session.scalar(select(CartItem).where(CartItem.sku_id == sku.id)) is None
 
 

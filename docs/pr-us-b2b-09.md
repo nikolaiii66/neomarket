@@ -3,11 +3,11 @@
 `POST /api/v1/moderation/events` (alias `/api/v1/events/moderation`), `X-Service-Key` Moderation:
 
 - `MODERATED` — статус `MODERATED`, блокирующая причина и замечания очищаются
-- `BLOCKED` — `BLOCKED` или (при `hard_block`) `HARD_BLOCKED`; `blocking_reason_id` обязателен; замечания `field_reports[]` = `{field_name, comment, sku_id?}` сохраняются, `sku_id` виден в карточке продавца
-- `HARD_BLOCKED` терминален: ни `MODERATED`, ни мягкий `BLOCKED` его не меняют (и не порождают событий); мягкий `BLOCKED` можно повысить до `HARD_BLOCKED`
+- `BLOCKED` — `BLOCKED` или (при `hard_block`) `HARD_BLOCKED`; `blocking_reason_id` обязателен; замечания `field_reports[]` = `{field_name, comment, sku_id?}` сохраняются, `sku_id` виден в карточке продавца; `comment` обязателен, но пустая строка `""` допустима (как в OpenAPI, без minLength)
+- `HARD_BLOCKED` терминален: ни `MODERATED`, ни мягкий `BLOCKED` его не меняют (и не порождают событий); мягкий `BLOCKED` можно повысить до `HARD_BLOCKED`; неполный decision body на уже hard-blocked → `400`, статус не трогаем; concurrent hard vs approve/soft — hard побеждает (process lock + conditional UPDATE)
 - успех и точный повтор (`idempotency_key`) → `204` без тела
-- невалидное тело (нет `occurred_at`, неверный uuid/тип, замечание без `comment`) → `400 {code: VALIDATION_ERROR}`, ничего не применяется
-- на каждый `BLOCKED` (мягкий и жёсткий, при любом остатке) в B2C уходит `PRODUCT_BLOCKED`: `{event_type, idempotency_key, occurred_at, payload{product_id, reason}}` через outbox (topic `b2c_events`) → `POST {B2C_BASE_URL}/api/v1/b2b/events`; повтор события модерации не создаёт нового
+- невалидное тело (нет `occurred_at`, неверный uuid/тип, замечание без поля `comment`) → `400 {code: VALIDATION_ERROR}`, ничего не применяется
+- на каждый `BLOCKED` (мягкий и жёсткий, при любом остатке) в B2C уходит `PRODUCT_BLOCKED`: `{event_type, idempotency_key, occurred_at, payload{product_id, reason}}` через outbox (topic `b2c_events`) → `POST {B2C_BASE_URL}/api/v1/b2b/events`; B2C снимает позиции из корзин; повтор события модерации не создаёт нового
 - причина блокировки — общий справочник: карточки с одним `blocking_reason_id` не перезаписывают `title/comment` друг друга
 
 ### DoD tests
@@ -19,6 +19,6 @@
 - `duplicate_event_same_idempotency_key_no_side_effects`
 - `missing_service_key_returns_401`
 
-Дополнительно (фидбек ментора): доставка в B2C (soft/hard, со стоком), отсутствие повторной доставки, soft-после-hard, апгрейд soft→hard, `sku_id` замечания, изоляция причины между карточками, 400 на невалидные тела.
+Дополнительно (фидбек ментора): доставка в B2C (soft/hard, со стоком), отсутствие повторной доставки, soft-после-hard, апгрейд soft→hard, `sku_id` замечания, изоляция причины между карточками, 400 на невалидные тела, empty remark `""`, incomplete decision на HARD_BLOCKED → 400, concurrent hard wins (`test_us_b2b_09_moderation_concurrency.py`). B2C: `soft_and_hard_block_remove_in_stock_cart_lines`.
 
-GHA: `b2b-tests`. Локально: `cd services/b2b && python3 -m pytest -q`.
+GHA: `b2b-tests`, `b2c-tests`.
