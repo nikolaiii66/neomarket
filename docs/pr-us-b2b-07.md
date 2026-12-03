@@ -30,3 +30,7 @@ GHA: `b2b-tests`. Локально: `cd services/b2b && python3 -m pytest -q` �
 ### OpenAPI
 
 Соответствует `neomarket-protocols` `b2b/openapi.yaml` (Public Catalog: list + batch). Отдельный protocols-PR не нужен.
+
+### Mentor follow-up — Cyrillic brand filter
+
+`filters[brand]=…` matches products whose characteristic name is the canon Cyrillic **"Бренд"** (and similarly Память/memory, Цвет/color). Keys are casefolded and aliased; ASCII-only normalization that wiped Cyrillic is removed.

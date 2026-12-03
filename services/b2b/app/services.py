@@ -221,12 +221,26 @@ def delete_product_for_seller(db: Session, seller_id: str, product_id: str) -> N
 CATALOG_SORTS = ("price_asc", "price_desc", "created_desc", "popular")
 
 
+# OpenAPI filter keys are snake_case English (filters[brand]=…), while catalog
+# characteristic names in the canon example are Cyrillic ("Бренд"). Map both to one key.
+_CHARACTERISTIC_KEY_ALIASES = {
+    "brand": "brand",
+    "бренд": "brand",
+    "memory": "memory",
+    "память": "memory",
+    "color": "color",
+    "цвет": "color",
+}
+
+
 def _norm_key(value: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "_", value.strip().lower()).strip("_")
+    # Keep Unicode letters (Cyrillic names) — [^a-z0-9] used to wipe them to "".
+    key = re.sub(r"[^\w]+", "_", value.strip().casefold(), flags=re.UNICODE).strip("_")
+    return _CHARACTERISTIC_KEY_ALIASES.get(key, key)
 
 
 def _norm_value(value: str) -> str:
-    return value.strip().lower()
+    return value.strip().casefold()
 
 
 def _characteristic_pairs(product: Product) -> set[tuple[str, str]]:

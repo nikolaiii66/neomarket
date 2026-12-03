@@ -246,6 +246,41 @@ def test_catalog_filters_by_characteristics(
     assert page["total_count"] == 2 and len(page["items"]) == 1
 
 
+
+def test_catalog_brand_filter_matches_cyrillic_characteristic_name(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """Canon example: characteristic name is "Бренд"; OpenAPI filter key is filters[brand]."""
+    product_id = _publish(
+        client,
+        auth_headers,
+        moderation_headers,
+        category_id,
+        title="CanonBrandPhone",
+        characteristics=[{"name": "Бренд", "value": "Apple"}],
+        sku_characteristics=[{"name": "Память", "value": "256"}],
+    )[0]["id"]
+    other_id = _publish(
+        client,
+        auth_headers,
+        moderation_headers,
+        category_id,
+        title="OtherBrandPhone",
+        characteristics=[{"name": "Бренд", "value": "Samsung"}],
+    )[0]["id"]
+
+    def ids(query: str) -> set[str]:
+        return set(_ids(client.get(f"{CATALOG}?{query}", headers=b2c_headers)))
+
+    assert product_id in ids("filters[brand]=apple")
+    assert ids("filters[brand]=apple") == {product_id}
+    assert ids("filters[brand]=samsung") == {other_id}
+    assert ids("filters[memory]=256") == {product_id}
+    # Cyrillic filter key also works against the same characteristic
+    assert ids("filters[Бренд]=apple") == {product_id}
+
+
+
 def test_batch_ids_returns_visible_subset(
     client, auth_headers, category_id, moderation_headers, b2c_headers
 ):
