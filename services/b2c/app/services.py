@@ -704,8 +704,56 @@ def _release_reservation(db: Session, b2b: B2BClient, order_id: str, items: list
         logger.error("could not bump reserve epoch for order %s", order_id)
 
 
-# US-ORD-03 DoD: buyer cancel allowed only from CREATED/PAID (ASSEMBLING → 409).
-CANCELLABLE = {"CREATED", "PAID", "ASSEMBLING", "DELIVERING", "CANCEL_PENDING"}
+# Buyer-facing cancel: CANCEL_PENDING is in-progress — buyer re-request is refused (worker retries unreserve).
+BUYER_CANCELLABLE = {"CREATED", "PAID", "ASSEMBLING", "DELIVERING"}
+# Back-compat alias for older imports/tests.
+CANCELLABLE = BUYER_CANCELLABLE | {"CANCEL_PENDING"}
+
+
+def _load_order_for_cancel(db: Session, order_id: str) -> Order | None:
+    return db.scalar(
+        select(Order)
+        .where(Order.id == order_id)
+        .options(
+            selectinload(Order.items),
+            selectinload(Order.address),
+            selectinload(Order.payment_method),
+        )
+    )
+
+
+def retry_cancel_unreserve(db: Session, b2b: B2BClient, order_id: str) -> dict:
+    """Internal/worker path: finish a CANCEL_PENDING cancel by calling B2B unreserve again.
+
+    Buyer ``POST .../cancel`` must not do this — while cancel is in progress the buyer gets 409
+    with ``current_status: CANCEL_PENDING``. Warehouse retry stays service-side (OpenAPI worker).
+    """
+    order = _load_order_for_cancel(db, order_id)
+    if order is None:
+        raise _err(404, "NOT_FOUND", "Order not found")
+    if order.status != "CANCEL_PENDING":
+        raise _err(
+            409,
+            "CANCEL_NOT_ALLOWED",
+            "Can't retry unreserve in this state",
+            details={"current_status": order.status},
+        )
+    items = [{"sku_id": i.sku_id, "quantity": i.quantity} for i in order.items]
+    try:
+        b2b.unreserve(order_id=order.id, items=items)
+    except HTTPException as exc:
+        logger.error(
+            "worker unreserve failed for order %s → stays CANCEL_PENDING: %s",
+            order.id,
+            getattr(exc, "detail", exc),
+        )
+        db.commit()
+        return serialize_order(_load_order_for_cancel(db, order_id))  # type: ignore[arg-type]
+    order.status = "CANCELLED"
+    order.updated_at = datetime.now(timezone.utc)
+    append_status_history(order, "CANCELLED", reason=order.cancel_reason)
+    db.commit()
+    return serialize_order(_load_order_for_cancel(db, order_id))  # type: ignore[arg-type]
 
 
 def cancel_order(
@@ -717,18 +765,11 @@ def cancel_order(
     reason: str | None = None,
     restore_cart: bool = False,
 ) -> dict:
-    order = db.scalar(
-        select(Order)
-        .where(Order.id == order_id)
-        .options(
-            selectinload(Order.items),
-            selectinload(Order.address),
-            selectinload(Order.payment_method),
-        )
-    )
+    order = _load_order_for_cancel(db, order_id)
     if not order or order.buyer_id != buyer_id:
         raise _err(404, "NOT_FOUND", "Order not found")
-    if order.status not in CANCELLABLE:
+    # In-progress cancel: refuse with current status (do not finish unreserve on buyer retry).
+    if order.status not in BUYER_CANCELLABLE:
         raise _err(
             409,
             "CANCEL_NOT_ALLOWED",
@@ -737,17 +778,16 @@ def cancel_order(
         )
 
     items = [{"sku_id": i.sku_id, "quantity": i.quantity} for i in order.items]
-    if order.status != "CANCEL_PENDING":
-        order.status = "CANCEL_PENDING"
-        order.cancel_reason = reason
-        order.updated_at = datetime.now(timezone.utc)
-        append_status_history(order, "CANCEL_PENDING", reason=reason)
-        db.commit()
+    order.status = "CANCEL_PENDING"
+    order.cancel_reason = reason
+    order.updated_at = datetime.now(timezone.utc)
+    append_status_history(order, "CANCEL_PENDING", reason=reason)
+    db.commit()
     try:
         b2b.unreserve(order_id=order.id, items=items)
         outcome = "CANCELLED"
     except HTTPException as exc:
-        # The reserve still lives in B2B: stay CANCEL_PENDING, a retry repeats the idempotent unreserve.
+        # Reserve still in B2B: stay CANCEL_PENDING. Buyer must not retry; worker calls retry_cancel_unreserve.
         logger.error(
             "unreserve failed for order %s → CANCEL_PENDING: %s",
             order.id,
@@ -778,16 +818,7 @@ def cancel_order(
                     )
                 )
     db.commit()
-    order = db.scalar(
-        select(Order)
-        .where(Order.id == order_id)
-        .options(
-            selectinload(Order.items),
-            selectinload(Order.address),
-            selectinload(Order.payment_method),
-        )
-    )
-    return serialize_order(order)  # type: ignore[arg-type]
+    return serialize_order(_load_order_for_cancel(db, order_id))  # type: ignore[arg-type]
 
 
 def list_orders(db: Session, buyer_id: str, *, limit: int, offset: int, status: str | None) -> dict:
