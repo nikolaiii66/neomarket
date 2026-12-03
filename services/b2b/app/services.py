@@ -448,10 +448,16 @@ def _inventory_problem(sku_id: str, reason: str, requested: int, available: int)
     return {"sku_id": sku_id, "reason": reason, "requested": requested, "available": available}
 
 
+def _stock_shortfall_reason(available: int) -> str:
+    """Canon: zero balance is OUT_OF_STOCK; a positive but too-small balance is INSUFFICIENT_STOCK."""
+    return "OUT_OF_STOCK" if available <= 0 else "INSUFFICIENT_STOCK"
+
+
 def _reserve_conflict(problems: list[dict]) -> HTTPException:
     reasons = {p["reason"] for p in problems}
     code = reasons.pop() if len(reasons) == 1 else "RESERVE_CONFLICT"
     message = {
+        "OUT_OF_STOCK": "One or more SKUs have zero available stock",
         "INSUFFICIENT_STOCK": "Not enough stock for one or more SKUs",
         "PRODUCT_BLOCKED": "One or more SKUs belong to a blocked product",
     }.get(code, "Some SKUs cannot be reserved")
@@ -487,7 +493,9 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
             if sku.product.deleted or sku.product.status in BLOCKED_STATUSES:
                 problems.append(_inventory_problem(sku_id, "PRODUCT_BLOCKED", quantity, available))
             elif available < quantity:
-                problems.append(_inventory_problem(sku_id, "INSUFFICIENT_STOCK", quantity, available))
+                problems.append(
+                    _inventory_problem(sku_id, _stock_shortfall_reason(available), quantity, available)
+                )
         if problems:
             raise _reserve_conflict(problems)
 
@@ -501,10 +509,11 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
             if guarded.rowcount != 1:
                 sku = skus[sku_id]
                 db.refresh(sku)
+                available = sku.stock_quantity - sku.reserved_quantity
                 raise _reserve_conflict(
                     [
                         _inventory_problem(
-                            sku_id, "INSUFFICIENT_STOCK", quantity, sku.stock_quantity - sku.reserved_quantity
+                            sku_id, _stock_shortfall_reason(available), quantity, available
                         )
                     ]
                 )

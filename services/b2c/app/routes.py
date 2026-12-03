@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from sqlalchemy.orm import Session
 
-from app.auth import optional_buyer, require_buyer
+from app.auth import optional_buyer, require_buyer, require_service_key
 from app.b2b_client import B2BClient, get_b2b_client
 from app.db import get_db
 from app import catalog, services
@@ -214,3 +214,13 @@ def cancel_order(
         reason=body.reason,
         restore_cart=body.restore_cart,
     )
+
+
+@router.post("/api/v1/b2b/events", status_code=202)
+def receive_b2b_event(
+    payload: dict[str, Any],
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[str, Depends(require_service_key)],
+):
+    """Ingest storefront events from B2B (SKU_OUT_OF_STOCK, PRODUCT_BLOCKED, …)."""
+    return services.handle_b2b_event(db, payload)

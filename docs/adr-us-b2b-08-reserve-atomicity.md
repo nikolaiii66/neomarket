@@ -12,7 +12,7 @@
 
 ## Решение
 
-Выбрана **одна DB-транзакция с `SELECT FOR UPDATE`**: сначала lock+validate всех SKU, потом apply; при нехватке — `409 INSUFFICIENT_STOCK` без записи резервов.
+Выбрана **одна DB-транзакция с `SELECT FOR UPDATE`**: сначала lock+validate всех SKU, потом apply; при нехватке — `409` без записи резервов (`OUT_OF_STOCK` если available=0, иначе `INSUFFICIENT_STOCK`).
 
 ## Критерии
 

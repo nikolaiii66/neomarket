@@ -20,6 +20,7 @@ from app.models import (
     Address,
     Buyer,
     CartItem,
+    IncomingB2BEvent,
     Order,
     OrderItem,
     PaymentMethod,
@@ -716,3 +717,129 @@ def get_order(db: Session, buyer_id: str, order_id: str) -> dict:
     if not order or order.buyer_id != buyer_id:
         raise _err(404, "NOT_FOUND", "Order not found")
     return serialize_order(order)
+
+
+SUPPORTED_B2B_EVENTS = {
+    "PRODUCT_BLOCKED",
+    "PRODUCT_HARD_BLOCKED",
+    "PRODUCT_DELETED",
+    "SKU_OUT_OF_STOCK",
+    "SKU_BACK_IN_STOCK",
+    "PRICE_CHANGED",
+}
+
+
+def _clear_cart_lines_for_product(db: Session, product_id: str) -> int:
+    sku_ids = list(db.scalars(select(SKU.id).where(SKU.product_id == product_id)).all())
+    if not sku_ids:
+        return 0
+    items = db.scalars(select(CartItem).where(CartItem.sku_id.in_(sku_ids))).all()
+    for item in items:
+        db.delete(item)
+    return len(items)
+
+
+def _clear_cart_lines_for_sku(db: Session, sku_id: str) -> int:
+    items = db.scalars(select(CartItem).where(CartItem.sku_id == sku_id)).all()
+    for item in items:
+        db.delete(item)
+    return len(items)
+
+
+def handle_b2b_event(db: Session, payload: dict[str, Any]) -> dict:
+    """Accept B2BEvent from B2B outbox (b2c/openapi.yaml POST /api/v1/b2b/events).
+
+    Idempotent by ``idempotency_key``. Duplicates return 409 so the B2B outbox can mark delivery done.
+    """
+    event_type = str(payload.get("event_type") or "").strip().upper()
+    idempotency_key = str(payload.get("idempotency_key") or "").strip()
+    event_payload = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
+    if not event_type or event_type not in SUPPORTED_B2B_EVENTS:
+        raise _err(400, "INVALID_REQUEST", "Unsupported or missing event_type")
+    if not idempotency_key:
+        raise _err(400, "INVALID_REQUEST", "idempotency_key is required")
+    if not payload.get("occurred_at"):
+        raise _err(400, "INVALID_REQUEST", "occurred_at is required")
+
+    product_id = event_payload.get("product_id")
+    sku_id = event_payload.get("sku_id")
+    product_id_str = str(product_id) if product_id else None
+    sku_id_str = str(sku_id) if sku_id else None
+    available_qty: int | None = None
+    new_price: int | None = None
+    old_price: int | None = None
+
+    if event_type in {"PRODUCT_BLOCKED", "PRODUCT_HARD_BLOCKED", "PRODUCT_DELETED"}:
+        if not product_id_str:
+            raise _err(400, "INVALID_REQUEST", "payload.product_id is required")
+    elif event_type == "SKU_OUT_OF_STOCK":
+        if not sku_id_str or not product_id_str:
+            raise _err(400, "INVALID_REQUEST", "payload.sku_id and payload.product_id are required")
+        try:
+            available_qty = max(int(event_payload.get("available_quantity", 0)), 0)
+        except (TypeError, ValueError) as exc:
+            raise _err(400, "INVALID_REQUEST", "payload.available_quantity must be an integer") from exc
+    elif event_type == "SKU_BACK_IN_STOCK":
+        if not sku_id_str:
+            raise _err(400, "INVALID_REQUEST", "payload.sku_id is required")
+        try:
+            available_qty = max(int(event_payload.get("available_quantity", 0)), 0)
+        except (TypeError, ValueError) as exc:
+            raise _err(400, "INVALID_REQUEST", "payload.available_quantity must be an integer") from exc
+    elif event_type == "PRICE_CHANGED":
+        if not sku_id_str:
+            raise _err(400, "INVALID_REQUEST", "payload.sku_id is required")
+        if event_payload.get("new_price") is None:
+            raise _err(400, "INVALID_REQUEST", "payload.new_price is required")
+        try:
+            new_price = int(event_payload["new_price"])
+            if event_payload.get("old_price") is not None:
+                old_price = int(event_payload["old_price"])
+        except (TypeError, ValueError) as exc:
+            raise _err(400, "INVALID_REQUEST", "payload prices must be integers") from exc
+
+    existing = db.scalar(
+        select(IncomingB2BEvent).where(IncomingB2BEvent.idempotency_key == idempotency_key)
+    )
+    if existing is not None:
+        raise _err(409, "DUPLICATE_EVENT", "idempotency_key already used")
+
+    db.add(
+        IncomingB2BEvent(
+            idempotency_key=idempotency_key,
+            event_type=event_type,
+            product_id=product_id_str,
+            sku_id=sku_id_str,
+            payload_text=json.dumps(payload),
+        )
+    )
+
+    if event_type in {"PRODUCT_BLOCKED", "PRODUCT_HARD_BLOCKED"}:
+        product = db.get(Product, product_id_str)
+        if product is not None:
+            product.status = "HARD_BLOCKED" if event_type == "PRODUCT_HARD_BLOCKED" else "BLOCKED"
+            _clear_cart_lines_for_product(db, product_id_str)
+    elif event_type == "PRODUCT_DELETED":
+        product = db.get(Product, product_id_str)
+        if product is not None:
+            product.deleted = True
+            _clear_cart_lines_for_product(db, product_id_str)
+    elif event_type == "SKU_OUT_OF_STOCK":
+        sku = db.get(SKU, sku_id_str)
+        if sku is not None:
+            sku.active_quantity = available_qty or 0
+            if (available_qty or 0) <= 0:
+                _clear_cart_lines_for_sku(db, sku_id_str)
+    elif event_type == "SKU_BACK_IN_STOCK":
+        sku = db.get(SKU, sku_id_str)
+        if sku is not None and available_qty and available_qty > 0:
+            sku.active_quantity = available_qty
+    elif event_type == "PRICE_CHANGED":
+        sku = db.get(SKU, sku_id_str)
+        if sku is not None and new_price is not None:
+            if old_price is not None:
+                sku.old_price = old_price
+            sku.price = new_price
+
+    db.commit()
+    return {"status": "accepted"}
