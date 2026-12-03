@@ -308,26 +308,50 @@ def claim_next(
     moderator_id: str,
     queue_priority: int | None = None,
 ) -> ModerationCard | None:
-    stmt = select(ModerationCard).where(ModerationCard.status == ModerationCard.Status.PENDING)
-    if queue_priority is not None:
-        stmt = stmt.where(ModerationCard.queue_priority == queue_priority)
-    else:
-        stmt = stmt.order_by(ModerationCard.queue_priority.asc(), ModerationCard.created_at.asc())
-    if queue_priority is not None:
-        stmt = stmt.order_by(ModerationCard.created_at.asc())
-    card = db.scalars(stmt.limit(1)).first()
-    if card is None:
-        return None
+    """Claim the next PENDING ticket with compare-and-set.
 
+    HARD_BLOCKED is irreversible in the normal flow: a stale PENDING read must not revive a card
+    that left PENDING (including HARD_BLOCKED) under concurrency.
+    """
     now = _now()
-    card.status = ModerationCard.Status.IN_REVIEW
-    card.assigned_moderator_id = moderator_id
-    card.claimed_at = now
-    card.claim_expires_at = now + timedelta(minutes=30)
-    card.updated_at = now
-    db.commit()
-    db.refresh(card)
-    return card
+    for _ in range(8):
+        stmt = select(ModerationCard).where(ModerationCard.status == ModerationCard.Status.PENDING)
+        if queue_priority is not None:
+            stmt = stmt.where(ModerationCard.queue_priority == queue_priority).order_by(
+                ModerationCard.created_at.asc()
+            )
+        else:
+            stmt = stmt.order_by(ModerationCard.queue_priority.asc(), ModerationCard.created_at.asc())
+        card = db.scalars(stmt.limit(1)).first()
+        if card is None:
+            return None
+        card_id = card.id
+        claimed = db.execute(
+            update(ModerationCard)
+            .where(
+                ModerationCard.id == card_id,
+                ModerationCard.status == ModerationCard.Status.PENDING,
+            )
+            .values(
+                status=ModerationCard.Status.IN_REVIEW,
+                assigned_moderator_id=moderator_id,
+                claimed_at=now,
+                claim_expires_at=now + timedelta(minutes=30),
+                updated_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if claimed.rowcount != 1:
+            # Lost the race (another claim, or status left PENDING e.g. HARD_BLOCKED). Do not
+            # rollback: a concurrent writer's committed state must remain visible on retry.
+            db.expire_all()
+            continue
+        db.commit()
+        claimed_card = db.get(ModerationCard, card_id)
+        if claimed_card is None or claimed_card.status != ModerationCard.Status.IN_REVIEW:
+            return None
+        return claimed_card
+    return None
 
 
 def get_ticket_detail(db: Session, ticket_id: str) -> dict:

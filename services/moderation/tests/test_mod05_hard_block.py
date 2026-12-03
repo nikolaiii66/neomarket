@@ -479,3 +479,41 @@ def test_unknown_reason_among_several_is_400(client, db_session) -> None:
     assert response.status_code == 400
     db_session.expire_all()
     assert db_session.get(ModerationCard, card.id).status == ModerationCard.Status.IN_REVIEW
+
+
+def test_queue_claim_does_not_revive_hard_blocked_under_stale_pending_read(db_session, monkeypatch) -> None:
+    """Stale PENDING read + concurrent HARD_BLOCKED must lose the claim CAS (no revive to IN_REVIEW)."""
+    from sqlalchemy import update
+
+    from app import services
+
+    card = make_card(db_session, status=ModerationCard.Status.PENDING)
+    card.assigned_moderator_id = None
+    card.claimed_at = None
+    card.claim_expires_at = None
+    db_session.commit()
+    card_id = card.id
+    real_execute = db_session.execute
+    flipped = {"done": False}
+
+    def execute_flip_before_cas(statement, *args, **kwargs):
+        table_name = getattr(getattr(statement, "table", None), "name", None)
+        if not flipped["done"] and table_name == "moderation_cards" and "UPDATE" in str(statement).upper():
+            flipped["done"] = True
+            # Concurrent writer: hard-block before the claim CAS applies.
+            real_execute(
+                update(ModerationCard)
+                .where(ModerationCard.id == card_id)
+                .values(status=ModerationCard.Status.HARD_BLOCKED, assigned_moderator_id=None)
+            )
+            db_session.flush()
+        return real_execute(statement, *args, **kwargs)
+
+    monkeypatch.setattr(db_session, "execute", execute_flip_before_cas)
+    claimed = services.claim_next(db_session, moderator_id=str(uuid.uuid4()))
+    assert claimed is None
+    assert flipped["done"] is True
+    db_session.expire_all()
+    final = db_session.get(ModerationCard, card_id)
+    assert final.status == ModerationCard.Status.HARD_BLOCKED
+    assert final.assigned_moderator_id is None
