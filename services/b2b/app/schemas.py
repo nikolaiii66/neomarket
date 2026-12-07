@@ -7,6 +7,22 @@ from uuid import UUID
 from pydantic import BaseModel, Field, field_validator
 
 
+def _require_rfc3339_datetime(value: object, *, field_name: str = "occurred_at") -> datetime:
+    """RFC 3339 date-time with time and timezone — no int epoch, no date-only, no naive local."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be an RFC 3339 date-time string")
+    if "T" not in value and "t" not in value:
+        raise ValueError(f"{field_name} must include a time component")
+    normalized = value.replace("Z", "+00:00").replace("z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} must be a valid RFC 3339 date-time") from exc
+    if parsed.tzinfo is None:
+        raise ValueError(f"{field_name} must include a timezone offset")
+    return parsed
+
+
 ProductStatus = Literal["CREATED", "ON_MODERATION", "MODERATED", "BLOCKED", "HARD_BLOCKED"]
 
 
@@ -91,6 +107,13 @@ class FieldReportIn(BaseModel):
     sku_id: UUID | None = None
     reason_id: UUID | None = None
 
+    @field_validator("field_name", mode="before")
+    @classmethod
+    def _field_name_must_be_str(cls, value):
+        if not isinstance(value, str):
+            raise ValueError("field_name must be a string")
+        return value
+
     @field_validator("comment", mode="before")
     @classmethod
     def _comment_must_be_str(cls, value):
@@ -166,6 +189,18 @@ class ModerationEventRequest(BaseModel):
     moderator_comment: str | None = None
     moderator_id: UUID | None = None
     field_reports: list[FieldReportIn] | None = None
+
+    @field_validator("occurred_at", mode="before")
+    @classmethod
+    def _occurred_at_rfc3339(cls, value):
+        return _require_rfc3339_datetime(value)
+
+    @field_validator("event_type", mode="before")
+    @classmethod
+    def _event_type_must_be_str(cls, value):
+        if not isinstance(value, str):
+            raise ValueError("event_type must be a string")
+        return value
 
     @field_validator("hard_block", mode="before")
     @classmethod
