@@ -327,3 +327,37 @@ def test_cancelled_order_address_has_no_null_optional_fields(
     body = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers).json()
     assert None not in body["address"].values()
     assert "apartment" not in body["address"] and "comment" not in body["address"]
+
+
+def test_async_unreserve_retry_completes_without_buyer_request(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, b2b_catalog
+):
+    """When B2B recovers, internal/background retry finishes CANCEL_PENDING without a new buyer cancel."""
+    from app.config import settings
+    from app.models import Order
+
+    sku = seeded_catalog["skus"][0]
+    before = sku.active_quantity
+    order_id = _checkout(client, auth_headers, buyer_id, address, payment_method, sku, db_session)
+
+    b2b_catalog.fail_unreserve = True
+    pending = client.post(f"/api/v1/orders/{order_id}/cancel", headers=auth_headers)
+    assert pending.status_code == 200 and pending.json()["status"] == "CANCEL_PENDING"
+
+    # Buyer must not be involved; B2B comes back and the worker/internal path completes cancel.
+    b2b_catalog.fail_unreserve = False
+    worker = client.post(
+        "/api/v1/internal/orders/retry-cancels",
+        headers={"X-Service-Key": settings.service_key},
+    )
+    assert worker.status_code == 200
+    body = worker.json()
+    assert order_id in body["cancelled_order_ids"]
+    assert body["count"] >= 1
+
+    db_session.expire_all()
+    assert db_session.get(Order, order_id).status == "CANCELLED"
+    db_session.refresh(sku)
+    assert (sku.active_quantity, sku.reserved_quantity) == (before, 0)
+    # Still no successful buyer retry path — only the original failing cancel + worker unreserve.
+    assert len(b2b_catalog.unreserve_calls) == 2
