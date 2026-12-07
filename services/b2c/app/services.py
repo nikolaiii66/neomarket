@@ -1008,5 +1008,10 @@ def handle_b2b_event(db: Session, payload: dict[str, Any]) -> dict:
                 sku.old_price = old_price
             sku.price = new_price
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Concurrent duplicate delivery raced past the pre-insert lookup.
+        db.rollback()
+        raise _err(409, "DUPLICATE_EVENT", "idempotency_key already used")
     return {"status": "accepted"}

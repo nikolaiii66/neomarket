@@ -580,6 +580,11 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
             db.refresh(sku)
             if sku.stock_quantity - sku.reserved_quantity <= 0:
                 enqueue_sku_out_of_stock(db, sku)
+        # A later reserve for the same order_id invalidates any prior unreserve ack so cancel
+        # releases the *live* hold instead of replaying a stale UNRESERVED response.
+        stale_unreserve = _find_idempotency(db, "unreserve", order_id)
+        if stale_unreserve is not None:
+            db.delete(stale_unreserve)
         db.flush()
         return {
             "order_id": order_id,
@@ -601,7 +606,11 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
 
 
 def unreserve(db: Session, payload: UnreserveRequest) -> dict:
-    """Releases reserved quantities; idempotent per order_id. Quantities are summed per SKU."""
+    """Releases reserved quantities; idempotent per order_id. Quantities are summed per SKU.
+
+    If a newer reserve re-armed holds after a prior unreserve, the stale ack is ignored and the
+    live reservation is released (see reserve clearing of scope=unreserve records).
+    """
     req_hash = _hash_payload(payload.model_dump(mode="json"))
     requested = _aggregate_items(payload.items)
     order_id = str(payload.order_id)
@@ -654,6 +663,20 @@ def unreserve(db: Session, payload: UnreserveRequest) -> dict:
         }, 200
 
     with _INVENTORY_LOCK:
+        # Prefer live release when an active reservation exists even if a stale unreserve ack remains
+        # (e.g. reserve path could not clear it). Otherwise replay the stored success.
+        existing = _find_idempotency(db, "unreserve", order_id)
+        if existing is not None:
+            live = db.scalar(
+                select(Reservation).where(
+                    Reservation.order_id == order_id,
+                    Reservation.active.is_(True),
+                )
+            )
+            if live is None:
+                return _replay(existing, req_hash)[0]
+            db.delete(existing)
+            db.flush()
         body, _ = _idempotent(db, "unreserve", order_id, req_hash, compute)
     return body
 
