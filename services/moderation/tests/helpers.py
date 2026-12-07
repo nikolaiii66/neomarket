@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 from app.models import ModerationCard
@@ -22,12 +23,14 @@ def make_card(
     skus: list | None = None,
     json_after: dict[str, Any] | None = None,
 ) -> ModerationCard:
+    now = datetime.now(timezone.utc)
     card = ModerationCard(
         product_id=str(uuid.uuid4()),
         seller_id=str(uuid.uuid4()),
         status=status or ModerationCard.Status.IN_REVIEW,
         assigned_moderator_id=moderator_id or str(uuid.uuid4()),
         kind=ModerationCard.Kind.CREATE,
+        claimed_at=now if (status or ModerationCard.Status.IN_REVIEW) == ModerationCard.Status.IN_REVIEW else None,
     )
     if json_after is not None:
         card.json_after = json_after

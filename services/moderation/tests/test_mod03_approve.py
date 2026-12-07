@@ -50,6 +50,9 @@ def test_approve_transitions_to_moderated_and_emits_event(client, db_session, mo
     assert sent["json"]["moderator_comment"] == "ok"
     assert "idempotency_key" in sent["json"]
     assert "occurred_at" in sent["json"]
+    # Approve stamps B2B occurred_at at claim time (not send time) for stale-edit refusal.
+    assert card.claimed_at is not None
+    assert sent["json"]["occurred_at"].startswith(card.claimed_at.strftime("%Y-%m-%dT%H:%M:%S"))
     event = db_session.scalar(
         select(OutgoingModerationEvent).where(
             OutgoingModerationEvent.card_id == card.id,
@@ -249,7 +252,7 @@ def test_failed_block_delivery_keeps_ticket_in_review(client, db_session, b2b_re
 @pytest.mark.parametrize(
     ("status", "own_card", "product_status", "ticket_status", "product_code", "ticket_code"),
     [
-        # Ticket foreign → 409 (protocols moderation/neomarket-moderation.yaml:344–348); product foreign → 403.
+        # Ticket foreign → 409 (protocols moderation/openapi.yaml:344–348); product foreign → 403.
         (ModerationCard.Status.IN_REVIEW, False, 403, 409, "PRODUCT_NOT_ASSIGNED", "TICKET_NOT_ASSIGNED"),
         (ModerationCard.Status.HARD_BLOCKED, True, 409, 409, "HARD_BLOCKED", "HARD_BLOCKED"),
         (ModerationCard.Status.HARD_BLOCKED, False, 409, 409, "HARD_BLOCKED", "HARD_BLOCKED"),
@@ -374,7 +377,7 @@ def test_concurrent_seller_edit_and_approve_on_sqlite_does_not_publish_edited_ca
 
 
 def test_ticket_block_foreign_returns_409(client, db_session) -> None:
-    """protocols moderation/neomarket-moderation.yaml:373–374 — ticket block foreign → 409."""
+    """protocols moderation/openapi.yaml:373–374 — ticket block foreign → 409."""
     owner = str(uuid.uuid4())
     card = make_card(db_session, moderator_id=owner)
     reason = db_session.scalars(select(BlockingReason)).first()
