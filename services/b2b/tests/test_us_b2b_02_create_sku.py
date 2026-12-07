@@ -161,6 +161,7 @@ def test_pending_event_delivers_after_moderation_recovers_without_seller_action(
 
 
 def test_second_sku_no_state_change(client, auth_headers, category_id, db_session, moderation_calls):
+    """Status stays ON_MODERATION; additional SKU emits PRODUCT_EDITED (CAS version bump)."""
     product = _create_product(client, auth_headers, category_id)
     first = _add_sku(client, auth_headers, product["id"], title="128GB")
     assert first.status_code == 201
@@ -170,8 +171,9 @@ def test_second_sku_no_state_change(client, auth_headers, category_id, db_sessio
     assert second.status_code == 201
 
     assert _status(client, auth_headers, product["id"]) == "ON_MODERATION"
-    assert len(_outbox(db_session)) == events_after_first
-    assert len(moderation_calls) == 1
+    assert len(_outbox(db_session)) == events_after_first + 1
+    assert [c["json"]["event_type"] for c in moderation_calls] == ["PRODUCT_CREATED", "PRODUCT_EDITED"]
+    assert len(moderation_calls[1]["json"]["payload"]["json_after"]["skus"]) == 2
 
 
 def test_sku_on_moderated_product_returns_to_moderation_and_emits_edited(
@@ -218,13 +220,14 @@ def test_sku_on_blocked_product_returns_to_moderation_and_emits_edited(
 def test_sku_on_on_moderation_product_no_status_change_and_no_event(
     client, auth_headers, category_id, moderation_calls
 ):
+    """Name kept for -k; status unchanged, but PRODUCT_EDITED is required for approve CAS."""
     product = _create_product(client, auth_headers, category_id)
     create_sku(client, auth_headers, product["id"])
     assert _status(client, auth_headers, product["id"]) == "ON_MODERATION"
 
     assert _add_sku(client, auth_headers, product["id"], title="256GB").status_code == 201
     assert _status(client, auth_headers, product["id"]) == "ON_MODERATION"
-    assert [c["json"]["event_type"] for c in moderation_calls] == ["PRODUCT_CREATED"]
+    assert [c["json"]["event_type"] for c in moderation_calls] == ["PRODUCT_CREATED", "PRODUCT_EDITED"]
 
 
 def test_add_sku_to_hard_blocked_returns_403(client, auth_headers, category_id, moderation_headers):
