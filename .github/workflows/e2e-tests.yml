@@ -23,4 +23,8 @@ jobs:
       - name: Install
         run: pip install -e services/moderation
       - name: Run moderation -> B2B -> B2C storefront e2e
+        run: python -m pytest -q e2e/test_moderation_to_storefront.py
+      - name: Run CART-03 B2B outbox -> cart PATCH 409 e2e
+        run: python -m pytest -q e2e/test_cart_out_of_stock.py -k "b2b_out_of_stock_event_reaches_cart_and_patch_qty_409"
+      - name: Run full e2e suite
         run: python -m pytest -q e2e
