@@ -942,6 +942,44 @@ def test_worker_checkout_race_never_leaves_order_without_reserve(
             assert resp.status_code != 201
 
 
+def test_worker_releases_hold_when_pending_epoch_lags_live_reserve(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session
+):
+    """Repro #65 leak: pending.epoch=0 while ReserveKeyEpoch=1 and B2B holds qty → worker must free hold."""
+    from app.models import ReserveKeyEpoch
+    from app.services import _order_id_for, process_pending_reserve_releases
+
+    key = str(uuid.uuid4())
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    items = [{"sku_id": sku.id, "quantity": qty}]
+
+    # Live hold at epoch 1 with a lagging pending row (RESERVE_RELEASED bump + 503 left epoch=0).
+    b2b_catalog.reserve(order_id=order_id, idempotency_key=str(uuid.uuid4()), items=items)
+    db_session.merge(ReserveKeyEpoch(order_id=order_id, epoch=1))
+    db_session.add(
+        PendingReserveRelease(
+            order_id=order_id,
+            items_json=json.dumps(items),
+            epoch=0,
+            attempts=0,
+            release_after=datetime.now(timezone.utc),
+            created_at=datetime.now(timezone.utc),
+        )
+    )
+    db_session.commit()
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty
+    assert db_session.get(Order, order_id) is None
+
+    released = process_pending_reserve_releases(db_session, b2b_catalog)
+    assert order_id in released
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == 0
+    assert db_session.get(PendingReserveRelease, order_id) is None
+
+
 def test_worker_stale_epoch_pending_does_not_unreserve_paid_order(
     client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, monkeypatch
 ):

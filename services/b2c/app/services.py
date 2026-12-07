@@ -417,24 +417,42 @@ def _reserve_epoch(db: Session, order_id: str) -> int:
     return int(row.epoch) if row is not None else 0
 
 
-def _bump_reserve_epoch(db: Session, order_id: str) -> None:
-    """After releasing a hold, next reserve must not reuse B2B's cached confirmation for the old key."""
+def _bump_reserve_epoch(db: Session, order_id: str, *, sync_pending: bool = False) -> int:
+    """After releasing a hold, next reserve must not reuse B2B's cached confirmation for the old key.
+
+    When ``sync_pending`` is True (caller is about to reserve again), update ``PendingReserveRelease.epoch``
+    in the same transaction so the worker never sees epoch lag with a live hold.
+    """
     try:
         row = db.get(ReserveKeyEpoch, order_id)
         if row is None:
             db.add(ReserveKeyEpoch(order_id=order_id, epoch=1))
+            new_epoch = 1
         else:
             row.epoch = int(row.epoch) + 1
+            new_epoch = int(row.epoch)
+        if sync_pending:
+            pending = db.get(PendingReserveRelease, order_id)
+            if pending is not None:
+                pending.epoch = new_epoch
         db.commit()
+        return new_epoch
     except IntegrityError:
         # Concurrent first bump for the same order_id — re-read and increment.
         db.rollback()
         row = db.get(ReserveKeyEpoch, order_id)
         if row is None:
             db.add(ReserveKeyEpoch(order_id=order_id, epoch=1))
+            new_epoch = 1
         else:
             row.epoch = int(row.epoch) + 1
+            new_epoch = int(row.epoch)
+        if sync_pending:
+            pending = db.get(PendingReserveRelease, order_id)
+            if pending is not None:
+                pending.epoch = new_epoch
         db.commit()
+        return new_epoch
 
 
 def _b2b_idempotency_key(idempotency_key: str, order_id: str, epoch: int = 0) -> str:
@@ -730,7 +748,7 @@ def create_order(
             if claim_retries >= 1:
                 raise _err(409, "RESERVE_FAILED", "Could not reserve stock for the order")
             claim_retries += 1
-            _bump_reserve_epoch(db, order_id)
+            _bump_reserve_epoch(db, order_id, sync_pending=True)
             _record_pending_reserve(db, order_id, reserve_items)
             try:
                 _perform_reserve(db, b2b, idempotency_key, order_id, reserve_items)
@@ -778,7 +796,8 @@ def _perform_reserve(
         items=reserve_items,
     )
     if reserve_result.get("released"):
-        _bump_reserve_epoch(db, order_id)
+        # Align pending.epoch in the same txn before the retry reserve (avoids worker leak on 503).
+        _bump_reserve_epoch(db, order_id, sync_pending=True)
         reserve_key = _b2b_idempotency_key(idempotency_key, order_id, _reserve_epoch(db, order_id))
         reserve_result = b2b.reserve(
             order_id=order_id,
@@ -863,13 +882,8 @@ def _release_reservation(db: Session, b2b: B2BClient, order_id: str, items: list
         logger.error("could not release B2B reservation for failed order %s", order_id)
         _mark_pending_reserve_due(db, order_id)
     try:
-        _bump_reserve_epoch(db, order_id)
-        # If the pending row survived (unreserve failed / uncertain), keep its epoch in sync so the
-        # worker can still free a live hold; stale older-epoch rows are ignored once an Order exists.
-        row = db.get(PendingReserveRelease, order_id)
-        if row is not None:
-            row.epoch = _reserve_epoch(db, order_id)
-            db.commit()
+        # sync_pending keeps a surviving ledger row aligned after the bump.
+        _bump_reserve_epoch(db, order_id, sync_pending=True)
     except Exception:
         logger.error("could not bump reserve epoch for order %s", order_id)
 
@@ -877,8 +891,8 @@ def _release_reservation(db: Session, b2b: B2BClient, order_id: str, items: list
 def process_pending_reserve_releases(db: Session, b2b: B2BClient) -> list[str]:
     """Claim-then-unreserve dangling holds. Claim is DELETE by order_id after due check.
 
-    Before unreserve, compare the claimed row's epoch to ``ReserveKeyEpoch`` + Order: a PAID order
-    under a newer epoch must keep its live hold (lost unreserve response must not free it).
+    Skip unreserve **only** when an Order already owns the hold. If epochs diverge but there is no
+    Order, align to current epoch and still unreserve (silent delete would leak a live B2B hold).
     """
     now = _utc_naive()
     rows = list(db.scalars(select(PendingReserveRelease)).all())
@@ -905,25 +919,26 @@ def process_pending_reserve_releases(db: Session, b2b: B2BClient) -> list[str]:
             if claimed.rowcount != 1:
                 continue
 
-            current_epoch = _reserve_epoch(db, order_id)
             order = db.get(Order, order_id)
-            if order is not None or current_epoch != claimed_epoch:
-                # Order landed and/or checkout moved to a newer reserve key — do not unreserve.
+            if order is not None:
+                # PAID (or any) order owns the live hold — drop stale pending, never unreserve.
                 continue
+
+            current_epoch = _reserve_epoch(db, order_id)
+            requeue_epoch = current_epoch if current_epoch != claimed_epoch else claimed_epoch
 
             try:
                 b2b.unreserve(order_id=order_id, items=items)
             except HTTPException:
                 existing = db.get(PendingReserveRelease, order_id)
-                if existing is not None and int(existing.epoch or 0) > claimed_epoch:
-                    # Checkout already tracks a newer epoch — do not restore a stale row.
+                if existing is not None and int(existing.epoch or 0) > requeue_epoch:
                     continue
                 if existing is None:
                     db.add(
                         PendingReserveRelease(
                             order_id=order_id,
                             items_json=json.dumps(items),
-                            epoch=claimed_epoch,
+                            epoch=requeue_epoch,
                             attempts=attempts + 1,
                             release_after=now + timedelta(seconds=_cancel_backoff_seconds(attempts + 1)),
                             created_at=now,
@@ -931,13 +946,13 @@ def process_pending_reserve_releases(db: Session, b2b: B2BClient) -> list[str]:
                     )
                 else:
                     existing.items_json = json.dumps(items)
-                    existing.epoch = claimed_epoch
+                    existing.epoch = requeue_epoch
                     existing.attempts = attempts + 1
                     existing.release_after = now + timedelta(seconds=_cancel_backoff_seconds(attempts + 1))
                 db.commit()
                 continue
             try:
-                _bump_reserve_epoch(db, order_id)
+                _bump_reserve_epoch(db, order_id, sync_pending=True)
             except Exception:
                 logger.error("could not bump reserve epoch after dangling release %s", order_id)
             released.append(order_id)
