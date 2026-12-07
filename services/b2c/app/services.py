@@ -607,26 +607,21 @@ def create_order(
                 return replay
             raise _snapshot_mismatch_error(validation, mismatches)
         # Matching snapshot confirms current B2B prices (stale unit_price_at_add no longer blocks).
-        # Known shortage with a matching snapshot goes to B2B reserve → RESERVE_FAILED, not cart 422.
-        blocking = [
-            i
-            for i in validation["issues"]
-            if i["type"] not in _PRICE_ISSUE_TYPES | _SHORTAGE_ISSUE_TYPES
-        ]
-        if blocking or any(not _moderated_live(enrichment.get(i.sku_id)) for i in cart_items):
-            replay = _replay_if_created(db, idempotency_key, buyer_id, req_hash)
-            if replay is not None:
-                return replay
-            raise HTTPException(
-                status_code=422,
-                detail={**validation, "issues": blocking or validation["issues"]},
-            )
+        skip_issue_types = _PRICE_ISSUE_TYPES | _SHORTAGE_ISSUE_TYPES
     else:
-        if not validation["is_valid"] or any(not _live_sellable(enrichment.get(i.sku_id)) for i in cart_items):
-            replay = _replay_if_created(db, idempotency_key, buyer_id, req_hash)
-            if replay is not None:
-                return replay
-            raise HTTPException(status_code=422, detail=validation)
+        # Shortage response must not depend on snapshot presence: still go to B2B reserve → RESERVE_FAILED.
+        # Price changes without a confirming snapshot remain cart 422.
+        skip_issue_types = _SHORTAGE_ISSUE_TYPES
+
+    blocking = [i for i in validation["issues"] if i["type"] not in skip_issue_types]
+    if blocking or any(not _moderated_live(enrichment.get(i.sku_id)) for i in cart_items):
+        replay = _replay_if_created(db, idempotency_key, buyer_id, req_hash)
+        if replay is not None:
+            return replay
+        raise HTTPException(
+            status_code=422,
+            detail={**validation, "issues": blocking or validation["issues"]},
+        )
 
     order_id = _order_id_for(buyer_id, idempotency_key)
     # B2B-only catalog variants must be mirrored before order rows are written.
