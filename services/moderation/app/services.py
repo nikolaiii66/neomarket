@@ -76,11 +76,11 @@ def _require_card(card: ModerationCard | None, *, via_ticket: bool = False) -> M
 def _assert_decision_preconditions(
     card: ModerationCard, moderator_id: str, *, approve: bool = False, via_ticket: bool = False
 ) -> None:
-    """Status codes: a card of another moderator is 403; a card in the wrong state is 409.
+    """Status codes: ticket-route foreign/wrong-state → 409; product-route foreign → 403.
 
-    Approving a HARD_BLOCKED card is a state conflict (409, code HARD_BLOCKED) on both approve routes;
-    block/decline keep the 403 that US-MOD-05 defines for any modification of a hard-blocked product.
-    Ticket vs product routes use distinct OpenAPI codes (TICKET_* / PRODUCT_*).
+    Protocols ``neomarket-moderation.yaml:344–348`` / ``:373–374``: ticket approve/block refusal is
+    only 409 («Неверный статус или чужой тикет»). Product approve keeps 403 for foreign
+    (``moderation-flows.md:550–605``). HARD_BLOCKED approve → 409; block/decline of hard → 403 (MOD-05).
     """
     codes = _decision_codes(via_ticket=via_ticket)
     if card.status == ModerationCard.Status.HARD_BLOCKED:
@@ -88,8 +88,12 @@ def _assert_decision_preconditions(
     if card.status != ModerationCard.Status.IN_REVIEW:
         raise _http_error(409, codes["wrong_status"], "Product is not in review status")
     if card.assigned_moderator_id != moderator_id:
-        raise _http_error(403, codes["not_assigned"], "This moderation card is not assigned to you")
-
+        # Ticket OpenAPI: foreign ticket is 409; product route: 403 Not assigned.
+        raise _http_error(
+            409 if via_ticket else 403,
+            codes["not_assigned"],
+            "This moderation card is not assigned to you",
+        )
 
 def _claim_decision(
     db: Session,

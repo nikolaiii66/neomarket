@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import select
 
 from app.config import settings
-from app.models import ModerationCard, OutgoingModerationEvent
+from app.models import BlockingReason, ModerationCard, OutgoingModerationEvent
 from tests.helpers import make_card, moderator_headers
 
 
@@ -247,20 +247,21 @@ def test_failed_block_delivery_keeps_ticket_in_review(client, db_session, b2b_re
 
 @pytest.mark.parametrize("route", ["product", "ticket"])
 @pytest.mark.parametrize(
-    ("status", "own_card", "expected_status", "product_code", "ticket_code"),
+    ("status", "own_card", "product_status", "ticket_status", "product_code", "ticket_code"),
     [
-        (ModerationCard.Status.IN_REVIEW, False, 403, "PRODUCT_NOT_ASSIGNED", "TICKET_NOT_ASSIGNED"),
-        (ModerationCard.Status.HARD_BLOCKED, True, 409, "HARD_BLOCKED", "HARD_BLOCKED"),
-        (ModerationCard.Status.HARD_BLOCKED, False, 409, "HARD_BLOCKED", "HARD_BLOCKED"),
-        (ModerationCard.Status.PENDING, True, 409, "PRODUCT_WRONG_STATUS", "TICKET_WRONG_STATUS"),
-        (ModerationCard.Status.MODERATED, True, 409, "PRODUCT_WRONG_STATUS", "TICKET_WRONG_STATUS"),
+        # Ticket foreign → 409 (protocols neomarket-moderation.yaml:344–348); product foreign → 403.
+        (ModerationCard.Status.IN_REVIEW, False, 403, 409, "PRODUCT_NOT_ASSIGNED", "TICKET_NOT_ASSIGNED"),
+        (ModerationCard.Status.HARD_BLOCKED, True, 409, 409, "HARD_BLOCKED", "HARD_BLOCKED"),
+        (ModerationCard.Status.HARD_BLOCKED, False, 409, 409, "HARD_BLOCKED", "HARD_BLOCKED"),
+        (ModerationCard.Status.PENDING, True, 409, 409, "PRODUCT_WRONG_STATUS", "TICKET_WRONG_STATUS"),
+        (ModerationCard.Status.MODERATED, True, 409, 409, "PRODUCT_WRONG_STATUS", "TICKET_WRONG_STATUS"),
     ],
     ids=["foreign-moderator", "hard-blocked", "hard-blocked-foreign", "pending", "already-moderated"],
 )
 def test_approve_status_codes_per_openapi_ticket_vs_product_route(
-    client, db_session, route, status, own_card, expected_status, product_code, ticket_code
+    client, db_session, route, status, own_card, product_status, ticket_status, product_code, ticket_code
 ) -> None:
-    """OpenAPI Error.example is TICKET_WRONG_STATUS on tickets; product route uses PRODUCT_* codes."""
+    """OpenAPI: ticket approve refusal is 409; product route keeps 403 for foreign assignment."""
     owner = str(uuid.uuid4())
     card = make_card(db_session, moderator_id=owner, status=status)
     caller = owner if own_card else str(uuid.uuid4())
@@ -268,9 +269,9 @@ def test_approve_status_codes_per_openapi_ticket_vs_product_route(
 
     response = client.post(path, json={}, headers=moderator_headers(caller))
 
+    expected_status = ticket_status if route == "ticket" else product_status
     assert response.status_code == expected_status
     assert response.json()["code"] == (ticket_code if route == "ticket" else product_code)
-
 
 def test_verified_jwt_is_the_only_identity_when_insecure_auth_is_off(client, db_session, monkeypatch) -> None:
     from app.auth import create_access_token
@@ -290,34 +291,98 @@ def test_verified_jwt_is_the_only_identity_when_insecure_auth_is_off(client, db_
 def test_concurrent_seller_edit_and_approve_on_sqlite_does_not_publish_edited_card(
     concurrent_env, monkeypatch
 ) -> None:
-    """On file-backed SQLite: B2B refuses stale approve while seller edit is pending — card stays unreviewed."""
+    """Parallel EDITED ingest + approve on file SQLite: never MODERATED with unseen json_after."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from tests.helpers import service_headers
+
     client, Session, recipient = concurrent_env
     moderator_id = str(uuid.uuid4())
+    edited_title = "Seller changed while approve raced"
     with Session() as db:
-        card = make_card(db, moderator_id=moderator_id, status=ModerationCard.Status.IN_REVIEW)
+        card = make_card(
+            db,
+            moderator_id=moderator_id,
+            status=ModerationCard.Status.IN_REVIEW,
+            json_after={"title": "Reviewed snapshot", "skus": [{"id": str(uuid.uuid4())}]},
+        )
         card_id = card.id
+        product_id = card.product_id
 
-    recipient.status_code = 409
-    recipient.response_json = {
-        "code": "product_edited_pending",
-        "message": "Seller edit is pending delivery to moderation; approve would publish an unreviewed card",
-    }
     monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
+    barrier = Barrier(2)
 
-    response = client.post(
-        f"/api/v1/tickets/{card_id}/approve",
-        json={},
-        headers=moderator_headers(moderator_id),
-    )
-    assert response.status_code == 409
-    assert response.json()["code"] == "PRODUCT_CHANGED"
+    def approve():
+        barrier.wait()
+        return client.post(
+            f"/api/v1/tickets/{card_id}/approve",
+            json={},
+            headers=moderator_headers(moderator_id),
+        )
+
+    def edited_event():
+        barrier.wait()
+        return client.post(
+            "/api/v1/events/product",
+            headers=service_headers(settings.service_key),
+            json={
+                "event_type": "PRODUCT_EDITED",
+                "idempotency_key": str(uuid.uuid4()),
+                "occurred_at": "2026-01-01T00:00:00Z",
+                "payload": {
+                    "product_id": product_id,
+                    "json_after": {"title": edited_title, "skus": [{"id": str(uuid.uuid4())}]},
+                },
+            },
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        approve_r = pool.submit(approve)
+        edit_r = pool.submit(edited_event)
+        approve_resp, edit_resp = approve_r.result(), edit_r.result()
+
+    assert edit_resp.status_code in {200, 202}, edit_resp.text
+    # B2B must not be told MODERATED for the post-edit payload the moderator never reviewed.
+    moderated_payloads = [
+        c["json"]
+        for c in recipient.calls
+        if (c.get("json") or {}).get("event_type") == "MODERATED"
+    ]
+    for payload in moderated_payloads:
+        # Outgoing MODERATED carries the snapshot from the card at send time; reject edited title.
+        assert edited_title not in json.dumps(payload)
+
     with Session() as db:
         final = db.get(ModerationCard, card_id)
-        assert final.status == ModerationCard.Status.IN_REVIEW
-        delivered = db.scalars(
-            select(OutgoingModerationEvent).where(
-                OutgoingModerationEvent.card_id == card_id,
-                OutgoingModerationEvent.delivered.is_(True),
-            )
-        ).all()
-        assert delivered == []
+        assert final is not None
+        # Must not end as MODERATED while carrying the unseen edit.
+        if final.status == ModerationCard.Status.MODERATED:
+            assert (final.json_after or {}).get("title") != edited_title
+        else:
+            # Edit won / approve rolled back: card awaits (re)review; no delivered MODERATED for edit.
+            delivered = db.scalars(
+                select(OutgoingModerationEvent).where(
+                    OutgoingModerationEvent.card_id == card_id,
+                    OutgoingModerationEvent.delivered.is_(True),
+                    OutgoingModerationEvent.event_type == "MODERATED",
+                )
+            ).all()
+            for row in delivered:
+                assert edited_title not in (row.payload_text or "")
+        assert approve_resp.status_code in {200, 409}
+
+
+def test_ticket_block_foreign_returns_409(client, db_session) -> None:
+    """protocols neomarket-moderation.yaml:373–374 — ticket block foreign → 409."""
+    owner = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=owner)
+    reason = db_session.scalars(select(BlockingReason)).first()
+    assert reason is not None
+    response = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        json={"blocking_reason_ids": [reason.id], "field_reports": []},
+        headers=moderator_headers(str(uuid.uuid4())),
+    )
+    assert response.status_code == 409
+    assert response.json()["code"] == "TICKET_NOT_ASSIGNED"
