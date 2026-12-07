@@ -515,7 +515,13 @@ def b2b_client(b2b_catalog):
 
 
 @pytest.fixture()
-def client(db_session, b2b_client):
+def client(db_session, b2b_client, monkeypatch):
+    from app.cancel_worker import stop_cancel_worker
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "cancel_worker_enabled", False)
+    stop_cancel_worker()
+
     def _override():
         try:
             yield db_session
@@ -526,6 +532,7 @@ def client(db_session, b2b_client):
     with TestClient(app) as c:
         yield c
     app.dependency_overrides.clear()
+    stop_cancel_worker()
 
 
 @pytest.fixture()

@@ -479,10 +479,13 @@ def test_startup_upgrades_existing_db_with_orders_missing_new_columns():
     engine = create_engine("sqlite+pysqlite:///:memory:", poolclass=StaticPool, connect_args={"check_same_thread": False})
     Base.metadata.create_all(bind=engine)
     new_columns = ["product_title", "sku_name", "sku_code", "image_url"]
+    order_cancel_columns = ["cancel_attempts", "cancel_next_retry_at"]
     with engine.begin() as conn:
         for name in new_columns:
             conn.execute(text(f"ALTER TABLE order_items DROP COLUMN {name}"))
         conn.execute(text("ALTER TABLE orders DROP COLUMN idempotency_request_hash"))
+        for name in order_cancel_columns:
+            conn.execute(text(f"ALTER TABLE orders DROP COLUMN {name}"))
         conn.execute(text("ALTER TABLE buyers DROP COLUMN password_hash"))
         conn.execute(text("INSERT INTO buyers (id, email, first_name, created_at) VALUES ('b1', 'old@example.com', 'Old', '2026-01-01 00:00:00')"))
         conn.execute(
@@ -504,6 +507,7 @@ def test_startup_upgrades_existing_db_with_orders_missing_new_columns():
     added = ensure_columns(engine)
     assert {f"order_items.{n}" for n in new_columns} <= set(added)
     assert "orders.idempotency_request_hash" in added and "buyers.password_hash" in added
+    assert "orders.cancel_attempts" in added and "orders.cancel_next_retry_at" in added
     assert ensure_columns(engine) == []  # idempotent
 
     with sessionmaker(bind=engine)() as session:

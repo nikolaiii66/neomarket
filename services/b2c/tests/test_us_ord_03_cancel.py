@@ -361,3 +361,35 @@ def test_async_unreserve_retry_completes_without_buyer_request(
     assert (sku.active_quantity, sku.reserved_quantity) == (before, 0)
     # Still no successful buyer retry path — only the original failing cancel + worker unreserve.
     assert len(b2b_catalog.unreserve_calls) == 2
+
+
+def test_pending_cancel_batch_continues_after_one_failure(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, b2b_catalog
+):
+    """One CANCEL_PENDING failure must not stop the rest of process_pending_cancel_retries."""
+    from fastapi import HTTPException
+
+    from app.services import process_pending_cancel_retries
+
+    sku = seeded_catalog["skus"][0]
+    first = _checkout(client, auth_headers, buyer_id, address, payment_method, sku, db_session, quantity=1)
+    second = _checkout(client, auth_headers, buyer_id, address, payment_method, sku, db_session, quantity=1)
+
+    b2b_catalog.fail_unreserve = True
+    assert client.post(f"/api/v1/orders/{first}/cancel", headers=auth_headers).json()["status"] == "CANCEL_PENDING"
+    assert client.post(f"/api/v1/orders/{second}/cancel", headers=auth_headers).json()["status"] == "CANCEL_PENDING"
+
+    b2b_catalog.fail_unreserve = False
+    original = b2b_catalog.unreserve
+
+    def wrapped(*, order_id, items):
+        if order_id == first:
+            raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "still down"})
+        return original(order_id=order_id, items=items)
+
+    b2b_catalog.unreserve = wrapped  # type: ignore[method-assign]
+    cancelled = process_pending_cancel_retries(db_session, b2b_catalog)
+    assert second in cancelled
+    assert first not in cancelled
+    assert client.get(f"/api/v1/orders/{second}", headers=auth_headers).json()["status"] == "CANCELLED"
+    assert client.get(f"/api/v1/orders/{first}", headers=auth_headers).json()["status"] == "CANCEL_PENDING"

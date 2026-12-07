@@ -243,6 +243,8 @@ class Order(Base):
     payment_method_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("payment_methods.id"), nullable=True)
     comment: Mapped[str | None] = mapped_column(Text, nullable=True)
     cancel_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cancel_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    cancel_next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     idempotency_key: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True)
     idempotency_request_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
     status_history_json: Mapped[str] = mapped_column(Text, default="[]")
