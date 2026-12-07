@@ -18,6 +18,7 @@ def _publish(
     title="Phone",
     description="Desc",
     price=1000,
+    discount=10,
     stock=3,
     characteristics=None,
     sku_characteristics=None,
@@ -41,7 +42,7 @@ def _publish(
             "product_id": product["id"],
             "name": f"{title}-sku",
             "price": price,
-            "discount": 10,
+            "discount": discount,
             "article": f"ART-{title}",
             "cost_price": 1,
             "stock_quantity": stock,
@@ -421,3 +422,29 @@ def test_catalog_cyrillic_filter_names_stay_distinct(
     assert ids("filters[Бренд]=Apple") == {first["id"]}
     assert ids("filters[Оттенок]=Apple") == {second["id"]}
     assert ids("filters[Бренд]=Apple&filters[Оттенок]=Apple") == set()
+
+
+def test_catalog_filters_and_sorts_by_current_price_after_discount(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """List/filter/sort use max(price−discount,0), not list price (arbiter + b2b-flows.md:196)."""
+    discounted = _publish(
+        client, auth_headers, moderation_headers, category_id,
+        title="SalePhone", price=10000, discount=4000,
+    )[0]["id"]
+    full = _publish(
+        client, auth_headers, moderation_headers, category_id,
+        title="FullPhone", price=8000, discount=0,
+    )[0]["id"]
+
+    page = client.get(CATALOG, headers=b2c_headers, params={"max_price": 7000})
+    assert page.status_code == 200
+    ids = set(_ids(page))
+    assert discounted in ids
+    assert full not in ids
+
+    shorts = {i["id"]: i["min_price"] for i in page.json()["items"]}
+    assert shorts[discounted] == 6000
+
+    ordered = _ids(client.get(CATALOG, headers=b2c_headers, params={"sort": "price_asc"}))
+    assert ordered.index(discounted) < ordered.index(full)

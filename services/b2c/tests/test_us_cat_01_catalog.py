@@ -637,3 +637,25 @@ def test_forwarded_cyrillic_attribute_filters_stay_distinct(client, db_session, 
     # Exact forwarded query keys preserved for B2B
     assert any(k == "filters[Бренд]" for k, _ in b2b_catalog.list_calls[-2])
     assert any(k == "filters[Оттенок]" for k, _ in b2b_catalog.list_calls[-1])
+
+
+def test_catalog_price_filter_uses_current_price_after_discount(
+    client, seeded_catalog, b2b_catalog, db_session
+):
+    """B2C list max_price must match card current price (max(price−discount,0))."""
+    product = seeded_catalog["products"][0]
+    sku = seeded_catalog["skus"][0]
+    # List price 10000 / discount 4000 → current 6000; must match max_price=7000.
+    b2b_catalog.prices[sku.id] = 10000
+    # FakeB2B discount comes from old_price − price on local SKU.
+    sku.price = 10000
+    sku.old_price = 14000  # discount 4000 in FakeB2B._card
+    db_session.commit()
+
+    hit = client.get("/api/v1/catalog/products", params={"max_price": 7000})
+    assert hit.status_code == 200
+    ids = {i["id"] for i in hit.json()["items"]}
+    assert product.id in ids
+
+    miss = client.get("/api/v1/catalog/products", params={"max_price": 5000})
+    assert product.id not in {i["id"] for i in miss.json()["items"]}

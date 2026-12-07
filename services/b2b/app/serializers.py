@@ -124,8 +124,18 @@ def serialize_service_product(product: Product) -> ProductServiceOut:
     )
 
 
+def _sku_current_price(sku: SKU) -> int:
+    """Buyer-facing price: max(list price − absolute discount, 0) (canon b2b-flows.md:190–196)."""
+    return max(int(sku.price) - max(int(sku.discount or 0), 0), 0)
+
+
 def catalog_min_price(product: Product) -> int | None:
-    prices = [s.price for s in product.skus if not s.deleted and s.stock_quantity - s.reserved_quantity > 0]
+    """Min current price among in-stock SKUs — used for list min_price, filters, and price_* sorts."""
+    prices = [
+        _sku_current_price(s)
+        for s in product.skus
+        if not s.deleted and s.stock_quantity - s.reserved_quantity > 0
+    ]
     return min(prices) if prices else None
 
 
