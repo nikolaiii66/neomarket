@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 ProductStatus = Literal["CREATED", "ON_MODERATION", "MODERATED", "BLOCKED", "HARD_BLOCKED"]
@@ -91,6 +91,13 @@ class FieldReportIn(BaseModel):
     sku_id: UUID | None = None
     reason_id: UUID | None = None
 
+    @field_validator("comment", mode="before")
+    @classmethod
+    def _comment_must_be_str(cls, value):
+        if not isinstance(value, str):
+            raise ValueError("comment must be a string")
+        return value
+
 
 class FieldReportOut(BaseModel):
     field_name: str
@@ -159,6 +166,21 @@ class ModerationEventRequest(BaseModel):
     moderator_comment: str | None = None
     moderator_id: UUID | None = None
     field_reports: list[FieldReportIn] | None = None
+
+    @field_validator("hard_block", mode="before")
+    @classmethod
+    def _hard_block_must_be_bool(cls, value):
+        # No silent coercion from 1/"true"/null — wrong types → 400 VALIDATION_ERROR.
+        if isinstance(value, bool):
+            return value
+        raise ValueError("hard_block must be a boolean")
+
+    @field_validator("moderator_comment", mode="before")
+    @classmethod
+    def _moderator_comment_str_or_none(cls, value):
+        if value is None or isinstance(value, str):
+            return value
+        raise ValueError("moderator_comment must be a string or null")
 
 
 class ProductPublicShortOut(BaseModel):

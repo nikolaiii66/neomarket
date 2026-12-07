@@ -148,12 +148,28 @@ def create_sku(db: Session, seller_id: str, payload: SKUCreate) -> tuple[SKU, Pr
         event_type = "PRODUCT_EDITED"
 
     if event_type:
-        product.status = "ON_MODERATION"
-        product.blocking_reason_id = None
-        product.moderator_comment = None
+        # CAS: a concurrent HARD_BLOCKED must not be cleared by seller SKU add.
+        applied = db.execute(
+            update(Product)
+            .where(Product.id == product.id, Product.status != "HARD_BLOCKED")
+            .values(status="ON_MODERATION", blocking_reason_id=None, moderator_comment=None)
+            .execution_options(synchronize_session=False)
+        )
+        if applied.rowcount != 1:
+            db.rollback()
+            raise _err(403, "hard_blocked", "Product is hard-blocked")
         product.field_reports.clear()
         db.flush()
+        db.refresh(product)
         enqueue_moderation_event(db, event_type, product, json_before=json_before)
+    else:
+        # Still refuse if hard-blocked raced in while we attached a SKU without status change.
+        still_ok = db.scalar(
+            select(Product.id).where(Product.id == product.id, Product.status != "HARD_BLOCKED")
+        )
+        if still_ok is None:
+            db.rollback()
+            raise _err(403, "hard_blocked", "Product is hard-blocked")
     db.commit()
     if event_type:
         safe_dispatch_pending_moderation_events(db)
@@ -198,17 +214,33 @@ def update_product_for_seller(
     # the seller changes its content; CREATED products have no moderation ticket yet.
     in_moderation_flow = product.status in {"ON_MODERATION", "MODERATED", "BLOCKED"}
     json_before = moderation_snapshot(product) if changed and in_moderation_flow else None
-    if title is not None:
-        product.title = title
-    if description is not None:
-        product.description = description
     emit = changed and in_moderation_flow
+    values: dict = {}
+    if title is not None:
+        values["title"] = title
+    if description is not None:
+        values["description"] = description
     if emit:
-        product.status = "ON_MODERATION"
-        product.blocking_reason_id = None
-        product.moderator_comment = None
+        values.update(
+            status="ON_MODERATION",
+            blocking_reason_id=None,
+            moderator_comment=None,
+        )
+    if values:
+        # CAS: concurrent HARD_BLOCKED must win — do not clear status / rewrite card fields.
+        applied = db.execute(
+            update(Product)
+            .where(Product.id == product.id, Product.status != "HARD_BLOCKED")
+            .values(**values)
+            .execution_options(synchronize_session=False)
+        )
+        if applied.rowcount != 1:
+            db.rollback()
+            raise _err(403, "hard_blocked", "Product is hard-blocked")
+    if emit:
         product.field_reports.clear()
         db.flush()
+        db.refresh(product)
         enqueue_moderation_event(db, "PRODUCT_EDITED", product, json_before=json_before)
     db.commit()
     if emit:
