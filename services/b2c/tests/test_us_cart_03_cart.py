@@ -292,7 +292,7 @@ def test_http_catalog_client_calls_b2b_batch_endpoint(
 
     def fake_post(url, json=None, headers=None, timeout=None):
         sent.append({"url": url, "json": json, "headers": headers})
-        return httpx.Response(200, json=b2b_catalog.batch_products(json["product_ids"]))
+        return httpx.Response(200, json=b2b_catalog.cart_batch_products(json["product_ids"]))
 
     monkeypatch.setattr(httpx, "post", fake_post)
     monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
@@ -303,7 +303,7 @@ def test_http_catalog_client_calls_b2b_batch_endpoint(
     assert response.status_code == 200
     assert response.json()["items"][0]["is_available"] is True
     assert len(sent) == 1
-    assert sent[0]["url"] == "http://b2b.test/api/v1/public/products/batch"
+    assert sent[0]["url"] == "http://b2b.test/api/v1/public/products/cart-batch"
     assert sent[0]["json"] == {"product_ids": [cart_with_item["product"].id]}
     assert sent[0]["headers"] == {"X-Service-Key": "svc-key"}
 
@@ -317,7 +317,7 @@ def test_http_catalog_client_maps_b2b_failure_to_503(failure, monkeypatch):
 
     monkeypatch.setattr(httpx, "post", fake_post)
     with pytest.raises(Exception) as excinfo:
-        HttpB2BCatalogApi().batch_products([str(uuid.uuid4())])
+        HttpB2BCatalogApi().cart_batch_products([str(uuid.uuid4())])
     assert excinfo.value.status_code == 503
     assert excinfo.value.detail["code"] == "B2B_UNAVAILABLE"
 

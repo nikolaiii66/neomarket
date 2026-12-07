@@ -4,7 +4,8 @@
 
 - `GET /api/v1/public/products` + `X-Service-Key` → страница `{items, total_count, limit, offset}`; `items` — `ProductPublicShortResponse` (`id, title, slug, status, category_id, min_price, cover_image, created_at`). Только `MODERATED`, `deleted=false`, есть доступный остаток
 - фильтры и сортировка применяются **до** пагинации, `total_count` — число совпадений: `category_id` (с подкатегориями), `search` (≥3 символов, по title/description), `min_price`/`max_price` (по минимальной цене доступных SKU), `seller_id`, `filters[<name>]=v` (deepObject; значения одного ключа — OR, разные ключи — AND; по характеристикам товара и SKU, имя в snake_case); `sort`: `created_desc` (по умолчанию), `price_asc`, `price_desc`, `popular` (по суммарному reserved_quantity — прокси популярности)
-- `POST /api/v1/public/products/batch` (`product_ids` обязателен, ≤100) и `GET /public/products/{id}` → `ProductPublicResponse` (`seller_id, status, created_at, updated_at`; SKU: `name, discount, active_quantity, article`; у характеристик товара и SKU `id`). Видимый subset в порядке запроса, без дублей и без 404 на скрытые
+- `POST /api/v1/public/products/batch` (`product_ids` обязателен, ≤100) и `GET /public/products/{id}` → `ProductPublicResponse` (`seller_id, status, created_at, updated_at`; SKU: `name, discount, active_quantity, article`; у характеристик товара и SKU `id`). Batch — только publishable (как GET catalog): без ON_MODERATION / BLOCKED / OOS; порядок запроса, без дублей и без 404 на скрытые
+- `POST /api/v1/public/products/cart-batch` — отдельный cart enrichment: non-deleted cards включая blocked / on-moderation / zero-stock (B2C labels reasons)
 - расширение вне канона: `?ids=` сужает каталог до списка id
 - ответ без `cost_price` и `reserved_quantity`
 - без ключа → `401`

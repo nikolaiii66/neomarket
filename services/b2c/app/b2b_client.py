@@ -15,7 +15,10 @@ from app.models import Category, Product, ProductImage, SKU, SKUImage
 
 class B2BCatalogApi(Protocol):
     def batch_products(self, product_ids: list[str]) -> list[dict[str, Any]]:
-        """Returns ProductPublicResponse cards for cart enrichment (non-deleted; may be blocked/zero-stock)."""
+        """Catalog batch: publishable cards only (MODERATED + in-stock), same visibility as GET catalog."""
+
+    def cart_batch_products(self, product_ids: list[str]) -> list[dict[str, Any]]:
+        """Cart enrichment batch: non-deleted cards (blocked / on-moderation / zero-stock included)."""
 
     def list_products(self, params: list[tuple[str, str]]) -> dict[str, Any]:
         """GET /api/v1/public/products: {items, total_count, limit, offset} over visible products.
@@ -44,15 +47,15 @@ class B2BCatalogApi(Protocol):
 
 
 class HttpB2BCatalogApi:
-    """POST {B2B_BASE_URL}/api/v1/public/products/batch with the B2C service key."""
+    """HTTP adapter for B2B public catalog + cart enrichment endpoints."""
 
-    def batch_products(self, product_ids: list[str]) -> list[dict[str, Any]]:
+    def _post_product_ids(self, path: str, product_ids: list[str]) -> list[dict[str, Any]]:
         cards: list[dict[str, Any]] = []
         for start in range(0, len(product_ids), MAX_BATCH):
             chunk = product_ids[start : start + MAX_BATCH]
             try:
                 response = httpx.post(
-                    settings.b2b_base_url.rstrip("/") + "/api/v1/public/products/batch",
+                    settings.b2b_base_url.rstrip("/") + path,
                     json={"product_ids": chunk},
                     headers={"X-Service-Key": settings.b2b_service_key},
                     timeout=settings.b2b_timeout_seconds,
@@ -64,6 +67,11 @@ class HttpB2BCatalogApi:
             cards.extend(response.json())
         return cards
 
+    def batch_products(self, product_ids: list[str]) -> list[dict[str, Any]]:
+        return self._post_product_ids("/api/v1/public/products/batch", product_ids)
+
+    def cart_batch_products(self, product_ids: list[str]) -> list[dict[str, Any]]:
+        return self._post_product_ids("/api/v1/public/products/cart-batch", product_ids)
 
     def list_products(self, params: list[tuple[str, str]]) -> dict[str, Any]:
         try:
@@ -317,7 +325,7 @@ class B2BClient:
         if product is None:
             category_id = None
             # Prefer category from a fresh B2B card when creating the mirror.
-            cards = self.catalog().batch_products([product_id])
+            cards = self.catalog().cart_batch_products([product_id])
             if cards:
                 category_id = str(cards[0].get("category_id") or "")
                 if category_id and db.get(Category, category_id) is None:
@@ -369,9 +377,9 @@ class B2BClient:
     def enrich_skus(self, db: Session, sku_ids: list[str]) -> dict[str, dict[str, Any]]:
         """Live view of SKUs for the cart: price, stock and status come from B2B at call time.
 
-        Local B2C rows are only an identity cache. Batch returns non-deleted cards (including blocked /
-        on-moderation / zero-stock) so unavailability reasons stay accurate. SKUs unknown locally are
-        resolved via GET /public/skus/{id}.
+        Local B2C rows are only an identity cache. Cart-batch returns non-deleted cards (including
+        blocked / on-moderation / zero-stock) so unavailability reasons stay accurate. Catalog batch
+        stays publishable-only. SKUs unknown locally are resolved via GET /public/skus/{id}.
         """
         self.raise_if_unavailable()
         unique_ids = list(dict.fromkeys(sku_ids))
@@ -398,7 +406,11 @@ class B2BClient:
                 remote_sku[sku_id] = remote
                 product_ids.append(str(remote["product_id"]))
 
-        cards = {c["id"]: c for c in self.catalog().batch_products(list(dict.fromkeys(product_ids)))} if product_ids else {}
+        cards = (
+            {c["id"]: c for c in self.catalog().cart_batch_products(list(dict.fromkeys(product_ids)))}
+            if product_ids
+            else {}
+        )
 
         result: dict[str, dict[str, Any]] = {}
         for sku_id in unique_ids:

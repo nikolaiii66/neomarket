@@ -172,6 +172,17 @@ def public_products_batch(
     return [serialize_service_product(p) for p in products]
 
 
+@router.post("/api/v1/public/products/cart-batch", response_model=list[ProductServiceOut])
+def public_products_cart_batch(
+    payload: PublicProductsBatchRequest,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[str, Depends(service_any)],
+):
+    """Cart-only enrichment: includes blocked / on-moderation / zero-stock (not catalog-visible)."""
+    products = services.batch_cart_products(db, [str(x) for x in payload.product_ids])
+    return [serialize_service_product(p) for p in products]
+
+
 @router.get("/api/v1/public/skus/{sku_id}", response_model=SKUPublicOut)
 def public_sku(
     sku_id: UUID,

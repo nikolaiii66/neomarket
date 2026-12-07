@@ -350,16 +350,10 @@ def get_public_product(db: Session, product_id: str) -> Product:
     return product
 
 
-def batch_public_products(db: Session, product_ids: list[str]) -> list[Product]:
-    """Cart/batch lookup: non-deleted products in request order (duplicates collapsed).
-
-    Unlike the storefront list, blocked / on-moderation / zero-stock cards are returned so B2C can
-    label unavailability as PRODUCT_BLOCKED / PRODUCT_ON_MODERATION / OUT_OF_STOCK instead of treating
-    every disappearance as zero stock. Fully deleted and unknown ids are omitted (no 404).
-    """
+def _load_products_by_ids(db: Session, product_ids: list[str]) -> dict[str, Product]:
     unique_ids = list(dict.fromkeys(product_ids))
     if not unique_ids:
-        return []
+        return {}
     stmt = (
         select(Product)
         .where(Product.id.in_(unique_ids), Product.deleted.is_(False))
@@ -370,7 +364,26 @@ def batch_public_products(db: Session, product_ids: list[str]) -> list[Product]:
             selectinload(Product.skus).selectinload(SKU.characteristics),
         )
     )
-    by_id = {p.id: p for p in db.scalars(stmt).all()}
+    return {p.id: p for p in db.scalars(stmt).all()}
+
+
+def batch_public_products(db: Session, product_ids: list[str]) -> list[Product]:
+    """Catalog batch: same visibility as GET catalog (MODERATED + in-stock). Reference like-Ocean batch.
+
+    ON_MODERATION / BLOCKED / OOS are omitted. Cart enrichment uses ``batch_cart_products`` instead.
+    """
+    unique_ids = list(dict.fromkeys(product_ids))
+    by_id = _load_products_by_ids(db, unique_ids)
+    return [by_id[i] for i in unique_ids if i in by_id and is_visible_for_b2c(by_id[i])]
+
+
+def batch_cart_products(db: Session, product_ids: list[str]) -> list[Product]:
+    """Cart enrichment batch: non-deleted products in request order (incl. blocked / OOS / on-moderation).
+
+    Separate from catalog batch so B2C can label PRODUCT_BLOCKED / OUT_OF_STOCK accurately.
+    """
+    unique_ids = list(dict.fromkeys(product_ids))
+    by_id = _load_products_by_ids(db, unique_ids)
     return [by_id[i] for i in unique_ids if i in by_id]
 
 
@@ -799,6 +812,7 @@ __all__ = [
     "list_public_products",
     "get_public_product",
     "batch_public_products",
+    "batch_cart_products",
     "get_public_sku",
     "reserve",
     "unreserve",

@@ -6,6 +6,7 @@ from tests.helpers import create_product, create_sku, moderate_product
 
 CATALOG = "/api/v1/public/products"
 BATCH = "/api/v1/public/products/batch"
+CART_BATCH = "/api/v1/public/products/cart-batch"
 
 
 def _publish(
@@ -139,9 +140,17 @@ def test_catalog_excludes_deleted_and_zero_stock_products(
         headers=b2c_headers,
         json={"product_ids": [visible["id"], deleted["id"], empty["id"]]},
     )
-    # Batch is for cart enrichment: zero-stock stays (so B2C can say OUT_OF_STOCK); deleted is omitted.
-    assert [p["id"] for p in batch.json()] == [visible["id"], empty["id"]]
-    assert next(p for p in batch.json() if p["id"] == empty["id"])["skus"][0]["active_quantity"] == 0
+    # Catalog batch is publishable-only (same as GET catalog): OOS and deleted omitted.
+    assert [p["id"] for p in batch.json()] == [visible["id"]]
+
+    cart_batch = client.post(
+        CART_BATCH,
+        headers=b2c_headers,
+        json={"product_ids": [visible["id"], deleted["id"], empty["id"]]},
+    )
+    # Cart enrichment keeps zero-stock so B2C can label OUT_OF_STOCK; deleted is omitted.
+    assert [p["id"] for p in cart_batch.json()] == [visible["id"], empty["id"]]
+    assert next(p for p in cart_batch.json() if p["id"] == empty["id"])["skus"][0]["active_quantity"] == 0
 
 
 def test_public_product_direct_link_allows_zero_stock(
@@ -316,9 +325,8 @@ def test_batch_ids_returns_visible_subset(
     )
     assert response.status_code == 200
     cards = response.json()
-    # Cart batch returns non-deleted cards (incl. ON_MODERATION) so status is visible; unknown ids skipped.
-    assert [c["id"] for c in cards] == [second["id"], hidden["id"], first["id"]]
-    assert next(c for c in cards if c["id"] == hidden["id"])["status"] == "ON_MODERATION"
+    # Catalog batch: publishable subset in request order; ON_MODERATION / unknown omitted.
+    assert [c["id"] for c in cards] == [second["id"], first["id"]]
 
     card = next(c for c in cards if c["id"] == first["id"])
     for field in (
@@ -343,6 +351,16 @@ def test_batch_ids_returns_visible_subset(
     assert "cost_price" not in sku and "reserved_quantity" not in sku
     assert sku["characteristics"][0]["id"] == first_sku["characteristics"][0]["id"]
     UUID(sku["characteristics"][0]["id"])
+
+    cart = client.post(
+        CART_BATCH,
+        headers=b2c_headers,
+        json={"product_ids": [second["id"], hidden["id"], missing, first["id"], second["id"]]},
+    )
+    assert cart.status_code == 200
+    cart_cards = cart.json()
+    assert [c["id"] for c in cart_cards] == [second["id"], hidden["id"], first["id"]]
+    assert next(c for c in cart_cards if c["id"] == hidden["id"])["status"] == "ON_MODERATION"
 
 
 def test_batch_validates_product_ids(client, b2c_headers):
