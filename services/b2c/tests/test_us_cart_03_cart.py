@@ -583,3 +583,18 @@ def test_sku_out_of_stock_event_keeps_line_get_cart_patch_qty_409(
     from app.models import CartItem
 
     assert db_session.scalar(select(CartItem).where(CartItem.sku_id == sku.id)) is not None
+
+
+def test_cart_unit_price_uses_current_price_after_discount(
+    client, auth_headers, cart_with_item, b2b_catalog, db_session
+):
+    """Cart line unit_price/line_total follow card current price max(price−discount,0)."""
+    sku = cart_with_item["sku"]
+    b2b_catalog.prices[sku.id] = 10000
+    sku.price = 10000
+    sku.old_price = 14000  # FakeB2B discount = 4000
+    db_session.commit()
+
+    item = client.get("/api/v1/cart", headers=auth_headers).json()["items"][0]
+    assert item["unit_price"] == 6000
+    assert item["line_total"] == 6000 * item["quantity"]
