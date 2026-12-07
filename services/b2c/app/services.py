@@ -803,16 +803,26 @@ def _utc_naive(dt: datetime | None = None) -> datetime:
 
 
 def _record_pending_reserve(db: Session, order_id: str, items: list[dict]) -> None:
-    """Commit pending-reserve outbox (+ local SKU upserts) in the request session before reserve."""
+    """Commit pending-reserve outbox (+ local SKU upserts) in the request session before reserve.
+
+    Binds the row to the current ``ReserveKeyEpoch``. A worker-restored row for an *older* epoch is
+    overwritten; a row for a *newer* epoch is left alone (checkout must not absorb it).
+    """
     from app.config import settings
 
     grace = max(float(settings.pending_reserve_grace_seconds), 0.0)
     now = _utc_naive()
+    epoch = _reserve_epoch(db, order_id)
     row = db.get(PendingReserveRelease, order_id)
+    if row is not None and int(row.epoch or 0) > epoch:
+        # Worker (or another attempt) already tracks a newer epoch — do not clobber.
+        db.commit()
+        return
     if row is None:
         row = PendingReserveRelease(order_id=order_id)
         db.add(row)
     row.items_json = json.dumps(items)
+    row.epoch = epoch
     row.attempts = 0
     row.release_after = now + timedelta(seconds=grace)
     row.created_at = now
@@ -854,12 +864,22 @@ def _release_reservation(db: Session, b2b: B2BClient, order_id: str, items: list
         _mark_pending_reserve_due(db, order_id)
     try:
         _bump_reserve_epoch(db, order_id)
+        # If the pending row survived (unreserve failed / uncertain), keep its epoch in sync so the
+        # worker can still free a live hold; stale older-epoch rows are ignored once an Order exists.
+        row = db.get(PendingReserveRelease, order_id)
+        if row is not None:
+            row.epoch = _reserve_epoch(db, order_id)
+            db.commit()
     except Exception:
         logger.error("could not bump reserve epoch for order %s", order_id)
 
 
 def process_pending_reserve_releases(db: Session, b2b: B2BClient) -> list[str]:
-    """Claim-then-unreserve dangling holds. Claim is DELETE by order_id after due check (no Order TOCTOU)."""
+    """Claim-then-unreserve dangling holds. Claim is DELETE by order_id after due check.
+
+    Before unreserve, compare the claimed row's epoch to ``ReserveKeyEpoch`` + Order: a PAID order
+    under a newer epoch must keep its live hold (lost unreserve response must not free it).
+    """
     now = _utc_naive()
     rows = list(db.scalars(select(PendingReserveRelease)).all())
     released: list[str] = []
@@ -871,27 +891,49 @@ def process_pending_reserve_releases(db: Session, b2b: B2BClient) -> list[str]:
                 continue
             items = json.loads(row.items_json or "[]")
             attempts = int(row.attempts or 0)
+            claimed_epoch = int(row.epoch or 0)
             # Claim: delete only this row; synchronize_session=False avoids naive/aware ORM eval.
             claimed = db.execute(
                 delete(PendingReserveRelease)
-                .where(PendingReserveRelease.order_id == order_id)
+                .where(
+                    PendingReserveRelease.order_id == order_id,
+                    PendingReserveRelease.epoch == claimed_epoch,
+                )
                 .execution_options(synchronize_session=False)
             )
             db.commit()
             if claimed.rowcount != 1:
                 continue
+
+            current_epoch = _reserve_epoch(db, order_id)
+            order = db.get(Order, order_id)
+            if order is not None or current_epoch != claimed_epoch:
+                # Order landed and/or checkout moved to a newer reserve key — do not unreserve.
+                continue
+
             try:
                 b2b.unreserve(order_id=order_id, items=items)
             except HTTPException:
-                db.add(
-                    PendingReserveRelease(
-                        order_id=order_id,
-                        items_json=json.dumps(items),
-                        attempts=attempts + 1,
-                        release_after=now + timedelta(seconds=_cancel_backoff_seconds(attempts + 1)),
-                        created_at=now,
+                existing = db.get(PendingReserveRelease, order_id)
+                if existing is not None and int(existing.epoch or 0) > claimed_epoch:
+                    # Checkout already tracks a newer epoch — do not restore a stale row.
+                    continue
+                if existing is None:
+                    db.add(
+                        PendingReserveRelease(
+                            order_id=order_id,
+                            items_json=json.dumps(items),
+                            epoch=claimed_epoch,
+                            attempts=attempts + 1,
+                            release_after=now + timedelta(seconds=_cancel_backoff_seconds(attempts + 1)),
+                            created_at=now,
+                        )
                     )
-                )
+                else:
+                    existing.items_json = json.dumps(items)
+                    existing.epoch = claimed_epoch
+                    existing.attempts = attempts + 1
+                    existing.release_after = now + timedelta(seconds=_cancel_backoff_seconds(attempts + 1))
                 db.commit()
                 continue
             try:

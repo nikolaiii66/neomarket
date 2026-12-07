@@ -1,8 +1,10 @@
 """US-ORD-01: checkout — fixed prices, all-or-nothing reserve, idempotency."""
 
+import json
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from threading import Barrier
 
 import httpx
@@ -938,3 +940,87 @@ def test_worker_checkout_race_never_leaves_order_without_reserve(
         resp = outcomes.get("checkout")
         if resp is not None:
             assert resp.status_code != 201
+
+
+def test_worker_stale_epoch_pending_does_not_unreserve_paid_order(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, monkeypatch
+):
+    """Unreserve applied + 503, then checkout re-reserves+commits → worker must leave PAID hold alive."""
+    from fastapi import HTTPException
+
+    from app.services import _order_id_for, process_pending_reserve_releases
+
+    key = str(uuid.uuid4())
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    items = [{"sku_id": sku.id, "quantity": qty}]
+
+    # First attempt: reserve ok, order write fails, unreserve applies on B2B then 503 to client.
+    real_commit = __import__("sqlalchemy.orm", fromlist=["Session"]).Session.commit
+    blow_once = {"armed": True}
+
+    def flaky_commit(self):
+        if blow_once["armed"] and any(isinstance(obj, Order) for obj in self.new):
+            blow_once["armed"] = False
+            raise RuntimeError("order write failed")
+        return real_commit(self)
+
+    real_unreserve = b2b_catalog.unreserve
+
+    def apply_then_503(*, order_id, items):
+        real_unreserve(order_id=order_id, items=items)
+        raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "ack lost"})
+
+    monkeypatch.setattr(__import__("sqlalchemy.orm", fromlist=["Session"]).Session, "commit", flaky_commit)
+    b2b_catalog.unreserve = apply_then_503  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="order write failed"):
+        checkout(client, auth_headers, address, payment_method, key=key)
+
+    db_session.expire_all()
+    assert db_session.get(Order, order_id) is None
+    # Hold was freed by apply-then-503; epoch bumped in _release_reservation.
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == 0
+
+    # Restore healthy unreserve; checkout retries under bumped epoch and pays.
+    b2b_catalog.unreserve = real_unreserve  # type: ignore[method-assign]
+    monkeypatch.setattr(__import__("sqlalchemy.orm", fromlist=["Session"]).Session, "commit", real_commit)
+    # Ensure cart still has the line after failed checkout.
+    if db_session.get(CartItem, cart_with_item["item"].id) is None:
+        db_session.add(
+            CartItem(
+                id=cart_with_item["item"].id,
+                user_id=cart_with_item["item"].user_id,
+                sku_id=sku.id,
+                quantity=qty,
+            )
+        )
+        db_session.commit()
+
+    paid = checkout(client, auth_headers, address, payment_method, key=key)
+    assert paid.status_code == 201, paid.text
+    db_session.expire_all()
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty
+    unreserve_before = len(b2b_catalog.unreserve_calls)
+
+    # Stale worker row for the pre-bump epoch (lost-ack restore) must not free the PAID hold.
+    db_session.add(
+        PendingReserveRelease(
+            order_id=order_id,
+            items_json=json.dumps(items),
+            epoch=0,
+            attempts=1,
+            release_after=datetime.now(timezone.utc),
+            created_at=datetime.now(timezone.utc),
+        )
+    )
+    db_session.commit()
+    released = process_pending_reserve_releases(db_session, b2b_catalog)
+    assert order_id not in released
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty
+    assert len(b2b_catalog.unreserve_calls) == unreserve_before
+    assert db_session.get(PendingReserveRelease, order_id) is None
+
