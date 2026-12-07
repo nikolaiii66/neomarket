@@ -766,6 +766,22 @@ def retry_cancel_unreserve(db: Session, b2b: B2BClient, order_id: str) -> dict:
     return serialize_order(_load_order_for_cancel(db, order_id))  # type: ignore[arg-type]
 
 
+def process_pending_cancel_retries(db: Session, b2b: B2BClient) -> list[str]:
+    """Retry unreserve for all CANCEL_PENDING orders (background / internal worker).
+
+    Completes cancel when B2B recovers **without** a new buyer request.
+    """
+    pending_ids = list(
+        db.scalars(select(Order.id).where(Order.status == "CANCEL_PENDING").order_by(Order.updated_at)).all()
+    )
+    cancelled: list[str] = []
+    for order_id in pending_ids:
+        result = retry_cancel_unreserve(db, b2b, order_id)
+        if result.get("status") == "CANCELLED":
+            cancelled.append(order_id)
+    return cancelled
+
+
 def cancel_order(
     db: Session,
     b2b: B2BClient,

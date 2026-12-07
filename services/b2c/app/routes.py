@@ -224,3 +224,14 @@ def receive_b2b_event(
 ):
     """Ingest storefront events from B2B (SKU_OUT_OF_STOCK, PRODUCT_BLOCKED, …)."""
     return services.handle_b2b_event(db, payload)
+
+
+@router.post("/api/v1/internal/orders/retry-cancels")
+def retry_pending_cancels(
+    db: Annotated[Session, Depends(get_db)],
+    b2b: Annotated[B2BClient, Depends(b2b_dep)],
+    _: Annotated[str, Depends(require_service_key)],
+):
+    """Worker/internal: finish CANCEL_PENDING unreserve when B2B is back (no buyer call)."""
+    cancelled = services.process_pending_cancel_retries(db, b2b)
+    return {"cancelled_order_ids": cancelled, "count": len(cancelled)}

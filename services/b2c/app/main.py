@@ -1,12 +1,25 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from app.cancel_worker import start_cancel_worker, stop_cancel_worker
 from app.db import Base, engine, ensure_columns
 from app.routes import router
 
-app = FastAPI(title="NeoMarket B2C API", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    start_cancel_worker()
+    try:
+        yield
+    finally:
+        stop_cancel_worker()
+
+
+app = FastAPI(title="NeoMarket B2C API", version="0.1.0", lifespan=lifespan)
 app.include_router(router)
 
 Base.metadata.create_all(bind=engine)
