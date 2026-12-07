@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.b2b_client import get_b2b_client
 from app.db import engine
-from app.services import process_pending_cancel_retries
+from app.services import process_pending_cancel_retries, process_pending_reserve_releases
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +29,12 @@ def run_cancel_retry_once(db: Session | None = None) -> list[str]:
         SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
         db = SessionLocal()
     try:
-        return process_pending_cancel_retries(db, get_b2b_client())
+        b2b = get_b2b_client()
+        cancelled = process_pending_cancel_retries(db, b2b)
+        dangling = process_pending_reserve_releases(db, b2b)
+        if dangling:
+            logger.info("cancel worker released dangling reserves for %s", dangling)
+        return cancelled
     finally:
         if own_session:
             db.close()

@@ -287,6 +287,23 @@ class ReserveKeyEpoch(Base):
     epoch: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
 
+class PendingReserveRelease(Base):
+    """Outbox for B2B holds that must be unreserved when the matching order row never lands.
+
+    Written in a separate transaction *before* ``reserve``; cleared after a successful order commit.
+    The cancel/reserve worker releases rows with no Order (immediate after a known write failure,
+    or after ``release_after`` for crashed processes).
+    """
+
+    __tablename__ = "pending_reserve_releases"
+
+    order_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    items_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    release_after: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
 class IncomingB2BEvent(Base):
     """Idempotency ledger for POST /api/v1/b2b/events (TTL is application-side; key is unique forever)."""
 

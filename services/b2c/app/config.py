@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     cancel_worker_interval_seconds: float = 2.0
     cancel_retry_base_seconds: float = 2.0
     cancel_retry_max_seconds: float = 60.0
+    # Grace before worker releases a pending reserve with no order (crashed checkout).
+    pending_reserve_grace_seconds: float = 15.0
 
 
 settings = Settings()
