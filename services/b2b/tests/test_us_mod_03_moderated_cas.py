@@ -122,6 +122,58 @@ def test_moderated_cas_refuses_seller_edit_between_read_and_update(file_db, mode
     assert data["title"] == edited_title
 
 
+def test_moderated_cas_refuses_stale_expected_after_sku_added_on_moderation(
+    file_db, moderation_headers, monkeypatch
+):
+    """SKU added while ON_MODERATION bumps updated_at → old expected_updated_at must 409."""
+    from datetime import datetime
+
+    from app.models import OutboxEvent
+
+    client, factory = file_db
+    seller = {"Authorization": f"Bearer {create_access_token(str(uuid4()))}"}
+    with factory() as session:
+        category = Category(id=str(uuid4()), name="Phones")
+        session.add(category)
+        session.commit()
+        category_id = category.id
+
+    product = create_product(client, seller, category_id)
+    create_sku(client, seller, product["id"])
+    monkeypatch.setattr("app.config.settings.moderation_base_url", "")
+    with factory() as session:
+        for row in session.scalars(select(OutboxEvent)).all():
+            row.delivered_at = datetime.now(timezone.utc)
+        session.commit()
+        reviewed = _reviewed_iso(session, product["id"])
+
+    second = create_sku(client, seller, product["id"])
+    assert second is not None
+    with factory() as session:
+        for row in session.scalars(select(OutboxEvent)).all():
+            if row.delivered_at is None:
+                row.delivered_at = datetime.now(timezone.utc)
+        session.commit()
+
+    refused = client.post(
+        EVENTS,
+        headers=moderation_headers,
+        json={
+            "idempotency_key": str(uuid4()),
+            "product_id": product["id"],
+            "event_type": "MODERATED",
+            "occurred_at": "2026-01-01T00:00:00Z",
+            "expected_updated_at": reviewed,
+            "moderator_comment": "stale",
+        },
+    )
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["code"] == "product_edited_pending"
+    data = client.get(f"/api/v1/products/{product['id']}", headers=seller).json()
+    assert data["status"] == "ON_MODERATION"
+    assert len(data["skus"]) == 2
+
+
 def test_moderated_cas_succeeds_when_expected_matches(file_db, moderation_headers, monkeypatch):
     from datetime import datetime
 

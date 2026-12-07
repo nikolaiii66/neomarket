@@ -119,12 +119,16 @@ def create_sku(db: Session, seller_id: str, payload: SKUCreate) -> tuple[SKU, Pr
         raise _err(403, "hard_blocked", "Product is hard-blocked")
 
     # US-B2B-02 state machine:
-    #   CREATED (first SKU)    -> ON_MODERATION + PRODUCT_CREATED
-    #   MODERATED / BLOCKED    -> ON_MODERATION + PRODUCT_EDITED (re-moderation)
-    #   ON_MODERATION          -> no status change, no event
+    #   CREATED (first SKU)           -> ON_MODERATION + PRODUCT_CREATED
+    #   MODERATED / BLOCKED           -> ON_MODERATION + PRODUCT_EDITED (re-moderation)
+    #   ON_MODERATION (ticket exists) -> stay ON_MODERATION + PRODUCT_EDITED (CAS version bump)
     was_first = not any(not s.deleted for s in product.skus)
     previous_status = product.status
-    json_before = moderation_snapshot(product) if previous_status in {"MODERATED", "BLOCKED"} else None
+    json_before = (
+        moderation_snapshot(product)
+        if previous_status in {"MODERATED", "BLOCKED", "ON_MODERATION"}
+        else None
+    )
 
     sku = SKU(
         name=payload.name,
@@ -144,11 +148,13 @@ def create_sku(db: Session, seller_id: str, payload: SKUCreate) -> tuple[SKU, Pr
     event_type: str | None = None
     if previous_status == "CREATED" and was_first:
         event_type = "PRODUCT_CREATED"
-    elif previous_status in {"MODERATED", "BLOCKED"}:
+        json_before = None
+    elif previous_status in {"MODERATED", "BLOCKED", "ON_MODERATION"}:
         event_type = "PRODUCT_EDITED"
 
     if event_type:
         # CAS: a concurrent HARD_BLOCKED must not be cleared by seller SKU add.
+        # Bump updated_at explicitly so MODERATED expected_updated_at CAS sees the new version.
         applied = db.execute(
             update(Product)
             .where(Product.id == product.id, Product.status != "HARD_BLOCKED")
@@ -230,7 +236,7 @@ def update_product_for_seller(
             status="ON_MODERATION",
             blocking_reason_id=None,
             moderator_comment=None,
-            # Core UPDATE skips ORM onupdate — bump explicitly for MODERATED CAS on updated_at.
+            # Explicit version bump for MODERATED expected_updated_at CAS.
             updated_at=datetime.now(timezone.utc),
         )
     if values:
