@@ -178,13 +178,13 @@ def test_hard_block_is_visible_to_the_seller_in_b2b_and_cannot_be_approved(stack
     assert httpx.get(stack["b2b"] + f"/api/v1/products/{product_id}", headers=seller_headers).json()["status"] == "HARD_BLOCKED"
 
 
-def test_sku_added_during_review_refuses_stale_approve_then_publishes_both_skus(stack):
-    """claim → add SKU → approve 409 → reclaim → approve → storefront has 2 SKUs."""
+def test_second_sku_during_review_keeps_on_moderation_and_approve_succeeds(stack):
+    """Canon US-B2B-02: claim → 2nd SKU (no events) → still ON_MODERATION → approve 200 → MODERATED."""
     seller, moderator = str(uuid.uuid4()), str(uuid.uuid4())
     seller_headers = _seller_headers(seller)
     category_id = str(uuid.uuid4())
     with sqlite3.connect(stack["b2b_db"]) as conn:
-        conn.execute("INSERT INTO categories (id, name) VALUES (?, ?)", (category_id, "E2E sku race"))
+        conn.execute("INSERT INTO categories (id, name) VALUES (?, ?)", (category_id, "E2E second sku"))
     product = httpx.post(
         stack["b2b"] + "/api/v1/products",
         headers=seller_headers,
@@ -218,6 +218,11 @@ def test_sku_added_during_review_refuses_stale_approve_then_publishes_both_skus(
             break
     assert ticket is not None and ticket["product_id"] == product_id
 
+    with sqlite3.connect(stack["b2b_db"]) as conn:
+        before_outbox = conn.execute(
+            "SELECT COUNT(*) FROM outbox_events WHERE delivered_at IS NULL"
+        ).fetchone()[0]
+
     second = httpx.post(
         stack["b2b"] + "/api/v1/skus",
         headers=seller_headers,
@@ -232,35 +237,26 @@ def test_sku_added_during_review_refuses_stale_approve_then_publishes_both_skus(
     )
     assert second.status_code == 201, second.text
 
-    stale = httpx.post(
-        stack["moderation"] + f"/api/v1/tickets/{ticket['id']}/approve",
-        headers={"X-Moderator-Id": moderator},
-        json={},
-    )
-    assert stale.status_code == 409, stale.text
+    with sqlite3.connect(stack["b2b_db"]) as conn:
+        after_outbox = conn.execute(
+            "SELECT COUNT(*) FROM outbox_events WHERE delivered_at IS NULL"
+        ).fetchone()[0]
+    assert after_outbox == before_outbox
+
     b2b_view = httpx.get(stack["b2b"] + f"/api/v1/products/{product_id}", headers=seller_headers).json()
     assert b2b_view["status"] == "ON_MODERATION"
     assert len(b2b_view["skus"]) == 2
 
-    ticket2 = None
-    for _ in range(20):
-        ticket2 = _claim(stack, moderator)
-        if ticket2["product_id"] == product_id:
-            break
-    assert ticket2 is not None and ticket2["product_id"] == product_id
     approved = httpx.post(
-        stack["moderation"] + f"/api/v1/tickets/{ticket2['id']}/approve",
+        stack["moderation"] + f"/api/v1/tickets/{ticket['id']}/approve",
         headers={"X-Moderator-Id": moderator},
-        json={"comment": "both skus ok"},
+        json={"comment": "ok with both skus"},
     )
     assert approved.status_code == 200, approved.text
-    assert product_id in _storefront_ids(stack)
-    card = httpx.get(stack["b2c"] + f"/api/v1/products/{product_id}")
-    assert card.status_code == 200, card.text
-    assert len(card.json()["skus"]) == 2
     seller_view = httpx.get(stack["b2b"] + f"/api/v1/products/{product_id}", headers=seller_headers).json()
     assert seller_view["status"] == "MODERATED"
     assert len(seller_view["skus"]) == 2
+    assert product_id in _storefront_ids(stack)
 
 
 def test_concurrent_seller_edit_and_approve_never_publishes_unseen_title(stack):

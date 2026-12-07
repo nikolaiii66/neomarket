@@ -119,16 +119,12 @@ def create_sku(db: Session, seller_id: str, payload: SKUCreate) -> tuple[SKU, Pr
         raise _err(403, "hard_blocked", "Product is hard-blocked")
 
     # US-B2B-02 state machine:
-    #   CREATED (first SKU)           -> ON_MODERATION + PRODUCT_CREATED
-    #   MODERATED / BLOCKED           -> ON_MODERATION + PRODUCT_EDITED (re-moderation)
-    #   ON_MODERATION (ticket exists) -> stay ON_MODERATION + PRODUCT_EDITED (CAS version bump)
+    #   CREATED (first SKU)    -> ON_MODERATION + PRODUCT_CREATED
+    #   MODERATED / BLOCKED    -> ON_MODERATION + PRODUCT_EDITED (re-moderation)
+    #   ON_MODERATION          -> no status change, no event
     was_first = not any(not s.deleted for s in product.skus)
     previous_status = product.status
-    json_before = (
-        moderation_snapshot(product)
-        if previous_status in {"MODERATED", "BLOCKED", "ON_MODERATION"}
-        else None
-    )
+    json_before = moderation_snapshot(product) if previous_status in {"MODERATED", "BLOCKED"} else None
 
     sku = SKU(
         name=payload.name,
@@ -148,13 +144,11 @@ def create_sku(db: Session, seller_id: str, payload: SKUCreate) -> tuple[SKU, Pr
     event_type: str | None = None
     if previous_status == "CREATED" and was_first:
         event_type = "PRODUCT_CREATED"
-        json_before = None
-    elif previous_status in {"MODERATED", "BLOCKED", "ON_MODERATION"}:
+    elif previous_status in {"MODERATED", "BLOCKED"}:
         event_type = "PRODUCT_EDITED"
 
     if event_type:
         # CAS: a concurrent HARD_BLOCKED must not be cleared by seller SKU add.
-        # Bump updated_at explicitly so MODERATED expected_updated_at CAS sees the new version.
         applied = db.execute(
             update(Product)
             .where(Product.id == product.id, Product.status != "HARD_BLOCKED")
