@@ -141,8 +141,8 @@ def test_concurrent_seller_edit_does_not_clear_hard_blocked(file_db, moderation_
     ).status_code == 403
 
 
-def test_concurrent_duplicate_moderation_event_one_204_one_409(file_db, moderation_headers):
-    """Two identical moderation deliveries: one 204, one 409 DUPLICATE_EVENT."""
+def test_concurrent_duplicate_moderation_event_both_204_applied_once(file_db, moderation_headers):
+    """Two identical moderation deliveries on file SQLite: both 204; state applied once."""
     client, factory = file_db
     seller = {"Authorization": f"Bearer {create_access_token(str(uuid4()))}"}
     with factory() as session:
@@ -163,8 +163,6 @@ def test_concurrent_duplicate_moderation_event_one_204_one_409(file_db, moderati
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda _: post(), range(2)))
 
-    codes = sorted(r.status_code for r in results)
-    assert codes == [204, 409]
-    assert any(r.status_code == 409 and r.json().get("code") == "DUPLICATE_EVENT" for r in results)
+    assert all(r.status_code == 204 for r in results)
     data = client.get(f"/api/v1/products/{product['id']}", headers=seller).json()
     assert data["status"] == "BLOCKED"

@@ -913,13 +913,15 @@ def apply_moderation_event(db: Session, payload: ModerationEventRequest) -> dict
 
     # Hold the lock through commit so an in-flight approve/soft cannot overwrite a hard block on SQLite.
     with _MODERATION_LOCK:
+        # protocols b2b/openapi.yaml (~1035): 204 = accepted or duplicate. Canon events-schema.md:190–192
+        # replay → 200/ack. Arbiter 409 DUPLICATE_EVENT applies to B2C ingest, not B2B moderation events.
         body, status = _idempotent(
             db,
             "moderation_event",
             str(payload.idempotency_key),
             req_hash,
             compute,
-            duplicate_raises=True,
+            duplicate_raises=False,
         )
     safe_dispatch_pending_b2c_events(db)
     return body
