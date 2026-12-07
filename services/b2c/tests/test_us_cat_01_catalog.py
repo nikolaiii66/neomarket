@@ -335,10 +335,11 @@ def test_facets_are_recomputed_from_the_filtered_selection(client, rich_catalog)
         "color": {"Black": 3, "White": 1},
     }
 
+    # Disjunctive for the selected attribute (canon facets example keeps sibling brand counts).
     black = _facet_counts(client.get(url, params=[*base, ("filter[attributes][color]", "Black")]))
     assert black == {
         "brand": {"Apple": 1, "Samsung": 1, "Xiaomi": 1},
-        "color": {"Black": 3, "White": 0},
+        "color": {"Black": 3, "White": 1},
     }
 
     cheap = _facet_counts(client.get(url, params=[*base, ("filter[price_max]", "25000")]))
@@ -513,15 +514,59 @@ def test_nonempty_b2b_only_category_facets_from_visible_products(client, b2b_cat
 
 
 def test_facet_counters_honor_selected_characteristic_canon_form(client, rich_catalog):
-    """Selected ``filter[attributes][…]`` (deepObject canon form) must shrink other facet counts."""
-    url, base = "/api/v1/catalog/facets", [("category_id", rich_catalog["category"].id)]
+    """Canon ``filters[brand]=Apple`` shrinks the list and non-brand facets; brand stays disjunctive.
+
+    See ``flows/b2c-catalog-flows.md:67`` and facet example ``:154–174`` (Samsung count stays > 0).
+    """
+    cat = rich_catalog["category"].id
+    listed = client.get(
+        "/api/v1/catalog/products",
+        params=[("category_id", cat), ("filters[brand]", "Apple")],
+    )
+    assert listed.status_code == 200
+    assert set(_ids(listed, rich_catalog)) == {"A", "B"}
+    assert listed.json()["total_count"] == 2
+
     selected = _facet_counts(
-        client.get(url, params=[*base, ("filter[attributes][brand]", "Apple")])
+        client.get(
+            "/api/v1/catalog/facets",
+            params=[("category_id", cat), ("filters[brand]", "Apple")],
+        )
     )
     assert selected["brand"]["Apple"] == 2
-    assert selected["brand"]["Samsung"] == 0
+    assert selected["brand"]["Samsung"] == 1  # disjunctive: brand filter excluded for brand facet
+    assert selected["brand"]["Xiaomi"] == 1
     assert selected["color"]["Black"] == 1
     assert selected["color"]["White"] == 1
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        [("filters[brand]", "Apple")],
+        [("brand", "Apple")],  # facets flat form
+        [("filters", '{"brand":["Apple"]}')],
+        [("filter[attributes][brand]", "Apple")],
+    ],
+)
+def test_facet_filter_forms_all_accepted(client, rich_catalog, params):
+    """All canon/protocols filter encodings must produce the same Apple selection facets."""
+    cat = rich_catalog["category"].id
+    response = client.get("/api/v1/catalog/facets", params=[("category_id", cat), *params])
+    assert response.status_code == 200, params
+    counts = _facet_counts(response)
+    assert counts["brand"]["Apple"] == 2
+    assert counts["color"]["Black"] == 1
+    assert counts["color"]["White"] == 1
+
+
+def test_invalid_filters_json_returns_400(client, rich_catalog):
+    response = client.get(
+        "/api/v1/catalog/facets",
+        params=[("category_id", rich_catalog["category"].id), ("filters", "{not-json")],
+    )
+    assert response.status_code == 400
+    assert response.json()["code"] == "INVALID_REQUEST"
 
 
 def test_status_change_between_list_and_batch_hides_from_list_and_facets(

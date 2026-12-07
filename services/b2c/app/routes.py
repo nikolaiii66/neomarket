@@ -72,7 +72,9 @@ def catalog_facets(
         db,
         b2b,
         category_id=str(category_id),
-        catalog_filter=catalog.parse_catalog_filter(request.query_params.multi_items()),
+        catalog_filter=catalog.parse_catalog_filter(
+            request.query_params.multi_items(), allow_flat_attributes=True
+        ),
         search=search or q,
     )
 
