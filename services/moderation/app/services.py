@@ -78,9 +78,9 @@ def _assert_decision_preconditions(
 ) -> None:
     """Status codes: ticket-route foreign/wrong-state → 409; product-route foreign → 403.
 
-    Protocols ``neomarket-moderation.yaml:344–348`` / ``:373–374``: ticket approve/block refusal is
-    only 409 («Неверный статус или чужой тикет»). Product approve keeps 403 for foreign
-    (``moderation-flows.md:550–605``). HARD_BLOCKED approve → 409; block/decline of hard → 403 (MOD-05).
+    Protocols ``moderation/openapi.yaml:344–348`` / ``:373–374``: ticket approve/block
+    refusal is only 409 («Неверный статус или чужой тикет»). Product approve keeps 403 for foreign
+    (``flows/moderation-flows.md:550–605``). HARD_BLOCKED approve → 409; block/decline of hard → 403 (MOD-05).
     """
     codes = _decision_codes(via_ticket=via_ticket)
     if card.status == ModerationCard.Status.HARD_BLOCKED:
@@ -201,10 +201,18 @@ def send_moderation_event(db: Session, card: ModerationCard, payload: dict, even
     db.add(event)
     db.flush()
 
+    # MODERATED: stamp occurred_at at claim time so B2B can refuse post-claim seller edits
+    # (updated_at > occurred_at) even when PRODUCT_EDITED already left the outbox.
+    if event_type == "MODERATED" and card.claimed_at is not None:
+        occurred = card.claimed_at
+        if occurred.tzinfo is None:
+            occurred = occurred.replace(tzinfo=timezone.utc)
+    else:
+        occurred = _now()
     request_payload = {
         **payload,
         "idempotency_key": event.idempotency_key,
-        "occurred_at": _now().isoformat(),
+        "occurred_at": occurred.isoformat(),
     }
     event.payload = request_payload
     db.flush()

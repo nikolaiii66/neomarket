@@ -87,6 +87,36 @@ def test_approve_refused_while_product_edited_pending_delivery(
     assert data["title"] == "Changed during review"
 
 
+def test_approve_refused_when_updated_after_claim_even_if_outbox_cleared(
+    client, auth_headers, category_id, moderation_headers, db_session, monkeypatch
+):
+    """Claim-time occurred_at < product.updated_at → 409 even after PRODUCT_EDITED left the outbox."""
+    product = create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product["id"])
+    monkeypatch.setattr(settings, "moderation_base_url", "")
+    edited = client.put(
+        f"/api/v1/products/{product['id']}",
+        headers=auth_headers,
+        json={"title": "Unseen after claim", "description": "Desc"},
+    )
+    assert edited.status_code == 200
+    # Simulate Moderation already ingesting PRODUCT_EDITED (outbox empty) while an old approve flies.
+    db_session.expire_all()
+    for row in db_session.scalars(select(OutboxEvent)).all():
+        if row.delivered_at is None:
+            row.delivered_at = datetime.now(timezone.utc)
+    db_session.commit()
+
+    stale = _event_body(product["id"], "MODERATED")
+    stale["occurred_at"] = "2020-01-01T00:00:00+00:00"
+    refused = client.post(EVENTS, headers=moderation_headers, json=stale)
+    assert refused.status_code == 409
+    assert refused.json()["code"] == "product_edited_pending"
+    data = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()
+    assert data["status"] == "ON_MODERATION"
+    assert data["title"] == "Unseen after claim"
+
+
 def test_blocked_soft_saves_field_reports(
     client, auth_headers, category_id, moderation_headers, db_session
 ):

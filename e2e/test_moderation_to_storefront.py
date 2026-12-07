@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from threading import Barrier
 
 import httpx
 from jose import jwt
@@ -142,8 +144,13 @@ def _seller_product_in_review(stack, moderator: str) -> tuple[str, dict[str, str
         },
     )
     assert sku.status_code == 201, sku.text
-    ticket = _claim(stack, moderator)
-    assert ticket["product_id"] == product["id"]
+    # Module-scoped stack may have leftover queue cards from prior tests — claim until ours.
+    ticket = None
+    for _ in range(20):
+        ticket = _claim(stack, moderator)
+        if ticket["product_id"] == product["id"]:
+            break
+    assert ticket is not None and ticket["product_id"] == product["id"]
     return product["id"], headers, ticket
 
 
@@ -169,6 +176,91 @@ def test_hard_block_is_visible_to_the_seller_in_b2b_and_cannot_be_approved(stack
     )
     assert approve.status_code == 409
     assert httpx.get(stack["b2b"] + f"/api/v1/products/{product_id}", headers=seller_headers).json()["status"] == "HARD_BLOCKED"
+
+
+def test_concurrent_seller_edit_and_approve_never_publishes_unseen_title(stack):
+    """Barrier race on live B2B+Moderation: never MODERATED with a title the moderator did not see."""
+    seller, moderator = str(uuid.uuid4()), str(uuid.uuid4())
+    seller_headers = _seller_headers(seller)
+    reviewed_title = f"Reviewed {uuid.uuid4().hex[:6]}"
+    edited_title = f"Unseen edit {uuid.uuid4().hex[:6]}"
+    category_id = str(uuid.uuid4())
+    with sqlite3.connect(stack["b2b_db"]) as conn:
+        conn.execute("INSERT INTO categories (id, name) VALUES (?, ?)", (category_id, "E2E race"))
+    product = httpx.post(
+        stack["b2b"] + "/api/v1/products",
+        headers=seller_headers,
+        json={
+            "title": reviewed_title,
+            "description": "Desc",
+            "category_id": category_id,
+            "images": [{"url": "/s3/p.jpg", "ordering": 0}],
+        },
+    )
+    assert product.status_code == 201, product.text
+    product_id = product.json()["id"]
+    assert (
+        httpx.post(
+            stack["b2b"] + "/api/v1/skus",
+            headers=seller_headers,
+            json={
+                "product_id": product_id,
+                "name": "Std",
+                "price": 1000,
+                "cost_price": 500,
+                "stock_quantity": 2,
+                "images": [{"url": "/s3/s.jpg", "ordering": 0}],
+            },
+        ).status_code
+        == 201
+    )
+
+    for _ in range(15):
+        # Ensure a claimable IN_REVIEW ticket with the reviewed title.
+        view = httpx.get(stack["b2b"] + f"/api/v1/products/{product_id}", headers=seller_headers).json()
+        if view["status"] == "MODERATED" or view["title"] != reviewed_title:
+            put = httpx.put(
+                stack["b2b"] + f"/api/v1/products/{product_id}",
+                headers=seller_headers,
+                json={"title": reviewed_title, "description": "reset"},
+            )
+            assert put.status_code == 200, put.text
+        ticket = _claim(stack, moderator)
+        assert ticket["product_id"] == product_id
+        ticket_id = ticket["id"]
+        barrier = Barrier(2)
+
+        def do_edit():
+            barrier.wait(timeout=5)
+            return httpx.put(
+                stack["b2b"] + f"/api/v1/products/{product_id}",
+                headers=seller_headers,
+                json={"title": edited_title, "description": "raced"},
+            )
+
+        def do_approve():
+            barrier.wait(timeout=5)
+            return httpx.post(
+                stack["moderation"] + f"/api/v1/tickets/{ticket_id}/approve",
+                headers={"X-Moderator-Id": moderator},
+                json={},
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            edit_f = pool.submit(do_edit)
+            approve_f = pool.submit(do_approve)
+            edit_r = edit_f.result(timeout=20)
+            approve_r = approve_f.result(timeout=20)
+
+        assert edit_r.status_code == 200, edit_r.text
+        assert approve_r.status_code in {200, 409}, approve_r.text
+
+        b2b_view = httpx.get(stack["b2b"] + f"/api/v1/products/{product_id}", headers=seller_headers).json()
+        if b2b_view["status"] == "MODERATED":
+            assert b2b_view["title"] != edited_title, b2b_view
+            assert b2b_view["title"] == reviewed_title
+        else:
+            assert b2b_view["status"] == "ON_MODERATION"
 
 
 def test_hard_block_is_not_finalized_while_b2b_is_down(stack):
