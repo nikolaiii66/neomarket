@@ -468,6 +468,8 @@ def _idempotent(
     request_hash: str,
     compute,
     ttl_seconds: int | None = None,
+    *,
+    duplicate_raises: bool = False,
 ):
     existing = _find_idempotency(db, scope, key)
     if existing is not None and ttl_seconds is not None and _is_expired(existing, ttl_seconds):
@@ -475,6 +477,8 @@ def _idempotent(
         db.flush()
         existing = None
     if existing is not None:
+        if duplicate_raises:
+            raise _err(409, "DUPLICATE_EVENT", "idempotency_key already used")
         return _replay(existing, request_hash)
 
     try:
@@ -497,6 +501,8 @@ def _idempotent(
         # A concurrent request with the same key committed first. Our whole transaction (including the
         # stock mutation) is rolled back, so the stored successful result is the single source of truth.
         db.rollback()
+        if duplicate_raises:
+            raise _err(409, "DUPLICATE_EVENT", "idempotency_key already used")
         winner = _find_idempotency(db, scope, key)
         if winner is None:
             raise
@@ -617,6 +623,28 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
         stale_unreserve = _find_idempotency(db, "unreserve", order_id)
         if stale_unreserve is not None:
             db.delete(stale_unreserve)
+        # Track reserve idempotency keys per order so unreserve can tombstone them.
+        meta = _find_idempotency(db, "reserve_order", order_id)
+        keys: list[str] = []
+        if meta is not None:
+            try:
+                keys = list(json.loads(meta.response_json).get("keys") or [])
+            except (TypeError, ValueError, AttributeError):
+                keys = []
+            db.delete(meta)
+            db.flush()
+        key = str(payload.idempotency_key)
+        if key not in keys:
+            keys.append(key)
+        db.add(
+            IdempotencyRecord(
+                scope="reserve_order",
+                key=order_id,
+                request_hash="keys",
+                response_json=json.dumps({"keys": keys}),
+                status_code=200,
+            )
+        )
         db.flush()
         return {
             "order_id": order_id,
@@ -625,7 +653,20 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
         }, 200
 
     with _INVENTORY_LOCK:
-        body, _ = _idempotent(
+        existing = _find_idempotency(db, "reserve", str(payload.idempotency_key))
+        if existing is not None and existing.status_code == 409:
+            try:
+                tomb = json.loads(existing.response_json)
+            except (TypeError, ValueError):
+                tomb = {}
+            if tomb.get("code") == "RESERVE_RELEASED":
+                raise _err(
+                    409,
+                    "RESERVE_RELEASED",
+                    tomb.get("message")
+                    or "Reservation was released; retry with a new idempotency key",
+                )
+        body, status = _idempotent(
             db,
             "reserve",
             str(payload.idempotency_key),
@@ -633,6 +674,8 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
             compute,
             ttl_seconds=settings.reserve_idempotency_ttl_seconds,
         )
+        if status == 409 and isinstance(body, dict) and body.get("code") == "RESERVE_RELEASED":
+            raise _err(409, "RESERVE_RELEASED", body.get("message") or "Reservation was released")
     safe_dispatch_pending_b2c_events(db)
     return body
 
@@ -687,6 +730,24 @@ def unreserve(db: Session, payload: UnreserveRequest) -> dict:
             reservation.quantity -= quantity
             if reservation.quantity == 0:
                 reservation.active = False
+        # Tombstone reserve idempotency keys for this order → replay yields RESERVE_RELEASED.
+        meta = _find_idempotency(db, "reserve_order", order_id)
+        if meta is not None:
+            try:
+                keys = list(json.loads(meta.response_json).get("keys") or [])
+            except (TypeError, ValueError, AttributeError):
+                keys = []
+            for key in keys:
+                rec = _find_idempotency(db, "reserve", key)
+                if rec is not None:
+                    rec.response_json = json.dumps(
+                        {
+                            "code": "RESERVE_RELEASED",
+                            "message": "Reservation was released; retry with a new idempotency key",
+                        }
+                    )
+                    rec.status_code = 409
+            db.delete(meta)
         db.flush()
         return {
             "order_id": order_id,
@@ -852,7 +913,14 @@ def apply_moderation_event(db: Session, payload: ModerationEventRequest) -> dict
 
     # Hold the lock through commit so an in-flight approve/soft cannot overwrite a hard block on SQLite.
     with _MODERATION_LOCK:
-        body, status = _idempotent(db, "moderation_event", str(payload.idempotency_key), req_hash, compute)
+        body, status = _idempotent(
+            db,
+            "moderation_event",
+            str(payload.idempotency_key),
+            req_hash,
+            compute,
+            duplicate_raises=True,
+        )
     safe_dispatch_pending_b2c_events(db)
     return body
 

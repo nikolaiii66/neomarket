@@ -172,7 +172,8 @@ def test_duplicate_event_same_idempotency_key_no_side_effects(
     assert after_first >= 1
 
     replay = client.post("/api/v1/moderation/events", headers=moderation_headers, json=body)
-    assert replay.status_code == 204 and replay.content == b""
+    assert replay.status_code == 409
+    assert replay.json()["code"] == "DUPLICATE_EVENT"
     db_session.expire_all()
     assert len(_product_blocked_events(db_session, product["id"])) == after_first
 
@@ -260,7 +261,7 @@ def test_replayed_block_event_is_not_redelivered_to_b2c(
     create_sku(client, auth_headers, product["id"])
     body = _event_body(product["id"])
     assert client.post(EVENTS, headers=moderation_headers, json=body).status_code == 204
-    assert client.post(EVENTS, headers=moderation_headers, json=body).status_code == 204
+    assert client.post(EVENTS, headers=moderation_headers, json=body).status_code == 409
     assert len(_b2c_posts(moderation_calls)) == 1
 
 

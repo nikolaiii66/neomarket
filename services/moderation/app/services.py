@@ -228,6 +228,14 @@ def send_moderation_event(db: Session, card: ModerationCard, payload: dict, even
                     "Product was edited; wait for re-review before approving",
                     details=detail.get("details") or {"b2b_code": code},
                 ) from None
+            # B2B already applied this idempotency_key — treat as successful delivery.
+            if code in {"DUPLICATE_EVENT", "duplicate_event"}:
+                event.delivered = True
+                event.delivered_at = _now()
+                db.commit()
+                db.refresh(event)
+                db.refresh(card)
+                return event
         raise _http_error(500, "B2B_EVENT_FAILED", "Could not deliver moderation decision to B2B") from None
     except Exception:
         db.rollback()

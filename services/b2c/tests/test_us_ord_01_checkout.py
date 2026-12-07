@@ -731,3 +731,27 @@ def test_cancel_after_failed_write_replay_releases_live_reserve(
     db_session.refresh(sku)
     assert sku.reserved_quantity == 0
     assert sku.active_quantity == before
+
+
+def test_reserve_released_bumps_epoch_and_retries_once(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session
+):
+    """B2B RESERVE_RELEASED → bump epoch + one retry with a new key succeeds."""
+    sku = cart_with_item["sku"]
+    # Pre-tombstone the first epoch key by simulating reserve+unreserve under that order id.
+    from app.services import _b2b_idempotency_key, _order_id_for, _bump_reserve_epoch, _reserve_epoch
+
+    buyer = cart_with_item["item"].user_id
+    key = str(uuid.uuid4())
+    order_id = _order_id_for(buyer, key)
+    first_key = _b2b_idempotency_key(key, order_id, 0)
+    b2b_catalog._released_keys.add(first_key)
+
+    response = checkout(client, auth_headers, address, payment_method, key=key)
+    assert response.status_code == 201, response.text
+    assert len(b2b_catalog.reserve_calls) >= 2
+    keys = [c["idempotency_key"] for c in b2b_catalog.reserve_calls if c["order_id"] == response.json()["id"]]
+    assert first_key in keys
+    assert any(k != first_key for k in keys)
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == cart_with_item["item"].quantity
