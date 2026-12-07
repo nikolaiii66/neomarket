@@ -164,6 +164,8 @@ class CartItemOut(BaseModel):
     is_available: bool
     # Computed on each enrich from B2B — never persisted in DB.
     unavailable_reason: str | None = None
+    # Buyer-facing label for OUT_OF_STOCK (canon «Нет в наличии»).
+    unavailable_message: str | None = None
     image: ImageRef | None = None
 
 

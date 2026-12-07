@@ -29,9 +29,10 @@ def _service_key(monkeypatch):
     monkeypatch.setattr(settings, "service_key", "dev-service-key")
 
 
-def test_sku_out_of_stock_zeros_local_quantity_and_clears_cart(
+def test_sku_out_of_stock_zeros_local_quantity_and_keeps_cart(
     client, db_session, cart_with_item, auth_headers
 ):
+    """SKU_OUT_OF_STOCK zeros stock but keeps the cart line (shown as out of stock)."""
     sku = cart_with_item["sku"]
     assert sku.active_quantity > 0
     assert db_session.scalar(select(CartItem).where(CartItem.sku_id == sku.id)) is not None
@@ -48,7 +49,7 @@ def test_sku_out_of_stock_zeros_local_quantity_and_clears_cart(
     assert response.json()["status"] == "accepted"
     db_session.expire_all()
     assert db_session.get(SKU, sku.id).active_quantity == 0
-    assert db_session.scalar(select(CartItem).where(CartItem.sku_id == sku.id)) is None
+    assert db_session.scalar(select(CartItem).where(CartItem.sku_id == sku.id)) is not None
 
 
 @pytest.mark.parametrize(
