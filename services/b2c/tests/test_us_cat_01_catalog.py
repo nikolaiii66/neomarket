@@ -483,6 +483,84 @@ def test_b2b_only_category_is_200_empty_not_404(client, b2b_catalog):
     assert facets.json()["facets"] == []
 
 
+def test_nonempty_b2b_only_category_facets_from_visible_products(client, b2b_catalog):
+    """Non-empty B2B-only category (no local CategoryFilter): facets appear for visible products."""
+    remote_id = str(uuid.uuid4())
+    b2b_catalog.remote_categories.add(remote_id)
+    b2b_catalog.register_remote_variant(
+        category_id=remote_id,
+        title="Remote Black Phone",
+        stock=3,
+        price=5000,
+        characteristics=[{"name": "color", "value": "Black"}, {"name": "brand", "value": "Acme"}],
+    )
+    b2b_catalog.register_remote_variant(
+        category_id=remote_id,
+        title="Remote White Phone",
+        stock=2,
+        price=6000,
+        characteristics=[{"name": "color", "value": "White"}, {"name": "brand", "value": "Acme"}],
+    )
+    listed = client.get("/api/v1/catalog/products", params={"category_id": remote_id})
+    assert listed.status_code == 200
+    assert listed.json()["total_count"] == 2
+    facets = client.get("/api/v1/catalog/facets", params={"category_id": remote_id})
+    assert facets.status_code == 200
+    counts = _facet_counts(facets)
+    assert counts["brand"]["Acme"] == 2
+    assert counts["color"]["Black"] == 1
+    assert counts["color"]["White"] == 1
+
+
+def test_facet_counters_honor_selected_characteristic_canon_form(client, rich_catalog):
+    """Selected ``filter[attributes][…]`` (deepObject canon form) must shrink other facet counts."""
+    url, base = "/api/v1/catalog/facets", [("category_id", rich_catalog["category"].id)]
+    selected = _facet_counts(
+        client.get(url, params=[*base, ("filter[attributes][brand]", "Apple")])
+    )
+    assert selected["brand"]["Apple"] == 2
+    assert selected["brand"]["Samsung"] == 0
+    assert selected["color"]["Black"] == 1
+    assert selected["color"]["White"] == 1
+
+
+def test_status_change_between_list_and_batch_hides_from_list_and_facets(
+    client, rich_catalog, b2b_catalog
+):
+    """If status flips after list IDs and before batch, neither list nor facets include the product."""
+    product_b = rich_catalog["products"]["B"]
+    real_batch = b2b_catalog.batch_products
+
+    def batch_with_race(product_ids):
+        cards = real_batch(product_ids)
+        out = []
+        for card in cards:
+            if card["id"] == product_b.id:
+                flipped = dict(card)
+                flipped["status"] = "BLOCKED"
+                out.append(flipped)
+            else:
+                out.append(card)
+        return out
+
+    b2b_catalog.batch_products = batch_with_race  # type: ignore[method-assign]
+    listed = client.get(
+        "/api/v1/catalog/products",
+        params={"category_id": rich_catalog["category"].id, "sort": "new"},
+    )
+    assert listed.status_code == 200
+    assert product_b.id not in {i["id"] for i in listed.json()["items"]}
+
+    facets = client.get(
+        "/api/v1/catalog/facets", params={"category_id": rich_catalog["category"].id}
+    )
+    assert facets.status_code == 200
+    counts = _facet_counts(facets)
+    # Product B is Apple/White — must not inflate those counters after the race.
+    assert counts["brand"]["Apple"] == 1
+    assert counts["color"]["White"] == 0
+
+
 def test_forwarded_cyrillic_attribute_filters_stay_distinct(client, db_session, category, b2b_catalog):
     """B2C→B2B filter forwarding must keep Cyrillic names distinct (no collapse to empty key)."""
     from app.models import ProductCharacteristic

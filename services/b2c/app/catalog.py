@@ -308,6 +308,29 @@ def _categories(db: Session, category_ids: set[str]) -> dict[str, Category]:
     return {c.id: c for c in db.scalars(select(Category).where(Category.id.in_(category_ids))).all()}
 
 
+def _is_storefront_visible(card: dict[str, Any]) -> bool:
+    """Same visibility as B2B catalog / reference batch: MODERATED, not deleted, ≥1 in-stock SKU.
+
+    Re-checked after batch so a status/stock change between list and card read cannot leak a hidden product.
+    """
+    if card.get("status") != "MODERATED" or card.get("deleted"):
+        return False
+    return any(int(s.get("active_quantity") or 0) > 0 for s in card.get("skus", []))
+
+
+def _card_matches_attributes(card: dict[str, Any], attributes: dict[str, list[str]]) -> bool:
+    """Honor selected characteristics (OpenAPI ``filter[attributes][name]=value`` deepObject form)."""
+    if not attributes:
+        return True
+    pairs = _card_pairs(card)
+    for name, values in attributes.items():
+        key = _norm_key(name)
+        wanted = {_norm_value(v) for v in values if v.strip()}
+        if wanted and not any((key, val) in pairs for val in wanted):
+            return False
+    return True
+
+
 def list_catalog_products(
     db: Session,
     b2b: B2BClient,
@@ -336,13 +359,26 @@ def list_catalog_products(
         page_ids = [item["id"] for item in page["items"]]
         total = int(page["total_count"])
         cards = b2b.batch_public_products(page_ids)
-        ordered_cards = [cards[pid] for pid in page_ids if pid in cards]
+        ordered_cards = [
+            cards[pid]
+            for pid in page_ids
+            if pid in cards
+            and _is_storefront_visible(cards[pid])
+            and _card_matches_attributes(cards[pid], catalog_filter.attributes)
+        ]
+        # total_count stays the B2B list total; dropped cards (status race) are omitted from items only.
     else:
         # rating lives in B2C and discount is a SKU field B2B cannot sort by: rank the whole B2B selection here.
         all_ids = b2b.list_all_public_product_ids(params)
         cards = b2b.batch_public_products(all_ids)
         ratings = _ratings(db, list(cards))
-        ranked = [cards[pid] for pid in all_ids if pid in cards]
+        ranked = [
+            cards[pid]
+            for pid in all_ids
+            if pid in cards
+            and _is_storefront_visible(cards[pid])
+            and _card_matches_attributes(cards[pid], catalog_filter.attributes)
+        ]
         key = (
             (lambda c: ratings.get(c["id"], 0.0))
             if sort == "rating"
@@ -372,6 +408,30 @@ def _card_pairs(card: dict[str, Any]) -> set[tuple[str, str]]:
     return pairs
 
 
+def _facet_defs_from_cards(cards: list[dict[str, Any]]) -> list[tuple[str, list[str]]]:
+    """Build facet name → values from visible product characteristics when local CategoryFilter is empty."""
+    buckets: dict[str, dict[str, str]] = {}
+    for card in cards:
+        for name, value in (
+            (c["name"], c["value"])
+            for c in card.get("characteristics", [])
+        ):
+            key = _norm_key(name)
+            if not key:
+                continue
+            buckets.setdefault(key, {})
+            # Keep first-seen display casing for the value.
+            buckets[key].setdefault(_norm_value(value), value)
+        for sku in card.get("skus", []):
+            for name, value in ((c["name"], c["value"]) for c in sku.get("characteristics", [])):
+                key = _norm_key(name)
+                if not key:
+                    continue
+                buckets.setdefault(key, {})
+                buckets[key].setdefault(_norm_value(value), value)
+    return [(name, list(values.values())) for name, values in sorted(buckets.items())]
+
+
 def get_facets(
     db: Session,
     b2b: B2BClient,
@@ -395,7 +455,14 @@ def get_facets(
         params.append(("search", search))
     ids = b2b.list_all_public_product_ids(params)
     cards = b2b.batch_public_products(ids)
-    pairs_by_product = [_card_pairs(cards[pid]) for pid in ids if pid in cards]
+    visible_cards = [
+        cards[pid]
+        for pid in ids
+        if pid in cards
+        and _is_storefront_visible(cards[pid])
+        and _card_matches_attributes(cards[pid], selection.attributes)
+    ]
+    pairs_by_product = [_card_pairs(card) for card in visible_cards]
 
     filters = list(
         db.scalars(
@@ -406,26 +473,50 @@ def get_facets(
     )
     filter_meta: list[dict[str, Any]] = []
     facets: list[dict[str, Any]] = []
-    for filt in filters:
-        values = [v.value for v in filt.values]
-        filter_meta.append(
-            {"id": filt.id, "name": filt.name, "type": filt.filter_type, "value": values}
-        )
-        keys = {_norm_key(filt.slug or ""), _norm_key(filt.name)} - {""}
-        facets.append(
-            {
-                "name": filt.slug or filt.name,
-                "values": [
-                    {
-                        "value": value,
-                        "count": sum(
-                            1
-                            for pairs in pairs_by_product
-                            if any((key, _norm_value(value)) in pairs for key in keys)
-                        ),
-                    }
-                    for value in values
-                ],
-            }
-        )
+    if filters:
+        defs = [
+            (filt.slug or filt.name, [v.value for v in filt.values], filt)
+            for filt in filters
+        ]
+        for name, values, filt in defs:
+            filter_meta.append(
+                {"id": filt.id, "name": filt.name, "type": filt.filter_type, "value": values}
+            )
+            keys = {_norm_key(filt.slug or ""), _norm_key(filt.name)} - {""}
+            facets.append(
+                {
+                    "name": name,
+                    "values": [
+                        {
+                            "value": value,
+                            "count": sum(
+                                1
+                                for pairs in pairs_by_product
+                                if any((key, _norm_value(value)) in pairs for key in keys)
+                            ),
+                        }
+                        for value in values
+                    ],
+                }
+            )
+    else:
+        # B2B-only category (no local CategoryFilter): facets from visible product characteristics.
+        for name, values in _facet_defs_from_cards(visible_cards):
+            keys = {name}
+            facets.append(
+                {
+                    "name": name,
+                    "values": [
+                        {
+                            "value": value,
+                            "count": sum(
+                                1
+                                for pairs in pairs_by_product
+                                if any((key, _norm_value(value)) in pairs for key in keys)
+                            ),
+                        }
+                        for value in values
+                    ],
+                }
+            )
     return {"category_id": category_id, "filters": filter_meta, "facets": facets}
