@@ -416,8 +416,21 @@ def test_wrong_types_on_moderation_event_return_400_unchanged(
     )
     coerced_mod_comment = _event_body(product["id"])
     coerced_mod_comment["moderator_comment"] = ["not", "a", "string"]
+    epoch_time = _event_body(product["id"])
+    epoch_time["occurred_at"] = 1700000000  # numeric epoch must not parse
+    date_only = _event_body(product["id"])
+    date_only["occurred_at"] = "2024-01-01"  # date without time
+    naive_time = _event_body(product["id"])
+    naive_time["occurred_at"] = "2024-01-01T12:00:00"  # no timezone
 
-    for body in (coerced_hard, coerced_comment, coerced_mod_comment):
+    for body in (
+        coerced_hard,
+        coerced_comment,
+        coerced_mod_comment,
+        epoch_time,
+        date_only,
+        naive_time,
+    ):
         response = client.post(EVENTS, headers=moderation_headers, json=body)
         assert response.status_code == 400, body
         assert response.json()["code"] == "VALIDATION_ERROR"
