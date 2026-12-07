@@ -189,11 +189,20 @@ class ModerationEventRequest(BaseModel):
     moderator_comment: str | None = None
     moderator_id: UUID | None = None
     field_reports: list[FieldReportIn] | None = None
+    # Optional B2B product.updated_at the moderator reviewed (from PRODUCT_* snapshot). CAS target.
+    expected_updated_at: datetime | None = None
 
     @field_validator("occurred_at", mode="before")
     @classmethod
     def _occurred_at_rfc3339(cls, value):
         return _require_rfc3339_datetime(value)
+
+    @field_validator("expected_updated_at", mode="before")
+    @classmethod
+    def _expected_updated_at_rfc3339(cls, value):
+        if value is None or value == "":
+            return None
+        return _require_rfc3339_datetime(value, field_name="expected_updated_at")
 
     @field_validator("event_type", mode="before")
     @classmethod

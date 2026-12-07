@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import select, update
+from sqlalchemy import exists, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -152,7 +152,12 @@ def create_sku(db: Session, seller_id: str, payload: SKUCreate) -> tuple[SKU, Pr
         applied = db.execute(
             update(Product)
             .where(Product.id == product.id, Product.status != "HARD_BLOCKED")
-            .values(status="ON_MODERATION", blocking_reason_id=None, moderator_comment=None)
+            .values(
+                status="ON_MODERATION",
+                blocking_reason_id=None,
+                moderator_comment=None,
+                updated_at=datetime.now(timezone.utc),
+            )
             .execution_options(synchronize_session=False)
         )
         if applied.rowcount != 1:
@@ -225,6 +230,8 @@ def update_product_for_seller(
             status="ON_MODERATION",
             blocking_reason_id=None,
             moderator_comment=None,
+            # Core UPDATE skips ORM onupdate — bump explicitly for MODERATED CAS on updated_at.
+            updated_at=datetime.now(timezone.utc),
         )
     if values:
         # CAS: concurrent HARD_BLOCKED must win — do not clear status / rewrite card fields.
@@ -806,10 +813,22 @@ def _ensure_blocking_reason(db: Session, reason_id: str) -> BlockingReason:
 _MODERATION_LOCK = threading.RLock()
 
 
+def _utc_naive(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
 def _validate_moderation_decision(payload: ModerationEventRequest) -> None:
     """Request-body rules run even when the product is already HARD_BLOCKED (immutability ≠ skip validation)."""
     if payload.event_type == "BLOCKED" and not payload.blocking_reason_id:
         raise _err(400, "validation_error", "blocking_reason_id is required for BLOCKED")
+
+
+# Test hook: runs after product read, before the MODERATED CAS UPDATE (unit Barrier TOCTOU).
+moderated_cas_probe = None
 
 
 def apply_moderation_event(db: Session, payload: ModerationEventRequest) -> dict:
@@ -839,35 +858,41 @@ def apply_moderation_event(db: Session, payload: ModerationEventRequest) -> dict
             return {"status": product.status, "product_id": product.id}, 200
 
         if payload.event_type == "MODERATED":
-            # Seller edit already persisted but PRODUCT_EDITED not delivered yet → refuse prior approve.
-            if has_pending_product_edited(db, product.id):
-                raise _err(
-                    409,
-                    "product_edited_pending",
-                    "Seller edit is pending delivery to moderation; approve would publish an unreviewed card",
+            if moderated_cas_probe is not None:
+                moderated_cas_probe(db, product)
+
+            expected = _utc_naive(payload.expected_updated_at)
+            # Pending PRODUCT_EDITED folded into the same UPDATE WHERE (no separate TOCTOU SELECT).
+            pending_edited = exists(
+                select(OutboxEvent.id).where(
+                    OutboxEvent.topic == "moderation",
+                    OutboxEvent.delivered_at.is_(None),
+                    OutboxEvent.payload_json.contains('"event_type": "PRODUCT_EDITED"'),
+                    OutboxEvent.payload_json.contains(f'"product_id": "{product.id}"'),
                 )
-            # Stale-approve guard only while awaiting review. Competing soft/hard may bump
-            # updated_at under the same lock; re-approve of MODERATED/BLOCKED must not 409.
-            # Moderation stamps occurred_at = claimed_at so post-claim seller edits are refused
-            # even after PRODUCT_EDITED has already left the outbox.
-            if product.status == "ON_MODERATION":
-                occurred = payload.occurred_at
-                if occurred.tzinfo is None:
-                    occurred = occurred.replace(tzinfo=timezone.utc)
-                product_updated = product.updated_at
-                if product_updated is not None:
-                    if product_updated.tzinfo is None:
-                        product_updated = product_updated.replace(tzinfo=timezone.utc)
-                    if product_updated > occurred:
-                        raise _err(
-                            409,
-                            "product_edited_pending",
-                            "Product changed after the moderation decision; approve would publish an unreviewed card",
-                        )
-            # Conditional write: a hard block committed under the lock is never overwritten.
+            )
+            where = [
+                Product.id == product.id,
+                Product.status != "HARD_BLOCKED",
+                ~pending_edited,
+            ]
+            if expected is not None:
+                # Atomic freshness: same UPDATE refuses if seller bumped updated_at (B2B clock).
+                where.append(Product.updated_at == expected)
+            elif product.status == "ON_MODERATION":
+                # Legacy fallback when Moderation omits expected_updated_at (direct API / old clients).
+                occurred = _utc_naive(payload.occurred_at)
+                product_updated = _utc_naive(product.updated_at)
+                if occurred is not None and product_updated is not None and product_updated > occurred:
+                    raise _err(
+                        409,
+                        "product_edited_pending",
+                        "Product changed after the moderation decision; approve would publish an unreviewed card",
+                    )
+
             cleared = db.execute(
                 update(Product)
-                .where(Product.id == product.id, Product.status != "HARD_BLOCKED")
+                .where(*where)
                 .values(
                     status="MODERATED",
                     blocking_reason_id=None,
@@ -877,6 +902,24 @@ def apply_moderation_event(db: Session, payload: ModerationEventRequest) -> dict
             )
             if cleared.rowcount != 1:
                 db.refresh(product)
+                if product.status == "HARD_BLOCKED":
+                    return {"status": product.status, "product_id": product.id}, 200
+                if (
+                    expected is not None
+                    or has_pending_product_edited(db, product.id)
+                    or (
+                        product.status == "ON_MODERATION"
+                        and expected is None
+                        and _utc_naive(product.updated_at)
+                        and _utc_naive(payload.occurred_at)
+                        and _utc_naive(product.updated_at) > _utc_naive(payload.occurred_at)
+                    )
+                ):
+                    raise _err(
+                        409,
+                        "product_edited_pending",
+                        "Product changed after the moderation decision; approve would publish an unreviewed card",
+                    )
                 return {"status": product.status, "product_id": product.id}, 200
             product.field_reports.clear()
             db.refresh(product)

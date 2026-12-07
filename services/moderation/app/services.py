@@ -201,19 +201,17 @@ def send_moderation_event(db: Session, card: ModerationCard, payload: dict, even
     db.add(event)
     db.flush()
 
-    # MODERATED: stamp occurred_at at claim time so B2B can refuse post-claim seller edits
-    # (updated_at > occurred_at) even when PRODUCT_EDITED already left the outbox.
-    if event_type == "MODERATED" and card.claimed_at is not None:
-        occurred = card.claimed_at
-        if occurred.tzinfo is None:
-            occurred = occurred.replace(tzinfo=timezone.utc)
-    else:
-        occurred = _now()
     request_payload = {
         **payload,
         "idempotency_key": event.idempotency_key,
-        "occurred_at": occurred.isoformat(),
+        "occurred_at": _now().isoformat(),
     }
+    # Echo B2B product.updated_at from the reviewed snapshot (same clock domain) for CAS — not Moderation wall clock.
+    if event_type == "MODERATED":
+        snap = card.json_after or {}
+        reviewed = snap.get("updated_at")
+        if isinstance(reviewed, str) and reviewed.strip():
+            request_payload["expected_updated_at"] = reviewed
     event.payload = request_payload
     db.flush()
 

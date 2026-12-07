@@ -50,9 +50,7 @@ def test_approve_transitions_to_moderated_and_emits_event(client, db_session, mo
     assert sent["json"]["moderator_comment"] == "ok"
     assert "idempotency_key" in sent["json"]
     assert "occurred_at" in sent["json"]
-    # Approve stamps B2B occurred_at at claim time (not send time) for stale-edit refusal.
-    assert card.claimed_at is not None
-    assert sent["json"]["occurred_at"].startswith(card.claimed_at.strftime("%Y-%m-%dT%H:%M:%S"))
+    assert sent["json"]["expected_updated_at"] == card.json_after["updated_at"]
     event = db_session.scalar(
         select(OutgoingModerationEvent).where(
             OutgoingModerationEvent.card_id == card.id,
