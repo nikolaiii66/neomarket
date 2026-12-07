@@ -227,17 +227,22 @@ def _available_skus(card: dict[str, Any]) -> list[dict[str, Any]]:
     return [s for s in card.get("skus", []) if int(s.get("active_quantity") or 0) > 0]
 
 
-def _sku_current_price(sku: dict[str, Any]) -> int:
-    """B2B ``price`` is the current (post-discount) shelf price in kopecks.
-
-    Reference ``like-Ocean/NeoMarket`` catalog ``min_price`` is ``min(SKU.price)`` over in-stock SKUs.
-    ``discount`` is a separate kopeck amount off that current price (strikethrough base = price + discount).
-    """
+def _sku_list_price(sku: dict[str, Any]) -> int:
+    """B2B ``price`` is the pre-discount list price (canon ``flows/b2b-flows.md:190–196``)."""
     return int(sku["price"])
 
 
+def _sku_discount(sku: dict[str, Any]) -> int:
+    return max(int(sku.get("discount") or 0), 0)
+
+
+def _sku_current_price(sku: dict[str, Any]) -> int:
+    """Buyer-facing current price: ``max(price − discount, 0)`` (``b2c-catalog-flows.md:333–339``)."""
+    return max(_sku_list_price(sku) - _sku_discount(sku), 0)
+
+
 def _price_anchor(skus: list[dict[str, Any]], *, allow_oos: bool = False) -> dict[str, Any] | None:
-    """SKU that defines card min_price/old_price: cheapest available *after discount* (B2B current price)."""
+    """SKU that defines card min_price/old_price: cheapest in-stock by *current* (after discount) price."""
     in_stock = [s for s in skus if int(s.get("active_quantity") or s.get("available_quantity") or 0) > 0]
     pool = in_stock if in_stock else (skus if allow_oos else [])
     if not pool:
@@ -252,12 +257,13 @@ def _card_min_price(card: dict[str, Any]) -> int | None:
 
 def _card_discount(card: dict[str, Any]) -> int:
     # Sort-by-discount ranks by the largest available SKU discount (existing CAT-01 behavior).
-    return max((int(s.get("discount") or 0) for s in _available_skus(card)), default=0)
+    return max((_sku_discount(s) for s in _available_skus(card)), default=0)
 
 
-def _b2b_list_price(price: int, discount: int) -> int | None:
-    """Strikethrough / base list price: B2B current ``price`` + ``discount`` kopecks."""
-    return price + discount if discount > 0 else None
+def _strikethrough_price(sku: dict[str, Any]) -> int | None:
+    """Strikethrough = B2B list ``price`` when discount > 0; otherwise absent."""
+    discount = _sku_discount(sku)
+    return _sku_list_price(sku) if discount > 0 else None
 
 
 def _serialize_card(
@@ -271,7 +277,7 @@ def _serialize_card(
     if anchor is None:
         return None
     min_price = _sku_current_price(anchor)
-    discount = int(anchor.get("discount") or 0)
+    discount = _sku_discount(anchor)
     has_stock = bool(_available_skus(card))
     images = _image_refs(
         [{"url": i["url"], "ordering": i.get("ordering", 0), "id": i.get("id"), "alt": i.get("alt")} for i in card.get("images", [])]
@@ -283,7 +289,7 @@ def _serialize_card(
         "slug": card.get("slug", ""),
         "min_price": min_price,
         "price": min_price,
-        "old_price": _b2b_list_price(min_price, discount),
+        "old_price": _strikethrough_price(anchor),
         "discount": discount,
         "has_stock": has_stock,
         "in_stock": has_stock,
@@ -311,16 +317,16 @@ def _sku_out(sku: dict[str, Any]) -> dict[str, Any]:
             for i in sku.get("images", [])
         ]
     )
-    price = _sku_current_price(sku)
-    discount = max(int(sku.get("discount") or 0), 0)
+    current = _sku_current_price(sku)
+    discount = _sku_discount(sku)
     available = max(int(sku.get("active_quantity") or 0), 0)
     characteristics = [{"name": c["name"], "value": c["value"]} for c in sku.get("characteristics", [])]
     payload = {
         "id": sku["id"],
         "name": sku["name"],
         "sku_code": sku.get("article") or sku["id"],
-        "price": price,
-        "old_price": _b2b_list_price(price, discount),
+        "price": current,
+        "old_price": _strikethrough_price(sku),
         "discount": discount,
         "available_quantity": available,
         "active_quantity": available,
