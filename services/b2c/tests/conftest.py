@@ -77,6 +77,8 @@ class FakeB2BCatalog:
         self.before_reserve = None
         self._reserve_results: dict[str, dict] = {}
         self._unreserved_orders: set[str] = set()
+        self._order_holds: dict[str, dict[str, int]] = {}
+        self._released_keys: set[str] = set()
 
     def register_remote_variant(self, *, product_id: str | None = None, sku_id: str | None = None, **sku_fields):
         """Register a storefront product+SKU that is not present in the B2C tables."""
@@ -188,6 +190,8 @@ class FakeB2BCatalog:
             raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "reserve down"})
         if self.before_reserve:
             self.before_reserve()
+        if idempotency_key in self._released_keys:
+            return {"reserved": False, "released": True, "code": "RESERVE_RELEASED"}
         if idempotency_key in self._reserve_results:
             return self._reserve_results[idempotency_key]
         self.db.expire_all()
@@ -223,6 +227,7 @@ class FakeB2BCatalog:
                 )
         if problems:
             return {"reserved": False, "failed_items": problems}
+        hold = self._order_holds.setdefault(order_id, {})
         for sku_id, qty in requested.items():
             sku = self.db.get(SKU, sku_id)
             remote = self.remote_skus.get(sku_id)
@@ -234,6 +239,7 @@ class FakeB2BCatalog:
                 remote["active_quantity"] = int(remote.get("active_quantity") or 0) - qty
             if sku is not None:
                 sku.reserved_quantity += qty
+            hold[sku_id] = hold.get(sku_id, 0) + qty
         self.db.commit()
         result = {"reserved": True}
         self._reserve_results[idempotency_key] = result
@@ -248,20 +254,17 @@ class FakeB2BCatalog:
             from fastapi import HTTPException
 
             raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "unreserve down"})
-        # Stale ack only short-circuits when nothing live is held for this order.
-        held = False
-        for item in items:
-            sku = self.db.get(SKU, item["sku_id"])
-            if sku is not None and sku.reserved_quantity > 0:
-                held = True
-                break
+        # Stale ack only short-circuits when this order has no live hold (per-order, not global SKU qty).
+        hold = self._order_holds.get(order_id) or {}
+        held = any(qty > 0 for qty in hold.values())
         if order_id in self._unreserved_orders and not held:
             return  # B2B unreserve is idempotent per order_id when no live hold remains
         self._unreserved_orders.add(order_id)
-        # Drop cached reserve confirmations for this order so a released hold is never treated as live.
+        # Tombstone reserve keys for this order (RESERVE_RELEASED on replay).
         stale_keys = {c["idempotency_key"] for c in self.reserve_calls if c["order_id"] == order_id}
         for key in stale_keys:
             self._reserve_results.pop(key, None)
+            self._released_keys.add(key)
         self.db.expire_all()
         for item in items:
             sku = self.db.get(SKU, item["sku_id"])
@@ -273,6 +276,10 @@ class FakeB2BCatalog:
                 self.stock[sku.id] += qty
             else:
                 sku.active_quantity += qty
+            if order_id in self._order_holds:
+                self._order_holds[order_id][item["sku_id"]] = max(
+                    0, self._order_holds[order_id].get(item["sku_id"], 0) - qty
+                )
         self.db.commit()
 
     def _fail_if_unavailable(self):

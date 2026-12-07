@@ -528,3 +528,37 @@ def test_rereserve_after_unreserve_cancel_releases_live_hold(
     replay = client.post(UNRESERVE, headers=b2c_headers, json={"order_id": order_id, "items": items})
     assert replay.status_code == 200
     assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 0, 5)
+
+
+def test_reserve_after_unreserve_same_key_returns_reserve_released(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """reserve(K) → unreserve → reserve(K) must be 409 RESERVE_RELEASED, stock unchanged."""
+    sku = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    order_id = str(uuid4())
+    key = str(uuid4())
+    items = [{"sku_id": sku["id"], "quantity": 2}]
+    assert (
+        client.post(
+            RESERVE,
+            headers=b2c_headers,
+            json={"idempotency_key": key, "order_id": order_id, "items": items},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            UNRESERVE, headers=b2c_headers, json={"order_id": order_id, "items": items}
+        ).status_code
+        == 200
+    )
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 0, 5)
+
+    again = client.post(
+        RESERVE,
+        headers=b2c_headers,
+        json={"idempotency_key": key, "order_id": order_id, "items": items},
+    )
+    assert again.status_code == 409
+    assert again.json()["code"] == "RESERVE_RELEASED"
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 0, 5)

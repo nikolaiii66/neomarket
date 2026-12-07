@@ -637,6 +637,15 @@ def create_order(
         idempotency_key=reserve_key,
         items=reserve_items,
     )
+    # Prior unreserve tombstoned this key — bump epoch and retry once with a fresh B2B key.
+    if reserve_result.get("released"):
+        _bump_reserve_epoch(db, order_id)
+        reserve_key = _b2b_idempotency_key(idempotency_key, order_id, _reserve_epoch(db, order_id))
+        reserve_result = b2b.reserve(
+            order_id=order_id,
+            idempotency_key=reserve_key,
+            items=reserve_items,
+        )
     if not reserve_result.get("reserved"):
         raise _err(
             409,
@@ -1013,5 +1022,11 @@ def handle_b2b_event(db: Session, payload: dict[str, Any]) -> dict:
     except IntegrityError:
         # Concurrent duplicate delivery raced past the pre-insert lookup.
         db.rollback()
-        raise _err(409, "DUPLICATE_EVENT", "idempotency_key already used")
+        still = db.scalar(
+            select(IncomingB2BEvent).where(IncomingB2BEvent.idempotency_key == idempotency_key)
+        )
+        if still is not None:
+            raise _err(409, "DUPLICATE_EVENT", "idempotency_key already used")
+        # No row after rollback — do not ack as delivered (would drop the event).
+        raise _err(500, "EVENT_APPLY_FAILED", "Could not persist B2B event")
     return {"status": "accepted"}

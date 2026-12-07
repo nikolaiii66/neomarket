@@ -139,3 +139,32 @@ def test_concurrent_seller_edit_does_not_clear_hard_blocked(file_db, moderation_
         headers=seller,
         json={"title": "Still blocked"},
     ).status_code == 403
+
+
+def test_concurrent_duplicate_moderation_event_one_204_one_409(file_db, moderation_headers):
+    """Two identical moderation deliveries: one 204, one 409 DUPLICATE_EVENT."""
+    client, factory = file_db
+    seller = {"Authorization": f"Bearer {create_access_token(str(uuid4()))}"}
+    with factory() as session:
+        category = Category(id=str(uuid4()), name="Phones")
+        session.add(category)
+        session.commit()
+        category_id = category.id
+
+    product = create_product(client, seller, category_id)
+    create_sku(client, seller, product["id"])
+    body = _event(product["id"], hard_block=False)
+    barrier = Barrier(2)
+
+    def post():
+        barrier.wait()
+        return client.post(EVENTS, headers=moderation_headers, json=body)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: post(), range(2)))
+
+    codes = sorted(r.status_code for r in results)
+    assert codes == [204, 409]
+    assert any(r.status_code == 409 and r.json().get("code") == "DUPLICATE_EVENT" for r in results)
+    data = client.get(f"/api/v1/products/{product['id']}", headers=seller).json()
+    assert data["status"] == "BLOCKED"

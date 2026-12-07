@@ -159,10 +159,17 @@ class HttpB2BCatalogApi:
         )
         if response.status_code == 200:
             return {"reserved": True}
-        if response.status_code in (404, 409):
+        if response.status_code == 409:
+            try:
+                body = response.json()
+            except ValueError:
+                body = {}
+            if isinstance(body, dict) and body.get("code") == "RESERVE_RELEASED":
+                return {"reserved": False, "released": True, "code": "RESERVE_RELEASED"}
+            return {"reserved": False, "failed_items": _failed_items(response, items)}
+        if response.status_code == 404:
             return {"reserved": False, "failed_items": _failed_items(response, items)}
         raise _b2b_unavailable()
-
     def unreserve(self, *, order_id: str, items: list[dict[str, Any]]) -> None:
         response = self._post_inventory("/api/v1/inventory/unreserve", {"order_id": order_id, "items": items})
         if response.status_code != 200:
