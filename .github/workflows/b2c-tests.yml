@@ -42,7 +42,7 @@ jobs:
         run: |
           python -m pytest -q \
             tests/test_us_ord_01_checkout.py \
-            -k "checkout_creates_paid_order_with_fixed_prices or partial_reserve_failure_returns_409 or idempotency_returns_existing_order or b2b_unavailable_returns_503 or reserves_stock_in_b2b or multi_item_reserve_failure or items_snapshot or requires_moderated or replay_by_another_buyer or concurrent_replay or blank_optional_lines or startup_upgrades or shortage_returns_reserve_failed_independent_of_snapshot or snapshot_at_current_price_confirms or invalid_order_body_returns_400 or empty_cart_with_nonempty_snapshot or loser_rereads_winner or released_reserve_is_requeryed or add_and_order_b2b_only_sku_without or reserve_released_bumps_epoch_and_retries_once or cancel_after_failed_write_replay_releases_live_reserve"
+            -k "checkout_creates_paid_order_with_fixed_prices or partial_reserve_failure_returns_409 or idempotency_returns_existing_order or b2b_unavailable_returns_503 or reserves_stock_in_b2b or multi_item_reserve_failure or items_snapshot or requires_moderated or replay_by_another_buyer or concurrent_replay or blank_optional_lines or startup_upgrades or shortage_returns_reserve_failed_independent_of_snapshot or snapshot_at_current_price_confirms or invalid_order_body_returns_400 or empty_cart_with_nonempty_snapshot or loser_rereads_winner or released_reserve_is_requeryed or add_and_order_b2b_only_sku_without or reserve_released_bumps_epoch_and_retries_once or cancel_after_failed_write_replay_releases_live_reserve or failed_commit_and_unreserve_leaves_pending_then_worker_clears or cart_validation_error_returns_422"
       - name: Run US-ORD-03 DoD tests
         run: |
           python -m pytest -q \

@@ -24,6 +24,7 @@ from app.models import (
     Order,
     OrderItem,
     PaymentMethod,
+    PendingReserveRelease,
     Product,
     ReserveKeyEpoch,
     SKU,
@@ -618,9 +619,15 @@ def create_order(
         replay = _replay_if_created(db, idempotency_key, buyer_id, req_hash)
         if replay is not None:
             return replay
+        issues = blocking or validation["issues"]
         raise HTTPException(
             status_code=422,
-            detail={**validation, "issues": blocking or validation["issues"]},
+            detail={
+                "code": "CART_INVALID",
+                "message": "Cart has blocking validation issues",
+                **validation,
+                "issues": issues,
+            },
         )
 
     order_id = _order_id_for(buyer_id, idempotency_key)
@@ -631,28 +638,35 @@ def create_order(
     for item in cart_items:
         totals[item.sku_id] = totals.get(item.sku_id, 0) + item.quantity
     reserve_items = [{"sku_id": sku_id, "quantity": qty} for sku_id, qty in totals.items()]
-    reserve_key = _b2b_idempotency_key(idempotency_key, order_id, _reserve_epoch(db, order_id))
-    reserve_result = b2b.reserve(
-        order_id=order_id,
-        idempotency_key=reserve_key,
-        items=reserve_items,
-    )
-    # Prior unreserve tombstoned this key — bump epoch and retry once with a fresh B2B key.
-    if reserve_result.get("released"):
-        _bump_reserve_epoch(db, order_id)
+    # Persist "must unreserve if order never lands" *before* calling B2B reserve (separate tx).
+    _record_pending_reserve(db, order_id, reserve_items)
+    try:
         reserve_key = _b2b_idempotency_key(idempotency_key, order_id, _reserve_epoch(db, order_id))
         reserve_result = b2b.reserve(
             order_id=order_id,
             idempotency_key=reserve_key,
             items=reserve_items,
         )
-    if not reserve_result.get("reserved"):
-        raise _err(
-            409,
-            "RESERVE_FAILED",
-            "Could not reserve stock for the order",
-            details={"failed_items": reserve_result.get("failed_items", [])},
-        )
+        # Prior unreserve tombstoned this key — bump epoch and retry once with a fresh B2B key.
+        if reserve_result.get("released"):
+            _bump_reserve_epoch(db, order_id)
+            reserve_key = _b2b_idempotency_key(idempotency_key, order_id, _reserve_epoch(db, order_id))
+            reserve_result = b2b.reserve(
+                order_id=order_id,
+                idempotency_key=reserve_key,
+                items=reserve_items,
+            )
+        if not reserve_result.get("reserved"):
+            raise _err(
+                409,
+                "RESERVE_FAILED",
+                "Could not reserve stock for the order",
+                details={"failed_items": reserve_result.get("failed_items", [])},
+            )
+    except Exception:
+        # Reserve did not stick (failure / outage): drop ledger — nothing to unreserve.
+        _clear_pending_reserve(db, order_id)
+        raise
 
     now = datetime.now(timezone.utc)
     order = Order(
@@ -704,23 +718,123 @@ def create_order(
         if winner is None:
             _release_reservation(db, b2b, order_id, reserve_items)
             raise
+        _clear_pending_reserve(db, order_id)
         return _replay_existing(db, winner, buyer_id, req_hash)
     except Exception:
         db.rollback()
         _release_reservation(db, b2b, order_id, reserve_items)
         raise
+    _clear_pending_reserve(db, order_id)
     return serialize_order(_load_order(db, order_id)), 201  # type: ignore[arg-type]
+
+
+def _side_session(db: Session) -> Session:
+    """Independent session on the same bind as ``db`` (survives request rollback; works in tests)."""
+    from sqlalchemy.orm import sessionmaker
+
+    return sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)()
+
+
+def _record_pending_reserve(db: Session, order_id: str, items: list[dict]) -> None:
+    """Separate transaction: mark that this order_id's B2B hold must be released if checkout dies."""
+    from app.config import settings
+
+    grace = max(float(settings.pending_reserve_grace_seconds), 0.0)
+    now = datetime.now(timezone.utc)
+    s = _side_session(db)
+    try:
+        row = s.get(PendingReserveRelease, order_id)
+        if row is None:
+            row = PendingReserveRelease(order_id=order_id)
+            s.add(row)
+        row.items_json = json.dumps(items)
+        row.attempts = 0
+        row.release_after = now + timedelta(seconds=grace)
+        row.created_at = now
+        s.commit()
+    finally:
+        s.close()
+
+
+def _clear_pending_reserve(db: Session, order_id: str) -> None:
+    s = _side_session(db)
+    try:
+        row = s.get(PendingReserveRelease, order_id)
+        if row is not None:
+            s.delete(row)
+            s.commit()
+    except Exception:
+        s.rollback()
+        logger.exception("failed to clear pending reserve for %s", order_id)
+    finally:
+        s.close()
+
+
+def _mark_pending_reserve_due(db: Session, order_id: str) -> None:
+    """Known checkout failure: allow the worker to release immediately (no crash grace)."""
+    now = datetime.now(timezone.utc)
+    s = _side_session(db)
+    try:
+        row = s.get(PendingReserveRelease, order_id)
+        if row is None:
+            return
+        row.release_after = now
+        s.commit()
+    finally:
+        s.close()
 
 
 def _release_reservation(db: Session, b2b: B2BClient, order_id: str, items: list[dict]) -> None:
     try:
         b2b.unreserve(order_id=order_id, items=items)
+        _clear_pending_reserve(db, order_id)
     except HTTPException:
         logger.error("could not release B2B reservation for failed order %s", order_id)
+        _mark_pending_reserve_due(db, order_id)
     try:
         _bump_reserve_epoch(db, order_id)
     except Exception:
         logger.error("could not bump reserve epoch for order %s", order_id)
+
+
+def process_pending_reserve_releases(db: Session, b2b: B2BClient) -> list[str]:
+    """Unreserve B2B holds whose order row never landed (ORD-01 dangling-reserve outbox)."""
+    now = datetime.now(timezone.utc)
+    due_ids = list(
+        db.scalars(
+            select(PendingReserveRelease.order_id).where(PendingReserveRelease.release_after <= now)
+        ).all()
+    )
+    released: list[str] = []
+    for order_id in due_ids:
+        try:
+            if db.get(Order, order_id) is not None:
+                _clear_pending_reserve(db, order_id)
+                continue
+            row = db.get(PendingReserveRelease, order_id)
+            if row is None:
+                continue
+            items = json.loads(row.items_json or "[]")
+            try:
+                b2b.unreserve(order_id=order_id, items=items)
+            except HTTPException:
+                row.attempts = int(row.attempts or 0) + 1
+                row.release_after = now + timedelta(seconds=_cancel_backoff_seconds(row.attempts))
+                db.commit()
+                continue
+            _clear_pending_reserve(db, order_id)
+            try:
+                _bump_reserve_epoch(db, order_id)
+            except Exception:
+                logger.error("could not bump reserve epoch after dangling release %s", order_id)
+            released.append(order_id)
+        except Exception:
+            logger.exception("dangling reserve release skipped for order %s", order_id)
+            try:
+                db.rollback()
+            except Exception:
+                pass
+    return released
 
 
 # Buyer-facing cancel: CANCEL_PENDING is in-progress — buyer re-request is refused (worker retries unreserve).

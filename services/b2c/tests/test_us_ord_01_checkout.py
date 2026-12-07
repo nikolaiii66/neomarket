@@ -283,6 +283,10 @@ def test_cart_validation_error_returns_422(
         json={"address_id": address.id, "payment_method_id": payment_method.id},
     )
     assert response.status_code == 422
+    body = response.json()
+    assert body["code"] == "CART_INVALID"
+    assert body["message"]
+    assert "is_valid" in body and "cart" in body and "issues" in body
 
 
 def test_order_not_authorized_returns_401(client, address, payment_method):
@@ -759,3 +763,43 @@ def test_reserve_released_bumps_epoch_and_retries_once(
     assert any(k != first_key for k in keys)
     db_session.refresh(sku)
     assert sku.reserved_quantity == cart_with_item["item"].quantity
+
+
+def test_failed_commit_and_unreserve_leaves_pending_then_worker_clears(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, monkeypatch
+):
+    """commit fails + unreserve fails ⇒ pending ledger; worker recovers hold when B2B is up."""
+    from sqlalchemy.orm import Session
+
+    from app.models import Order, PendingReserveRelease
+    from app.services import _order_id_for, process_pending_reserve_releases
+
+    key = str(uuid.uuid4())
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+    real_commit = Session.commit
+    blow_once = {"armed": True}
+
+    def flaky_commit(self):
+        if blow_once["armed"] and any(isinstance(obj, Order) for obj in self.new):
+            blow_once["armed"] = False
+            raise RuntimeError("order write failed")
+        return real_commit(self)
+
+    monkeypatch.setattr(Session, "commit", flaky_commit)
+    b2b_catalog.fail_unreserve = True
+    with pytest.raises(RuntimeError, match="order write failed"):
+        checkout(client, auth_headers, address, payment_method, key=key)
+
+    pending = db_session.get(PendingReserveRelease, order_id)
+    assert pending is not None, "dangling-reserve outbox must survive failed unreserve"
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty
+
+    b2b_catalog.fail_unreserve = False
+    released = process_pending_reserve_releases(db_session, b2b_catalog)
+    assert order_id in released
+    assert db_session.get(PendingReserveRelease, order_id) is None
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == 0
