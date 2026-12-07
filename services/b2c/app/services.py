@@ -10,7 +10,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 logger = logging.getLogger(__name__)
 
 from fastapi import HTTPException
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -638,150 +638,193 @@ def create_order(
     for item in cart_items:
         totals[item.sku_id] = totals.get(item.sku_id, 0) + item.quantity
     reserve_items = [{"sku_id": sku_id, "quantity": qty} for sku_id, qty in totals.items()]
-    # Persist "must unreserve if order never lands" *before* calling B2B reserve (separate tx).
+    # Same-session commit before reserve (no second connection — avoids SQLite "database is locked").
     _record_pending_reserve(db, order_id, reserve_items)
+
     try:
+        _perform_reserve(db, b2b, idempotency_key, order_id, reserve_items)
+    except HTTPException as exc:
+        detail = exc.detail if isinstance(exc.detail, dict) else {}
+        if exc.status_code == 409 and detail.get("code") == "RESERVE_FAILED":
+            # Definite refusal — no live hold.
+            _clear_pending_reserve(db, order_id)
+            raise
+        # Uncertain (503 / transport): B2B may have reserved — leave ledger, due immediately.
+        _mark_pending_reserve_due(db, order_id)
+        raise
+    except Exception:
+        _mark_pending_reserve_due(db, order_id)
+        raise
+
+    claim_retries = 0
+    while True:
+        now = datetime.now(timezone.utc)
+        order = Order(
+            id=order_id,
+            buyer_id=buyer_id,
+            status="PAID",
+            number=f"NM-{now.strftime('%Y%m%d')}-{order_id[:8]}",
+            address_id=address.id,
+            payment_method_id=payment.id,
+            comment=payload.get("comment"),
+            idempotency_key=idempotency_key,
+            idempotency_request_hash=req_hash,
+            paid_at=now,
+            delivery_cost=0,
+        )
+        append_status_history(order, "PAID")
+        subtotal = 0
+        for item in cart_items:
+            data = enrichment[item.sku_id]
+            # Buyer pays what the card showed: max(price − discount, 0) (b2b-flows.md:196, catalog-flows:333–339).
+            unit_price = max(int(data["price"]) - int(data.get("discount") or 0), 0)
+            line_total = unit_price * item.quantity
+            subtotal += line_total
+            product_title = data["product_title"]
+            sku_name = data["sku_name"]
+            order.items.append(
+                OrderItem(
+                    sku_id=item.sku_id,
+                    product_id=data["product_id"],
+                    name=f"{product_title} — {sku_name}",
+                    product_title=product_title,
+                    sku_name=sku_name,
+                    sku_code=data["sku_code"],
+                    quantity=item.quantity,
+                    unit_price=unit_price,
+                    line_total=line_total,
+                    image_url=(data["image"] or {}).get("url") if data.get("image") else None,
+                )
+            )
+            db.delete(item)
+        order.subtotal = subtotal
+        order.total = subtotal
+        db.add(order)
+        # Same transaction: claim the pending row (worker uses the same DELETE claim).
+        claimed = db.execute(
+            delete(PendingReserveRelease)
+            .where(PendingReserveRelease.order_id == order_id)
+            .execution_options(synchronize_session=False)
+        )
+        if claimed.rowcount != 1:
+            db.rollback()
+            # Worker already released the hold — never commit an order without a live reserve.
+            if claim_retries >= 1:
+                raise _err(409, "RESERVE_FAILED", "Could not reserve stock for the order")
+            claim_retries += 1
+            _bump_reserve_epoch(db, order_id)
+            _record_pending_reserve(db, order_id, reserve_items)
+            try:
+                _perform_reserve(db, b2b, idempotency_key, order_id, reserve_items)
+            except HTTPException as exc:
+                detail = exc.detail if isinstance(exc.detail, dict) else {}
+                if exc.status_code == 409 and detail.get("code") == "RESERVE_FAILED":
+                    _clear_pending_reserve(db, order_id)
+                    raise
+                _mark_pending_reserve_due(db, order_id)
+                raise
+            # Reload cart lines after rollback wiped pending deletes.
+            cart_items = list(db.scalars(_cart_query(buyer_id, None)).all())
+            if not cart_items:
+                replay = _replay_if_created(db, idempotency_key, buyer_id, req_hash)
+                if replay is not None:
+                    return replay
+                _clear_pending_reserve(db, order_id)
+                raise _err(400, "INVALID_REQUEST", "Cart is empty")
+            continue
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            winner = _order_by_idempotency_key(db, idempotency_key)
+            if winner is None:
+                _release_reservation(db, b2b, order_id, reserve_items)
+                raise
+            # Winner owns the order_id hold; drop our pending if still present.
+            _clear_pending_reserve(db, order_id)
+            return _replay_existing(db, winner, buyer_id, req_hash)
+        except Exception:
+            db.rollback()
+            _release_reservation(db, b2b, order_id, reserve_items)
+            raise
+        return serialize_order(_load_order(db, order_id)), 201  # type: ignore[arg-type]
+
+
+def _perform_reserve(
+    db: Session, b2b: B2BClient, idempotency_key: str, order_id: str, reserve_items: list[dict]
+) -> None:
+    reserve_key = _b2b_idempotency_key(idempotency_key, order_id, _reserve_epoch(db, order_id))
+    reserve_result = b2b.reserve(
+        order_id=order_id,
+        idempotency_key=reserve_key,
+        items=reserve_items,
+    )
+    if reserve_result.get("released"):
+        _bump_reserve_epoch(db, order_id)
         reserve_key = _b2b_idempotency_key(idempotency_key, order_id, _reserve_epoch(db, order_id))
         reserve_result = b2b.reserve(
             order_id=order_id,
             idempotency_key=reserve_key,
             items=reserve_items,
         )
-        # Prior unreserve tombstoned this key — bump epoch and retry once with a fresh B2B key.
-        if reserve_result.get("released"):
-            _bump_reserve_epoch(db, order_id)
-            reserve_key = _b2b_idempotency_key(idempotency_key, order_id, _reserve_epoch(db, order_id))
-            reserve_result = b2b.reserve(
-                order_id=order_id,
-                idempotency_key=reserve_key,
-                items=reserve_items,
-            )
-        if not reserve_result.get("reserved"):
-            raise _err(
-                409,
-                "RESERVE_FAILED",
-                "Could not reserve stock for the order",
-                details={"failed_items": reserve_result.get("failed_items", [])},
-            )
-    except Exception:
-        # Reserve did not stick (failure / outage): drop ledger — nothing to unreserve.
-        _clear_pending_reserve(db, order_id)
-        raise
-
-    now = datetime.now(timezone.utc)
-    order = Order(
-        id=order_id,
-        buyer_id=buyer_id,
-        status="PAID",
-        number=f"NM-{now.strftime('%Y%m%d')}-{order_id[:8]}",
-        address_id=address.id,
-        payment_method_id=payment.id,
-        comment=payload.get("comment"),
-        idempotency_key=idempotency_key,
-        idempotency_request_hash=req_hash,
-        paid_at=now,
-        delivery_cost=0,
-    )
-    append_status_history(order, "PAID")
-    subtotal = 0
-    for item in cart_items:
-        data = enrichment[item.sku_id]
-        unit_price = int(data["price"])
-        line_total = unit_price * item.quantity
-        subtotal += line_total
-        product_title = data["product_title"]
-        sku_name = data["sku_name"]
-        order.items.append(
-            OrderItem(
-                sku_id=item.sku_id,
-                product_id=data["product_id"],
-                name=f"{product_title} — {sku_name}",
-                product_title=product_title,
-                sku_name=sku_name,
-                sku_code=data["sku_code"],
-                quantity=item.quantity,
-                unit_price=unit_price,
-                line_total=line_total,
-                image_url=(data["image"] or {}).get("url") if data.get("image") else None,
-            )
+    if not reserve_result.get("reserved"):
+        raise _err(
+            409,
+            "RESERVE_FAILED",
+            "Could not reserve stock for the order",
+            details={"failed_items": reserve_result.get("failed_items", [])},
         )
-        db.delete(item)
-    order.subtotal = subtotal
-    order.total = subtotal
-    db.add(order)
-    try:
-        db.commit()
-    except IntegrityError:
-        # A concurrent request with the same key won the unique constraint: hand back its order.
-        db.rollback()
-        winner = _order_by_idempotency_key(db, idempotency_key)
-        if winner is None:
-            _release_reservation(db, b2b, order_id, reserve_items)
-            raise
-        _clear_pending_reserve(db, order_id)
-        return _replay_existing(db, winner, buyer_id, req_hash)
-    except Exception:
-        db.rollback()
-        _release_reservation(db, b2b, order_id, reserve_items)
-        raise
-    _clear_pending_reserve(db, order_id)
-    return serialize_order(_load_order(db, order_id)), 201  # type: ignore[arg-type]
 
 
-def _side_session(db: Session) -> Session:
-    """Independent session on the same bind as ``db`` (survives request rollback; works in tests)."""
-    from sqlalchemy.orm import sessionmaker
-
-    return sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)()
+def _utc_naive(dt: datetime | None = None) -> datetime:
+    """SQLite drops tzinfo; keep naive UTC everywhere for pending-reserve comparisons."""
+    value = dt or datetime.now(timezone.utc)
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
 
 
 def _record_pending_reserve(db: Session, order_id: str, items: list[dict]) -> None:
-    """Separate transaction: mark that this order_id's B2B hold must be released if checkout dies."""
+    """Commit pending-reserve outbox (+ local SKU upserts) in the request session before reserve."""
     from app.config import settings
 
     grace = max(float(settings.pending_reserve_grace_seconds), 0.0)
-    now = datetime.now(timezone.utc)
-    s = _side_session(db)
-    try:
-        row = s.get(PendingReserveRelease, order_id)
-        if row is None:
-            row = PendingReserveRelease(order_id=order_id)
-            s.add(row)
-        row.items_json = json.dumps(items)
-        row.attempts = 0
-        row.release_after = now + timedelta(seconds=grace)
-        row.created_at = now
-        s.commit()
-    finally:
-        s.close()
+    now = _utc_naive()
+    row = db.get(PendingReserveRelease, order_id)
+    if row is None:
+        row = PendingReserveRelease(order_id=order_id)
+        db.add(row)
+    row.items_json = json.dumps(items)
+    row.attempts = 0
+    row.release_after = now + timedelta(seconds=grace)
+    row.created_at = now
+    db.commit()
 
 
 def _clear_pending_reserve(db: Session, order_id: str) -> None:
-    s = _side_session(db)
     try:
-        row = s.get(PendingReserveRelease, order_id)
-        if row is not None:
-            s.delete(row)
-            s.commit()
+        db.execute(
+            delete(PendingReserveRelease)
+            .where(PendingReserveRelease.order_id == order_id)
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
     except Exception:
-        s.rollback()
+        db.rollback()
         logger.exception("failed to clear pending reserve for %s", order_id)
-    finally:
-        s.close()
 
 
 def _mark_pending_reserve_due(db: Session, order_id: str) -> None:
-    """Known checkout failure: allow the worker to release immediately (no crash grace)."""
-    now = datetime.now(timezone.utc)
-    s = _side_session(db)
+    """Allow the worker to release immediately (known failure / uncertain reserve outcome)."""
+    row = db.get(PendingReserveRelease, order_id)
+    if row is None:
+        return
+    row.release_after = _utc_naive()
     try:
-        row = s.get(PendingReserveRelease, order_id)
-        if row is None:
-            return
-        row.release_after = now
-        s.commit()
-    finally:
-        s.close()
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("failed to mark pending reserve due for %s", order_id)
 
 
 def _release_reservation(db: Session, b2b: B2BClient, order_id: str, items: list[dict]) -> None:
@@ -798,31 +841,41 @@ def _release_reservation(db: Session, b2b: B2BClient, order_id: str, items: list
 
 
 def process_pending_reserve_releases(db: Session, b2b: B2BClient) -> list[str]:
-    """Unreserve B2B holds whose order row never landed (ORD-01 dangling-reserve outbox)."""
-    now = datetime.now(timezone.utc)
-    due_ids = list(
-        db.scalars(
-            select(PendingReserveRelease.order_id).where(PendingReserveRelease.release_after <= now)
-        ).all()
-    )
+    """Claim-then-unreserve dangling holds. Claim is DELETE by order_id after due check (no Order TOCTOU)."""
+    now = _utc_naive()
+    rows = list(db.scalars(select(PendingReserveRelease)).all())
     released: list[str] = []
-    for order_id in due_ids:
+    for row in rows:
+        order_id = row.order_id
         try:
-            if db.get(Order, order_id) is not None:
-                _clear_pending_reserve(db, order_id)
-                continue
-            row = db.get(PendingReserveRelease, order_id)
-            if row is None:
+            due = _utc_naive(row.release_after) if row.release_after is not None else now
+            if due > now:
                 continue
             items = json.loads(row.items_json or "[]")
+            attempts = int(row.attempts or 0)
+            # Claim: delete only this row; synchronize_session=False avoids naive/aware ORM eval.
+            claimed = db.execute(
+                delete(PendingReserveRelease)
+                .where(PendingReserveRelease.order_id == order_id)
+                .execution_options(synchronize_session=False)
+            )
+            db.commit()
+            if claimed.rowcount != 1:
+                continue
             try:
                 b2b.unreserve(order_id=order_id, items=items)
             except HTTPException:
-                row.attempts = int(row.attempts or 0) + 1
-                row.release_after = now + timedelta(seconds=_cancel_backoff_seconds(row.attempts))
+                db.add(
+                    PendingReserveRelease(
+                        order_id=order_id,
+                        items_json=json.dumps(items),
+                        attempts=attempts + 1,
+                        release_after=now + timedelta(seconds=_cancel_backoff_seconds(attempts + 1)),
+                        created_at=now,
+                    )
+                )
                 db.commit()
                 continue
-            _clear_pending_reserve(db, order_id)
             try:
                 _bump_reserve_epoch(db, order_id)
             except Exception:

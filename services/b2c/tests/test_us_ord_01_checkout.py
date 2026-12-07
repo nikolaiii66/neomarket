@@ -1,6 +1,9 @@
 """US-ORD-01: checkout — fixed prices, all-or-nothing reserve, idempotency."""
 
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import httpx
 import pytest
@@ -12,9 +15,26 @@ from app.auth import create_access_token
 from app.b2b_client import B2BClient, set_b2b_client
 from app.config import settings
 from app.db import Base, ensure_columns
-from app.models import Address, Buyer, CartItem, Order, OrderItem
+from app.models import Address, Buyer, CartItem, Order, OrderItem, PendingReserveRelease
 from app.schemas import AddressResponse
 from app.services import _b2b_idempotency_key, _request_hash
+
+
+@pytest.fixture()
+def db_session(tmp_path):
+    """File SQLite — concurrency/lock bugs are invisible on StaticPool in-memory DBs."""
+    engine = create_engine(
+        f"sqlite+pysqlite:///{tmp_path}/ord01.db",
+        connect_args={"check_same_thread": False},
+    )
+    TestingSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    Base.metadata.create_all(bind=engine)
+    session = TestingSession()
+    try:
+        yield session
+    finally:
+        session.close()
+        engine.dispose()
 
 
 def checkout(client, headers, address, payment_method, key=None, **extra):
@@ -771,7 +791,6 @@ def test_failed_commit_and_unreserve_leaves_pending_then_worker_clears(
     """commit fails + unreserve fails ⇒ pending ledger; worker recovers hold when B2B is up."""
     from sqlalchemy.orm import Session
 
-    from app.models import Order, PendingReserveRelease
     from app.services import _order_id_for, process_pending_reserve_releases
 
     key = str(uuid.uuid4())
@@ -782,6 +801,7 @@ def test_failed_commit_and_unreserve_leaves_pending_then_worker_clears(
     blow_once = {"armed": True}
 
     def flaky_commit(self):
+        # Only blow up the final order commit (pending-reserve commits must succeed).
         if blow_once["armed"] and any(isinstance(obj, Order) for obj in self.new):
             blow_once["armed"] = False
             raise RuntimeError("order write failed")
@@ -792,6 +812,7 @@ def test_failed_commit_and_unreserve_leaves_pending_then_worker_clears(
     with pytest.raises(RuntimeError, match="order write failed"):
         checkout(client, auth_headers, address, payment_method, key=key)
 
+    db_session.expire_all()
     pending = db_session.get(PendingReserveRelease, order_id)
     assert pending is not None, "dangling-reserve outbox must survive failed unreserve"
     db_session.refresh(sku)
@@ -803,3 +824,113 @@ def test_failed_commit_and_unreserve_leaves_pending_then_worker_clears(
     assert db_session.get(PendingReserveRelease, order_id) is None
     db_session.refresh(sku)
     assert sku.reserved_quantity == 0
+
+
+def test_checkout_with_divergent_b2b_stock_does_not_lock_file_sqlite(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session
+):
+    """Repro #56 regression: file SQLite + ensure_local_sku flush must not deadlock on pending write."""
+    sku = cart_with_item["sku"]
+    b2b_catalog.stock[sku.id] = sku.active_quantity + 7
+    started = time.monotonic()
+    response = checkout(client, auth_headers, address, payment_method)
+    elapsed = time.monotonic() - started
+    assert response.status_code == 201, response.text
+    assert elapsed < 1.0, f"checkout locked/hung for {elapsed:.2f}s"
+
+
+def test_uncertain_reserve_timeout_keeps_pending_then_worker_releases(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, monkeypatch
+):
+    """503/timeout during reserve leaves pending due; worker frees the hold when B2B recovers."""
+    from fastapi import HTTPException
+
+    from app.services import _order_id_for, process_pending_reserve_releases
+
+    key = str(uuid.uuid4())
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+    sku = cart_with_item["sku"]
+    original = b2b_catalog.reserve
+
+    def boom(*, order_id, idempotency_key, items):
+        # Simulate "maybe reserved" uncertainty after a live hold was taken.
+        result = original(order_id=order_id, idempotency_key=idempotency_key, items=items)
+        raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "timeout after reserve"})
+
+    b2b_catalog.reserve = boom  # type: ignore[method-assign]
+    response = checkout(client, auth_headers, address, payment_method, key=key)
+    assert response.status_code == 503
+    db_session.expire_all()
+    pending = db_session.get(PendingReserveRelease, order_id)
+    assert pending is not None
+    assert sku.reserved_quantity == cart_with_item["item"].quantity
+
+    b2b_catalog.reserve = original  # type: ignore[method-assign]
+    released = process_pending_reserve_releases(db_session, b2b_catalog)
+    assert order_id in released
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == 0
+    assert db_session.get(Order, order_id) is None
+
+
+def test_worker_checkout_race_never_leaves_order_without_reserve(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, monkeypatch
+):
+    """Barrier race: either PAID+hold or neither — never an order after worker released the hold."""
+    from app.services import _order_id_for, process_pending_reserve_releases
+
+    key = str(uuid.uuid4())
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+    sku = cart_with_item["sku"]
+    barrier = Barrier(2)
+    original_record = None
+
+    import app.services as services
+
+    real_record = services._record_pending_reserve
+
+    def record_and_sync(db, oid, items):
+        real_record(db, oid, items)
+        # Make the row immediately due so the worker can claim it in the race window.
+        row = db.get(PendingReserveRelease, oid)
+        row.release_after = row.created_at
+        db.commit()
+        barrier.wait(timeout=5)
+
+    monkeypatch.setattr(services, "_record_pending_reserve", record_and_sync)
+
+    outcomes: dict[str, object] = {}
+
+    def do_checkout():
+        try:
+            outcomes["checkout"] = checkout(client, auth_headers, address, payment_method, key=key)
+        except Exception as exc:  # noqa: BLE001
+            outcomes["checkout_exc"] = exc
+
+    def do_worker():
+        barrier.wait(timeout=5)
+        # Separate session on the same file DB (true multi-connection race).
+        Session = sessionmaker(bind=db_session.get_bind(), autoflush=False, autocommit=False)
+        with Session() as worker_db:
+            outcomes["released"] = process_pending_reserve_releases(worker_db, b2b_catalog)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(do_checkout)
+        f2 = pool.submit(do_worker)
+        f1.result(timeout=10)
+        f2.result(timeout=10)
+
+    db_session.expire_all()
+    order = db_session.get(Order, order_id)
+    db_session.refresh(sku)
+    if order is not None:
+        assert order.status == "PAID"
+        assert sku.reserved_quantity == cart_with_item["item"].quantity
+        resp = outcomes.get("checkout")
+        assert resp is not None and resp.status_code == 201
+    else:
+        assert sku.reserved_quantity == 0
+        # Checkout lost the claim race or got RESERVE_FAILED / error — must not be 201 with no hold.
+        resp = outcomes.get("checkout")
+        if resp is not None:
+            assert resp.status_code != 201
