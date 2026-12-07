@@ -10,6 +10,11 @@ class Settings(BaseSettings):
     b2b_base_url: str = "http://localhost:8001"
     b2b_service_key: str = "b2c-service-key"
     b2b_timeout_seconds: float = 3.0
+    # CANCEL_PENDING unreserve worker (disable in tests via CANCEL_WORKER_ENABLED=false).
+    cancel_worker_enabled: bool = True
+    cancel_worker_interval_seconds: float = 2.0
+    cancel_retry_base_seconds: float = 2.0
+    cancel_retry_max_seconds: float = 60.0
 
 
 settings = Settings()

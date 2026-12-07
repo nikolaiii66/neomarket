@@ -3,14 +3,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 logger = logging.getLogger(__name__)
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -741,13 +741,52 @@ def _load_order_for_cancel(db: Session, order_id: str) -> Order | None:
     )
 
 
-def retry_cancel_unreserve(db: Session, b2b: B2BClient, order_id: str) -> dict:
+def _cancel_backoff_seconds(attempts: int) -> float:
+    from app.config import settings
+
+    base = max(float(settings.cancel_retry_base_seconds), 0.1)
+    cap = max(float(settings.cancel_retry_max_seconds), base)
+    return min(cap, base * (2 ** max(attempts - 1, 0)))
+
+
+def _claim_cancel_pending(db: Session, order_id: str) -> Order | None:
+    """Atomic claim: only one worker processes a CANCEL_PENDING order until next_retry_at."""
+    now = datetime.now(timezone.utc)
+    order = _load_order_for_cancel(db, order_id)
+    if order is None or order.status != "CANCEL_PENDING":
+        return None
+    due = order.cancel_next_retry_at
+    if due is not None:
+        if due.tzinfo is None:
+            due = due.replace(tzinfo=timezone.utc)
+        if due > now:
+            return None
+    attempts = int(order.cancel_attempts or 0) + 1
+    next_at = now + timedelta(seconds=_cancel_backoff_seconds(attempts))
+    claimed = db.execute(
+        update(Order)
+        .where(
+            Order.id == order_id,
+            Order.status == "CANCEL_PENDING",
+            (Order.cancel_next_retry_at.is_(None)) | (Order.cancel_next_retry_at <= now),
+        )
+        .values(cancel_attempts=attempts, cancel_next_retry_at=next_at, updated_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
+        return None
+    db.commit()
+    return _load_order_for_cancel(db, order_id)
+
+
+def retry_cancel_unreserve(db: Session, b2b: B2BClient, order_id: str, *, claim: bool = False) -> dict:
     """Internal/worker path: finish a CANCEL_PENDING cancel by calling B2B unreserve again.
 
     Buyer ``POST .../cancel`` must not do this — while cancel is in progress the buyer gets 409
     with ``current_status: CANCEL_PENDING``. Warehouse retry stays service-side (OpenAPI worker).
+    Batch worker passes ``claim=True`` for atomic lease; explicit single-order retry does not.
     """
-    order = _load_order_for_cancel(db, order_id)
+    order = _claim_cancel_pending(db, order_id) if claim else _load_order_for_cancel(db, order_id)
     if order is None:
         raise _err(404, "NOT_FOUND", "Order not found")
     if order.status != "CANCEL_PENDING":
@@ -770,24 +809,41 @@ def retry_cancel_unreserve(db: Session, b2b: B2BClient, order_id: str) -> dict:
         return serialize_order(_load_order_for_cancel(db, order_id))  # type: ignore[arg-type]
     order.status = "CANCELLED"
     order.updated_at = datetime.now(timezone.utc)
+    order.cancel_next_retry_at = None
     append_status_history(order, "CANCELLED", reason=order.cancel_reason)
     db.commit()
     return serialize_order(_load_order_for_cancel(db, order_id))  # type: ignore[arg-type]
 
 
 def process_pending_cancel_retries(db: Session, b2b: B2BClient) -> list[str]:
-    """Retry unreserve for all CANCEL_PENDING orders (background / internal worker).
+    """Retry unreserve for due CANCEL_PENDING orders (background / internal worker).
 
-    Completes cancel when B2B recovers **without** a new buyer request.
+    Completes cancel when B2B recovers **without** a new buyer request. One order's failure
+    must not abort the rest of the batch.
     """
+    now = datetime.now(timezone.utc)
     pending_ids = list(
-        db.scalars(select(Order.id).where(Order.status == "CANCEL_PENDING").order_by(Order.updated_at)).all()
+        db.scalars(
+            select(Order.id)
+            .where(
+                Order.status == "CANCEL_PENDING",
+                (Order.cancel_next_retry_at.is_(None)) | (Order.cancel_next_retry_at <= now),
+            )
+            .order_by(Order.updated_at)
+        ).all()
     )
     cancelled: list[str] = []
     for order_id in pending_ids:
-        result = retry_cancel_unreserve(db, b2b, order_id)
-        if result.get("status") == "CANCELLED":
-            cancelled.append(order_id)
+        try:
+            result = retry_cancel_unreserve(db, b2b, order_id, claim=True)
+            if result.get("status") == "CANCELLED":
+                cancelled.append(order_id)
+        except Exception:
+            logger.exception("cancel retry skipped for order %s", order_id)
+            try:
+                db.rollback()
+            except Exception:
+                pass
     return cancelled
 
 

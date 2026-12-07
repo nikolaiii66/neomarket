@@ -12,7 +12,10 @@ from app.routes import router
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    start_cancel_worker()
+    from app.config import settings
+
+    if settings.cancel_worker_enabled:
+        start_cancel_worker(interval_seconds=settings.cancel_worker_interval_seconds)
     try:
         yield
     finally:
