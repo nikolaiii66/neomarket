@@ -48,28 +48,57 @@ def get_card_by_id(db: Session, ticket_id: str) -> ModerationCard | None:
     return db.get(ModerationCard, ticket_id)
 
 
-def _require_card(card: ModerationCard | None) -> ModerationCard:
+def _decision_codes(*, via_ticket: bool) -> dict[str, str]:
+    """OpenAPI Error.example uses TICKET_WRONG_STATUS on the ticket surface; product route stays PRODUCT_*."""
+    if via_ticket:
+        return {
+            "not_found": "TICKET_NOT_FOUND",
+            "wrong_status": "TICKET_WRONG_STATUS",
+            "not_assigned": "TICKET_NOT_ASSIGNED",
+        }
+    return {
+        "not_found": "PRODUCT_NOT_FOUND",
+        "wrong_status": "PRODUCT_WRONG_STATUS",
+        "not_assigned": "PRODUCT_NOT_ASSIGNED",
+    }
+
+
+def _require_card(card: ModerationCard | None, *, via_ticket: bool = False) -> ModerationCard:
     if card is None:
-        raise _http_error(404, "NOT_FOUND", "Product not found in moderation queue")
+        raise _http_error(
+            404,
+            _decision_codes(via_ticket=via_ticket)["not_found"],
+            "Product not found in moderation queue",
+        )
     return card
 
 
-def _assert_decision_preconditions(card: ModerationCard, moderator_id: str, *, approve: bool = False) -> None:
+def _assert_decision_preconditions(
+    card: ModerationCard, moderator_id: str, *, approve: bool = False, via_ticket: bool = False
+) -> None:
     """Status codes: a card of another moderator is 403; a card in the wrong state is 409.
 
     Approving a HARD_BLOCKED card is a state conflict (409, code HARD_BLOCKED) on both approve routes;
     block/decline keep the 403 that US-MOD-05 defines for any modification of a hard-blocked product.
+    Ticket vs product routes use distinct OpenAPI codes (TICKET_* / PRODUCT_*).
     """
+    codes = _decision_codes(via_ticket=via_ticket)
     if card.status == ModerationCard.Status.HARD_BLOCKED:
         raise _http_error(409 if approve else 403, "HARD_BLOCKED", "Product is permanently blocked")
     if card.status != ModerationCard.Status.IN_REVIEW:
-        raise _http_error(409, "INVALID_STATUS", "Product is not in review status")
+        raise _http_error(409, codes["wrong_status"], "Product is not in review status")
     if card.assigned_moderator_id != moderator_id:
-        raise _http_error(403, "NOT_ASSIGNED", "This moderation card is not assigned to you")
+        raise _http_error(403, codes["not_assigned"], "This moderation card is not assigned to you")
 
 
 def _claim_decision(
-    db: Session, card: ModerationCard, moderator_id: str, new_status: str, *, approve: bool = False
+    db: Session,
+    card: ModerationCard,
+    moderator_id: str,
+    new_status: str,
+    *,
+    approve: bool = False,
+    via_ticket: bool = False,
 ) -> None:
     """Atomically moves IN_REVIEW -> new_status for the assigned moderator (compare-and-set).
 
@@ -92,8 +121,12 @@ def _claim_decision(
     if claimed.rowcount != 1:
         db.rollback()
         db.refresh(card)
-        _assert_decision_preconditions(card, moderator_id, approve=approve)
-        raise _http_error(409, "INVALID_STATUS", "Product is not in review status")
+        _assert_decision_preconditions(card, moderator_id, approve=approve, via_ticket=via_ticket)
+        raise _http_error(
+            409,
+            _decision_codes(via_ticket=via_ticket)["wrong_status"],
+            "Product is not in review status",
+        )
     db.refresh(card)
 
 
@@ -207,14 +240,18 @@ def approve_card(
     comment: str | None = None,
     protocol_response: bool,
 ) -> dict:
+    via_ticket = ticket_id is not None
     card = _require_card(
-        get_card_by_id(db, ticket_id) if ticket_id else get_card_by_product(db, product_id or "")
+        get_card_by_id(db, ticket_id) if ticket_id else get_card_by_product(db, product_id or ""),
+        via_ticket=via_ticket,
     )
-    _assert_decision_preconditions(card, moderator_id, approve=True)
+    _assert_decision_preconditions(card, moderator_id, approve=True, via_ticket=via_ticket)
     if not has_skus(card.json_after or {}):
         raise _http_error(409, "NO_SKUS", "Product has no SKUs, cannot approve")
 
-    _claim_decision(db, card, moderator_id, ModerationCard.Status.MODERATED, approve=True)
+    _claim_decision(
+        db, card, moderator_id, ModerationCard.Status.MODERATED, approve=True, via_ticket=via_ticket
+    )
     card.decision_at = _now()
     card.decision_comment = (comment or "").strip()
     card.blocking_reason_id = None
@@ -265,10 +302,12 @@ def decline_card(
     payload: dict,
     protocol_response: bool,
 ) -> dict:
+    via_ticket = ticket_id is not None
     card = _require_card(
-        get_card_by_id(db, ticket_id) if ticket_id else get_card_by_product(db, product_id or "")
+        get_card_by_id(db, ticket_id) if ticket_id else get_card_by_product(db, product_id or ""),
+        via_ticket=via_ticket,
     )
-    _assert_decision_preconditions(card, moderator_id)
+    _assert_decision_preconditions(card, moderator_id, via_ticket=via_ticket)
 
     reason = resolve_blocking_reason(db, payload)
     field_reports = normalize_field_reports(payload.get("field_reports"))
@@ -278,6 +317,7 @@ def decline_card(
         card,
         moderator_id,
         ModerationCard.Status.HARD_BLOCKED if reason.hard_block else ModerationCard.Status.BLOCKED,
+        via_ticket=via_ticket,
     )
     card.decision_at = _now()
     card.decision_comment = str(payload.get("moderator_comment") or payload.get("comment") or "").strip()
@@ -355,7 +395,7 @@ def claim_next(
 
 
 def get_ticket_detail(db: Session, ticket_id: str) -> dict:
-    card = _require_card(get_card_by_id(db, ticket_id))
+    card = _require_card(get_card_by_id(db, ticket_id), via_ticket=True)
     return serialize_ticket_detail(card)
 
 

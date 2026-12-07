@@ -87,7 +87,7 @@ def test_approve_others_card_returns_403(client, db_session) -> None:
     )
 
     assert response.status_code == 403
-    assert response.json()["code"] == "NOT_ASSIGNED"
+    assert response.json()["code"] == "PRODUCT_NOT_ASSIGNED"
 
 
 def test_approve_after_edited_returns_409(client, db_session) -> None:
@@ -121,7 +121,7 @@ def test_approve_after_edited_returns_409(client, db_session) -> None:
     )
 
     assert response.status_code == 409
-    assert response.json()["code"] == "INVALID_STATUS"
+    assert response.json()["code"] == "PRODUCT_WRONG_STATUS"
 
 
 def test_approve_without_sku_returns_409(client, db_session) -> None:
@@ -247,19 +247,20 @@ def test_failed_block_delivery_keeps_ticket_in_review(client, db_session, b2b_re
 
 @pytest.mark.parametrize("route", ["product", "ticket"])
 @pytest.mark.parametrize(
-    ("status", "own_card", "expected_status", "expected_code"),
+    ("status", "own_card", "expected_status", "product_code", "ticket_code"),
     [
-        (ModerationCard.Status.IN_REVIEW, False, 403, "NOT_ASSIGNED"),
-        (ModerationCard.Status.HARD_BLOCKED, True, 409, "HARD_BLOCKED"),
-        (ModerationCard.Status.HARD_BLOCKED, False, 409, "HARD_BLOCKED"),
-        (ModerationCard.Status.PENDING, True, 409, "INVALID_STATUS"),
-        (ModerationCard.Status.MODERATED, True, 409, "INVALID_STATUS"),
+        (ModerationCard.Status.IN_REVIEW, False, 403, "PRODUCT_NOT_ASSIGNED", "TICKET_NOT_ASSIGNED"),
+        (ModerationCard.Status.HARD_BLOCKED, True, 409, "HARD_BLOCKED", "HARD_BLOCKED"),
+        (ModerationCard.Status.HARD_BLOCKED, False, 409, "HARD_BLOCKED", "HARD_BLOCKED"),
+        (ModerationCard.Status.PENDING, True, 409, "PRODUCT_WRONG_STATUS", "TICKET_WRONG_STATUS"),
+        (ModerationCard.Status.MODERATED, True, 409, "PRODUCT_WRONG_STATUS", "TICKET_WRONG_STATUS"),
     ],
     ids=["foreign-moderator", "hard-blocked", "hard-blocked-foreign", "pending", "already-moderated"],
 )
-def test_approve_status_codes_are_aligned_on_both_routes(
-    client, db_session, route, status, own_card, expected_status, expected_code
+def test_approve_status_codes_per_openapi_ticket_vs_product_route(
+    client, db_session, route, status, own_card, expected_status, product_code, ticket_code
 ) -> None:
+    """OpenAPI Error.example is TICKET_WRONG_STATUS on tickets; product route uses PRODUCT_* codes."""
     owner = str(uuid.uuid4())
     card = make_card(db_session, moderator_id=owner, status=status)
     caller = owner if own_card else str(uuid.uuid4())
@@ -268,7 +269,7 @@ def test_approve_status_codes_are_aligned_on_both_routes(
     response = client.post(path, json={}, headers=moderator_headers(caller))
 
     assert response.status_code == expected_status
-    assert response.json()["code"] == expected_code
+    assert response.json()["code"] == (ticket_code if route == "ticket" else product_code)
 
 
 def test_verified_jwt_is_the_only_identity_when_insecure_auth_is_off(client, db_session, monkeypatch) -> None:
@@ -284,3 +285,39 @@ def test_verified_jwt_is_the_only_identity_when_insecure_auth_is_off(client, db_
     assert client.post(path, json={}, headers={"Authorization": f"Bearer {forged}"}).status_code == 401
     signed = {"Authorization": f"Bearer {create_access_token(moderator_id)}"}
     assert client.post(path, json={}, headers=signed).status_code == 200
+
+
+def test_concurrent_seller_edit_and_approve_on_sqlite_does_not_publish_edited_card(
+    concurrent_env, monkeypatch
+) -> None:
+    """On file-backed SQLite: B2B refuses stale approve while seller edit is pending — card stays unreviewed."""
+    client, Session, recipient = concurrent_env
+    moderator_id = str(uuid.uuid4())
+    with Session() as db:
+        card = make_card(db, moderator_id=moderator_id, status=ModerationCard.Status.IN_REVIEW)
+        card_id = card.id
+
+    recipient.status_code = 409
+    recipient.response_json = {
+        "code": "product_edited_pending",
+        "message": "Seller edit is pending delivery to moderation; approve would publish an unreviewed card",
+    }
+    monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
+
+    response = client.post(
+        f"/api/v1/tickets/{card_id}/approve",
+        json={},
+        headers=moderator_headers(moderator_id),
+    )
+    assert response.status_code == 409
+    assert response.json()["code"] == "PRODUCT_CHANGED"
+    with Session() as db:
+        final = db.get(ModerationCard, card_id)
+        assert final.status == ModerationCard.Status.IN_REVIEW
+        delivered = db.scalars(
+            select(OutgoingModerationEvent).where(
+                OutgoingModerationEvent.card_id == card_id,
+                OutgoingModerationEvent.delivered.is_(True),
+            )
+        ).all()
+        assert delivered == []
