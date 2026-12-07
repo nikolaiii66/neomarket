@@ -920,6 +920,10 @@ def test_worker_checkout_race_never_leaves_order_without_reserve(
         f1.result(timeout=10)
         f2.result(timeout=10)
 
+    try:
+        db_session.rollback()
+    except Exception:
+        pass
     db_session.expire_all()
     order = db_session.get(Order, order_id)
     db_session.refresh(sku)

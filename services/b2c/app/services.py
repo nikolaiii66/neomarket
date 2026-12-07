@@ -414,12 +414,22 @@ def _reserve_epoch(db: Session, order_id: str) -> int:
 
 def _bump_reserve_epoch(db: Session, order_id: str) -> None:
     """After releasing a hold, next reserve must not reuse B2B's cached confirmation for the old key."""
-    row = db.get(ReserveKeyEpoch, order_id)
-    if row is None:
-        db.add(ReserveKeyEpoch(order_id=order_id, epoch=1))
-    else:
-        row.epoch = int(row.epoch) + 1
-    db.commit()
+    try:
+        row = db.get(ReserveKeyEpoch, order_id)
+        if row is None:
+            db.add(ReserveKeyEpoch(order_id=order_id, epoch=1))
+        else:
+            row.epoch = int(row.epoch) + 1
+        db.commit()
+    except IntegrityError:
+        # Concurrent first bump for the same order_id — re-read and increment.
+        db.rollback()
+        row = db.get(ReserveKeyEpoch, order_id)
+        if row is None:
+            db.add(ReserveKeyEpoch(order_id=order_id, epoch=1))
+        else:
+            row.epoch = int(row.epoch) + 1
+        db.commit()
 
 
 def _b2b_idempotency_key(idempotency_key: str, order_id: str, epoch: int = 0) -> str:
