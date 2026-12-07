@@ -292,13 +292,15 @@ class PendingReserveRelease(Base):
 
     Written in a separate transaction *before* ``reserve``; cleared after a successful order commit.
     The cancel/reserve worker releases rows with no Order (immediate after a known write failure,
-    or after ``release_after`` for crashed processes).
+    or after ``release_after`` for crashed processes). ``epoch`` matches ``ReserveKeyEpoch`` at
+    record time so a late unreserve cannot free a newer PAID hold for the same order_id.
     """
 
     __tablename__ = "pending_reserve_releases"
 
     order_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     items_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    epoch: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     release_after: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
