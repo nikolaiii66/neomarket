@@ -140,8 +140,14 @@ def normalize_field_reports(raw: list[Any] | None) -> list[dict]:
         if not isinstance(item, dict):
             raise _http_error(400, "INVALID_FIELD_REPORTS", "field_reports must contain field_path and message")
         field_path = item.get("field_path") or item.get("field_name")
-        message = item.get("message") or item.get("comment")
-        if not field_path or not message:
+        # Prefer explicit message; comment is an alias. Empty string "" is valid (OpenAPI no minLength).
+        if "message" in item and item["message"] is not None:
+            message = item["message"]
+        elif "comment" in item and item["comment"] is not None:
+            message = item["comment"]
+        else:
+            message = None
+        if not field_path or message is None:
             raise _http_error(400, "INVALID_FIELD_REPORTS", "field_reports must contain field_path and message")
         severity = item.get("severity") or "ERROR"
         if severity not in {"INFO", "WARNING", "ERROR"}:
