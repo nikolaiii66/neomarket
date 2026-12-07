@@ -106,19 +106,29 @@ def test_b2b_out_of_stock_event_reaches_cart_and_patch_qty_409(stack):
     assert reserved.status_code == 200, reserved.text
     assert reserved.json().get("status") == "RESERVED"
 
-    # Wait until B2C has applied the outbox event (GET cart shows OUT_OF_STOCK).
+    # Prove the outbox event landed in B2C (not just live B2B stock on GET cart).
     deadline = time.time() + 20
-    item = None
+    event_seen = False
     while time.time() < deadline:
-        cart = httpx.get(stack["b2c"] + "/api/v1/cart", headers=session_headers)
-        assert cart.status_code == 200, cart.text
-        items = cart.json()["items"]
-        assert len(items) == 1
-        item = items[0]
-        if item.get("unavailable_reason") == "OUT_OF_STOCK":
+        with sqlite3.connect(stack["b2c_db"]) as conn:
+            row = conn.execute(
+                "SELECT event_type, sku_id FROM incoming_b2b_events WHERE sku_id = ? AND event_type = ?",
+                (sku_id, "SKU_OUT_OF_STOCK"),
+            ).fetchone()
+            local_qty = conn.execute(
+                "SELECT active_quantity FROM skus WHERE id = ?", (sku_id,)
+            ).fetchone()
+        if row is not None and local_qty is not None and int(local_qty[0]) == 0:
+            event_seen = True
             break
         time.sleep(0.3)
-    assert item is not None
+    assert event_seen, "B2C must accept SKU_OUT_OF_STOCK via outbox before cart assertions"
+
+    cart = httpx.get(stack["b2c"] + "/api/v1/cart", headers=session_headers)
+    assert cart.status_code == 200, cart.text
+    items = cart.json()["items"]
+    assert len(items) == 1
+    item = items[0]
     assert item["sku_id"] == sku_id
     assert item["is_available"] is False
     assert item["unavailable_reason"] == "OUT_OF_STOCK"

@@ -148,7 +148,11 @@ def _build_cart_response(
             sku_code = data["sku_code"]
             image = data["image"]
             available_qty = int(data["active_quantity"])
-            unit_price = int(data["price"]) if data["live"] else item.unit_price_at_add
+            unit_price = (
+                max(int(data["price"]) - int(data.get("discount") or 0), 0)
+                if data["live"]
+                else item.unit_price_at_add
+            )
         else:
             product_id = item.sku.product_id
             name = "Unavailable"
@@ -242,7 +246,7 @@ def add_cart_item(
                 session_id=session_id,
                 sku_id=sku_id,
                 quantity=quantity,
-                unit_price_at_add=int(data["price"]),
+                unit_price_at_add=max(int(data["price"]) - int(data.get("discount") or 0), 0),
             )
         )
     db.commit()
@@ -343,14 +347,15 @@ def validate_cart(
             else:
                 issues.append({"sku_id": item.sku_id, "type": "OUT_OF_STOCK", "message": "Out of stock"})
                 continue
-        if int(data["price"]) != item.unit_price_at_add:
+        current = max(int(data["price"]) - int(data.get("discount") or 0), 0)
+        if current != item.unit_price_at_add:
             issues.append(
                 {
                     "sku_id": item.sku_id,
                     "type": "PRICE_CHANGED",
                     "message": "Price changed",
                     "old_value": item.unit_price_at_add,
-                    "new_value": int(data["price"]),
+                    "new_value": current,
                 }
             )
     return {"is_valid": len(issues) == 0 and bool(items), "cart": cart, "issues": issues}
@@ -478,7 +483,10 @@ def _snapshot_mismatches(snapshot: list[dict], cart_items: list[CartItem], enric
     current: dict[str, dict] = {}
     for item in cart_items:
         data = enrichment.get(item.sku_id)
-        price = int(data["price"]) if data and data.get("live") and data.get("price") is not None else item.unit_price_at_add
+        if data and data.get("live") and data.get("price") is not None:
+            price = max(int(data["price"]) - int(data.get("discount") or 0), 0)
+        else:
+            price = item.unit_price_at_add
         entry = current.setdefault(item.sku_id, {"quantity": 0, "unit_price": price})
         entry["quantity"] += item.quantity
     mismatches = []
