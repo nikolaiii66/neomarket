@@ -94,7 +94,7 @@ class FakeB2BCatalog:
             "active_quantity": sku_fields.get("stock", 5),
             "article": sku_fields.get("article", "REMOTE"),
             "images": sku_fields.get("images", [{"id": str(_uuid.uuid4()), "url": "/s3/remote.jpg", "ordering": 0}]),
-            "characteristics": [],
+            "characteristics": sku_fields.get("sku_characteristics", []),
         }
         card = {
             "id": product_id,
@@ -105,7 +105,7 @@ class FakeB2BCatalog:
             "description": "",
             "status": sku_fields.get("status", "MODERATED"),
             "images": sku["images"],
-            "characteristics": [],
+            "characteristics": sku_fields.get("characteristics", []),
             "skus": [sku],
             "created_at": "2024-01-01T00:00:00+00:00",
             "updated_at": "2024-01-01T00:00:00+00:00",
@@ -352,11 +352,26 @@ class FakeB2BCatalog:
             return aliases.get(key, key)
 
         matched = []
+        cat_id = one("category_id")
+        subtree = self._subtree(cat_id) if cat_id else set()
+
+        def _pairs(card):
+            pairs = {(norm_key(c["name"]), c["value"].strip().casefold()) for c in card["characteristics"]}
+            for sku in card["skus"]:
+                pairs |= {(norm_key(c["name"]), c["value"].strip().casefold()) for c in sku["characteristics"]}
+            return pairs
+
+        wanted = {
+            norm_key(k[len("filters[") : -1]): {v.strip().casefold() for v in vs}
+            for k, vs in q.items()
+            if k.startswith("filters[")
+        }
+
         for product in self.db.query(Product).all():
             card, visible = self._card(product)
             if not visible:
                 continue
-            if one("category_id") and product.category_id not in self._subtree(one("category_id")):
+            if cat_id and product.category_id not in subtree:
                 continue
             if one("seller_id") and product.seller_id != one("seller_id"):
                 continue
@@ -369,33 +384,77 @@ class FakeB2BCatalog:
                 continue
             if one("max_price") is not None and price > int(one("max_price")):
                 continue
-            pairs = {(norm_key(c["name"]), c["value"].strip().casefold()) for c in card["characteristics"]}
-            for sku in card["skus"]:
-                pairs |= {(norm_key(c["name"]), c["value"].strip().casefold()) for c in sku["characteristics"]}
-            wanted = {
-                norm_key(k[len("filters[") : -1]): {v.strip().casefold() for v in vs}
-                for k, vs in q.items()
-                if k.startswith("filters[")
-            }
-            if not all(any((k, v) in pairs for v in vals) for k, vals in wanted.items()):
+            if wanted and not all(any((k, v) in _pairs(card) for v in vals) for k, vals in wanted.items()):
                 continue
             reserved = sum(s.reserved_quantity for s in product.skus)
-            matched.append((product, price, reserved))
-        matched.sort(key=lambda m: (m[0].created_at, m[0].id), reverse=True)
+            matched.append(
+                {
+                    "id": product.id,
+                    "title": product.title,
+                    "slug": product.slug,
+                    "status": "MODERATED",
+                    "category_id": product.category_id,
+                    "min_price": price,
+                    "cover_image": None,
+                    "created_at": product.created_at.isoformat(),
+                    "_sort_price": price,
+                    "_sort_reserved": reserved,
+                    "_sort_created": product.created_at.isoformat(),
+                }
+            )
+
+        # Products that exist only in B2B (no local Category / Product rows).
+        for card in self.remote_products.values():
+            if card.get("status") != "MODERATED":
+                continue
+            if not any(int(s.get("active_quantity") or 0) > 0 for s in card.get("skus", [])):
+                continue
+            if cat_id and card["category_id"] not in subtree and card["category_id"] != cat_id:
+                continue
+            if one("seller_id") and card.get("seller_id") != one("seller_id"):
+                continue
+            if one("search"):
+                needle = one("search").lower()
+                if needle not in card.get("title", "").lower() and needle not in card.get("description", "").lower():
+                    continue
+            in_stock = [s for s in card["skus"] if int(s.get("active_quantity") or 0) > 0]
+            price = min(int(s["price"]) for s in in_stock)
+            if one("min_price") is not None and price < int(one("min_price")):
+                continue
+            if one("max_price") is not None and price > int(one("max_price")):
+                continue
+            if wanted and not all(any((k, v) in _pairs(card) for v in vals) for k, vals in wanted.items()):
+                continue
+            matched.append(
+                {
+                    "id": card["id"],
+                    "title": card["title"],
+                    "slug": card.get("slug", ""),
+                    "status": "MODERATED",
+                    "category_id": card["category_id"],
+                    "min_price": price,
+                    "cover_image": None,
+                    "created_at": card.get("created_at", "2024-01-01T00:00:00+00:00"),
+                    "_sort_price": price,
+                    "_sort_reserved": 0,
+                    "_sort_created": card.get("created_at", "2024-01-01T00:00:00+00:00"),
+                }
+            )
+
+        matched.sort(key=lambda m: (m["_sort_created"], m["id"]), reverse=True)
         sort = one("sort", "created_desc")
         if sort == "price_asc":
-            matched.sort(key=lambda m: m[1])
+            matched.sort(key=lambda m: m["_sort_price"])
         elif sort == "price_desc":
-            matched.sort(key=lambda m: m[1], reverse=True)
+            matched.sort(key=lambda m: m["_sort_price"], reverse=True)
         elif sort == "popular":
-            matched.sort(key=lambda m: m[2], reverse=True)
+            matched.sort(key=lambda m: m["_sort_reserved"], reverse=True)
         limit, offset = int(one("limit", 20)), int(one("offset", 0))
+        page = matched[offset : offset + limit]
         return {
             "items": [
-                {"id": p.id, "title": p.title, "slug": p.slug, "status": "MODERATED",
-                 "category_id": p.category_id, "min_price": price, "cover_image": None,
-                 "created_at": p.created_at.isoformat()}
-                for p, price, _ in matched[offset : offset + limit]
+                {k: v for k, v in row.items() if not k.startswith("_")}
+                for row in page
             ],
             "total_count": len(matched),
             "limit": limit,
