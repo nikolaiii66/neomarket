@@ -399,3 +399,59 @@ def test_incomplete_decision_on_hard_blocked_returns_400(
     data = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()
     assert data["status"] == "HARD_BLOCKED"
     assert data["moderator_comment"] == "Blurry product photos"
+
+
+def test_wrong_types_on_moderation_event_return_400_unchanged(
+    client, auth_headers, category_id, moderation_headers
+):
+    """Wrong types/formats → 400; no silent coercion; product unchanged (arbiter B2B-09)."""
+    product = create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product["id"])
+    before = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()
+
+    coerced_hard = _event_body(product["id"])
+    coerced_hard["hard_block"] = 1  # must not coerce to True
+    coerced_comment = _event_body(
+        product["id"], field_reports=[{"field_name": "title", "comment": 123}]
+    )
+    coerced_mod_comment = _event_body(product["id"])
+    coerced_mod_comment["moderator_comment"] = ["not", "a", "string"]
+
+    for body in (coerced_hard, coerced_comment, coerced_mod_comment):
+        response = client.post(EVENTS, headers=moderation_headers, json=body)
+        assert response.status_code == 400, body
+        assert response.json()["code"] == "VALIDATION_ERROR"
+
+    after = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()
+    assert after["status"] == before["status"]
+    assert after["field_reports"] == []
+    assert after["moderator_comment"] == before.get("moderator_comment")
+
+
+def test_seller_edit_cas_keeps_hard_blocked_when_orm_stale(
+    client, auth_headers, category_id, moderation_headers, db_session
+):
+    """If the seller session still sees MODERATED but DB is HARD_BLOCKED, CAS must refuse."""
+    from app import services
+    from app.models import Product
+
+    product = create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product["id"])
+    moderate_product(client, moderation_headers, product["id"], "BLOCKED", hard_block=True)
+
+    # Stale ORM view: pretend we loaded the card before the hard block.
+    row = db_session.get(Product, product["id"])
+    assert row.status == "HARD_BLOCKED"
+    row.status = "MODERATED"
+    seller_id = row.seller_id
+
+    with pytest.raises(Exception) as excinfo:
+        services.update_product_for_seller(
+            db_session, seller_id, product["id"], title="Should not stick"
+        )
+    assert excinfo.value.status_code == 403
+
+    db_session.expire_all()
+    fresh = db_session.get(Product, product["id"])
+    assert fresh.status == "HARD_BLOCKED"
+    assert fresh.title != "Should not stick"

@@ -90,3 +90,52 @@ def test_concurrent_hard_block_wins_over_approve_and_soft(file_db, moderation_he
     assert data["status"] == "HARD_BLOCKED"
     # Seller mutations stay forbidden after the race.
     assert client.delete(f"/api/v1/products/{product['id']}", headers=seller).status_code == 403
+
+
+def test_concurrent_seller_edit_does_not_clear_hard_blocked(file_db, moderation_headers):
+    """Seller PATCH racing a hard block must not clear HARD_BLOCKED (CAS)."""
+    client, factory = file_db
+    seller = {"Authorization": f"Bearer {create_access_token(str(uuid4()))}"}
+    with factory() as session:
+        category = Category(id=str(uuid4()), name="Phones")
+        session.add(category)
+        session.commit()
+        category_id = category.id
+
+    product = create_product(client, seller, category_id)
+    create_sku(client, seller, product["id"])
+    moderate_product(client, moderation_headers, product["id"], "MODERATED")
+
+    barrier = Barrier(2)
+
+    def hard_block():
+        barrier.wait()
+        return client.post(
+            EVENTS,
+            headers=moderation_headers,
+            json=_event(product["id"], hard_block=True),
+        )
+
+    def seller_edit():
+        barrier.wait()
+        return client.patch(
+            f"/api/v1/products/{product['id']}",
+            headers=seller,
+            json={"title": "Hijacked after hard block"},
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_hard = pool.submit(hard_block)
+        f_edit = pool.submit(seller_edit)
+        hard_r, edit_r = f_hard.result(), f_edit.result()
+
+    assert hard_r.status_code == 204
+    assert edit_r.status_code in {200, 403}
+    data = client.get(f"/api/v1/products/{product['id']}", headers=seller).json()
+    assert data["status"] == "HARD_BLOCKED"
+    # Follow-up seller mutation stays forbidden.
+    assert client.patch(
+        f"/api/v1/products/{product['id']}",
+        headers=seller,
+        json={"title": "Still blocked"},
+    ).status_code == 403
