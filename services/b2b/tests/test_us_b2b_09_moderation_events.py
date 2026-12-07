@@ -90,9 +90,18 @@ def test_approve_refused_while_product_edited_pending_delivery(
 def test_approve_refused_when_updated_after_claim_even_if_outbox_cleared(
     client, auth_headers, category_id, moderation_headers, db_session, monkeypatch
 ):
-    """Claim-time occurred_at < product.updated_at → 409 even after PRODUCT_EDITED left the outbox."""
+    """expected_updated_at from pre-edit snapshot → 409 after seller edit even if outbox drained."""
+    from app.models import Product
+
     product = create_product(client, auth_headers, category_id)
     create_sku(client, auth_headers, product["id"])
+    db_session.expire_all()
+    reviewed_at = db_session.get(Product, product["id"]).updated_at
+    if reviewed_at.tzinfo is None:
+        reviewed_iso = reviewed_at.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
+    else:
+        reviewed_iso = reviewed_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
     monkeypatch.setattr(settings, "moderation_base_url", "")
     edited = client.put(
         f"/api/v1/products/{product['id']}",
@@ -108,7 +117,7 @@ def test_approve_refused_when_updated_after_claim_even_if_outbox_cleared(
     db_session.commit()
 
     stale = _event_body(product["id"], "MODERATED")
-    stale["occurred_at"] = "2020-01-01T00:00:00+00:00"
+    stale["expected_updated_at"] = reviewed_iso
     refused = client.post(EVENTS, headers=moderation_headers, json=stale)
     assert refused.status_code == 409
     assert refused.json()["code"] == "product_edited_pending"

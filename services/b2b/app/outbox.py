@@ -27,6 +27,17 @@ B2C_EVENTS_PATH = "/api/v1/b2b/events"
 DEFAULT_QUEUE_PRIORITY = 3
 
 
+def _snapshot_updated_at(value: datetime | None) -> str | None:
+    """RFC3339 UTC so Moderation can echo expected_updated_at for B2B CAS (same clock domain)."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    else:
+        value = value.astimezone(timezone.utc)
+    return value.isoformat().replace("+00:00", "Z")
+
+
 def moderation_snapshot(product: Product) -> dict:
     """Seller-private fields (cost_price, reserved_quantity) are intentionally left out."""
     return {
@@ -34,6 +45,7 @@ def moderation_snapshot(product: Product) -> dict:
         "title": product.title,
         "description": product.description,
         "category_id": product.category_id,
+        "updated_at": _snapshot_updated_at(product.updated_at),
         "images": [
             {"url": i.url, "ordering": i.ordering} for i in sorted(product.images, key=lambda x: x.ordering)
         ],

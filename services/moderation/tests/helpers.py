@@ -35,7 +35,10 @@ def make_card(
     if json_after is not None:
         card.json_after = json_after
     else:
-        card.json_after = {"skus": skus if skus is not None else [{"id": str(uuid.uuid4())}]}
+        card.json_after = {
+            "skus": skus if skus is not None else [{"id": str(uuid.uuid4())}],
+            "updated_at": now.isoformat().replace("+00:00", "Z"),
+        }
     db_session.add(card)
     db_session.commit()
     db_session.refresh(card)
