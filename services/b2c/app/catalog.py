@@ -90,6 +90,8 @@ class CatalogFilter:
     price_max: int | None = None
     seller_id: str | None = None
     attributes: dict[str, list[str]] = field(default_factory=dict)
+    # Flat ``x=v`` candidates: applied only when ``x`` is a known facet attr for the category.
+    flat_attributes: dict[str, list[str]] = field(default_factory=dict)
 
     def to_b2b_params(self) -> list[tuple[str, str]]:
         params: list[tuple[str, str]] = []
@@ -104,7 +106,6 @@ class CatalogFilter:
         for key, values in self.attributes.items():
             params.extend((f"filters[{key}]", value) for value in values)
         return params
-
 
 def _parse_uuid(raw: str, name: str) -> str:
     try:
@@ -156,11 +157,14 @@ def parse_catalog_filter(
     - ``filter[attributes][x]=v`` / ``filter[price_min]=…`` (protocols deepObject)
     - ``filters[x]=v`` (canon deepObject, ``flows/b2c-catalog-flows.md:67``)
     - ``filters=<JSON>`` (canon facets OpenAPI)
-    - flat ``x=v`` for facets and product list when ``allow_flat_attributes=True`` (reserved keys excluded)
+    - flat ``x=v`` when ``allow_flat_attributes=True`` — stored as candidates; only known
+      facet attribute names for the category become real filters (see
+      ``materialize_flat_attributes``). Canonical forms still accept unknown names.
     """
     flat: dict[str, str] = {}
     obj: dict[str, str] = {}
     attributes: dict[str, list[str]] = {}
+    flat_attributes: dict[str, list[str]] = {}
     for key, value in query_items:
         if key in {"category_id", "price_min", "price_max", "seller_id"}:
             flat[key] = value
@@ -192,8 +196,9 @@ def parse_catalog_filter(
                 obj[name] = value
             continue
         if allow_flat_attributes and key not in _RESERVED_QUERY_KEYS and not key.startswith("filter"):
-            # Facets OpenAPI: brand=Apple&color=Black (apis/b2c/catalog/openapi.yaml:681).
-            _merge_attribute(attributes, key, value)
+            # Facets OpenAPI flat form (brand=Apple). Unknown keys stay candidates until
+            # materialize_flat_attributes checks them against known facet names.
+            _merge_attribute(flat_attributes, key, value)
     merged = {**flat, **obj}
     return CatalogFilter(
         category_id=_parse_uuid(merged["category_id"], "category_id") if "category_id" in merged else None,
@@ -201,8 +206,102 @@ def parse_catalog_filter(
         price_max=_parse_price(merged["price_max"], "price_max") if "price_max" in merged else None,
         seller_id=_parse_uuid(merged["seller_id"], "seller_id") if "seller_id" in merged else None,
         attributes={k: [v for v in vs if v.strip()] for k, vs in attributes.items() if any(v.strip() for v in vs)},
+        flat_attributes={
+            k: [v for v in vs if v.strip()] for k, vs in flat_attributes.items() if any(v.strip() for v in vs)
+        },
     )
 
+
+def _known_facet_attribute_keys_from_filters(filters: list[CategoryFilter]) -> set[str]:
+    keys: set[str] = set()
+    for filt in filters:
+        keys.add(_norm_key(filt.slug or ""))
+        keys.add(_norm_key(filt.name or ""))
+    return keys - {""}
+
+
+def _known_facet_attribute_keys_from_cards(cards: list[dict[str, Any]]) -> set[str]:
+    keys: set[str] = set()
+    for card in cards:
+        for c in card.get("characteristics", []):
+            keys.add(_norm_key(str(c.get("name") or "")))
+        for sku in card.get("skus", []):
+            for c in sku.get("characteristics", []):
+                keys.add(_norm_key(str(c.get("name") or "")))
+    return keys - {""}
+
+
+def _category_pool_cards(
+    db: Session,
+    b2b: B2BClient,
+    catalog_filter: CatalogFilter,
+    *,
+    search: str | None = None,
+) -> list[dict[str, Any]]:
+    """Visible cards for category/price/seller (no attribute filters) — same pool facets use."""
+    base = CatalogFilter(
+        category_id=catalog_filter.category_id,
+        price_min=catalog_filter.price_min,
+        price_max=catalog_filter.price_max,
+        seller_id=catalog_filter.seller_id,
+        attributes={},
+    )
+    params = base.to_b2b_params()
+    if search:
+        params.append(("search", search))
+    ids = b2b.list_all_public_product_ids(params)
+    cards = b2b.batch_public_products(ids)
+    return [
+        cards[pid]
+        for pid in ids
+        if pid in cards and _is_storefront_visible(cards[pid])
+    ]
+
+
+def materialize_flat_attributes(
+    db: Session,
+    b2b: B2BClient,
+    catalog_filter: CatalogFilter,
+    *,
+    search: str | None = None,
+    known_keys: set[str] | None = None,
+) -> CatalogFilter:
+    """Promote flat ``x=v`` into ``attributes`` only when ``x`` is a known facet attribute.
+
+    Known names = CategoryFilter slug/name for the category, or (B2B-only) characteristic
+    names present in the category selection — same names facets expose. Comparison uses
+    ``_norm_key`` (Cyrillic aliases like brand/бренд). Unknown flat keys are ignored.
+    Canonical ``filters[x]`` / JSON / ``filter[attributes][x]`` are unchanged.
+    """
+    if not catalog_filter.flat_attributes:
+        return catalog_filter
+    known = known_keys
+    if known is None:
+        known = set()
+        if catalog_filter.category_id:
+            filters = list(
+                db.scalars(
+                    select(CategoryFilter).where(
+                        CategoryFilter.category_id == catalog_filter.category_id
+                    )
+                ).all()
+            )
+            if filters:
+                known = _known_facet_attribute_keys_from_filters(filters)
+            else:
+                known = _known_facet_attribute_keys_from_cards(
+                    _category_pool_cards(db, b2b, catalog_filter, search=search)
+                )
+    attributes = dict(catalog_filter.attributes)
+    for name, values in catalog_filter.flat_attributes.items():
+        if _norm_key(name) in known:
+            for value in values:
+                _merge_attribute(attributes, name, value)
+    catalog_filter.attributes = {
+        k: [v for v in vs if v.strip()] for k, vs in attributes.items() if any(v.strip() for v in vs)
+    }
+    catalog_filter.flat_attributes = {}
+    return catalog_filter
 
 def _require_category(db: Session, b2b: B2BClient, category_id: str) -> Category | None:
     """Category existence is decided by B2B (split DBs). Local row is optional (name/facets)."""
@@ -425,6 +524,7 @@ def list_catalog_products(
     search = _clean_search(search)
     if catalog_filter.category_id:
         _require_category(db, b2b, catalog_filter.category_id)
+    catalog_filter = materialize_flat_attributes(db, b2b, catalog_filter, search=search)
     sort = sort or DEFAULT_SORT
 
     params = catalog_filter.to_b2b_params()
@@ -550,28 +650,8 @@ def get_facets(
     """
     _require_category(db, b2b, category_id)
     search = _clean_search(search)
-    # Pull the category/price/seller pool without attributes so we can re-apply attrs per facet.
-    base = CatalogFilter(
-        category_id=category_id,
-        price_min=catalog_filter.price_min,
-        price_max=catalog_filter.price_max,
-        seller_id=catalog_filter.seller_id,
-        attributes={},
-    )
-    params = base.to_b2b_params()
-    if search:
-        params.append(("search", search))
-    ids = b2b.list_all_public_product_ids(params)
-    cards = b2b.batch_public_products(ids)
-    pool = [
-        cards[pid]
-        for pid in ids
-        if pid in cards and _is_storefront_visible(cards[pid])
-    ]
-
-    def _pairs_for(attrs: dict[str, list[str]]) -> list[set[tuple[str, str]]]:
-        matched = [c for c in pool if _card_matches_attributes(c, attrs)]
-        return [_card_pairs(card) for card in matched]
+    # Align flat filter with category_id used for this facets request.
+    catalog_filter.category_id = category_id
 
     filters = list(
         db.scalars(
@@ -580,6 +660,22 @@ def get_facets(
             .options(selectinload(CategoryFilter.values))
         ).all()
     )
+
+    # Pull the category/price/seller pool without attributes so we can re-apply attrs per facet.
+    # Also used to learn known flat-attribute names when there is no local CategoryFilter.
+    pool = _category_pool_cards(db, b2b, catalog_filter, search=search)
+    if filters:
+        known = _known_facet_attribute_keys_from_filters(filters)
+    else:
+        known = _known_facet_attribute_keys_from_cards(pool)
+    catalog_filter = materialize_flat_attributes(
+        db, b2b, catalog_filter, search=search, known_keys=known
+    )
+
+    def _pairs_for(attrs: dict[str, list[str]]) -> list[set[tuple[str, str]]]:
+        matched = [c for c in pool if _card_matches_attributes(c, attrs)]
+        return [_card_pairs(card) for card in matched]
+
     filter_meta: list[dict[str, Any]] = []
     facets: list[dict[str, Any]] = []
     if filters:
