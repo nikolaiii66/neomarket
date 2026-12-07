@@ -659,3 +659,79 @@ def test_catalog_price_filter_uses_current_price_after_discount(
 
     miss = client.get("/api/v1/catalog/products", params={"max_price": 5000})
     assert product.id not in {i["id"] for i in miss.json()["items"]}
+
+
+def test_b2b_only_category_disjunctive_facets_keep_unselected_brand(client, b2b_catalog):
+    """B2B-only category: filters[brand]=Apple must still list Samsung with a non-zero count."""
+    remote_id = str(uuid.uuid4())
+    b2b_catalog.remote_categories.add(remote_id)
+    b2b_catalog.register_remote_variant(
+        category_id=remote_id,
+        title="Apple Phone",
+        stock=2,
+        price=5000,
+        characteristics=[{"name": "brand", "value": "Apple"}],
+    )
+    b2b_catalog.register_remote_variant(
+        category_id=remote_id,
+        title="Samsung A",
+        stock=2,
+        price=4000,
+        characteristics=[{"name": "brand", "value": "Samsung"}],
+    )
+    b2b_catalog.register_remote_variant(
+        category_id=remote_id,
+        title="Samsung B",
+        stock=2,
+        price=4500,
+        characteristics=[{"name": "brand", "value": "Samsung"}],
+    )
+    facets = client.get(
+        "/api/v1/catalog/facets",
+        params=[("category_id", remote_id), ("filters[brand]", "Apple")],
+    )
+    assert facets.status_code == 200
+    counts = _facet_counts(facets)
+    assert counts["brand"]["Apple"] == 1
+    assert counts["brand"]["Samsung"] == 2
+
+
+def test_status_race_pagination_pages_do_not_overlap(client, rich_catalog, b2b_catalog, monkeypatch):
+    """When batch drops a card mid-page, full re-scan keeps pages disjoint and total=visible."""
+    from app.b2b_client import B2BClient
+
+    products = rich_catalog["products"]
+    cat = rich_catalog["category"].id
+    # Cheapest under price_asc so the first B2B page includes the victim.
+    victim = products["D"]
+    real_batch = B2BClient.batch_public_products
+    calls = {"n": 0}
+
+    def flaky_batch(self, product_ids):
+        cards = real_batch(self, product_ids)
+        calls["n"] += 1
+        if calls["n"] == 1 and victim.id in cards:
+            cards = {k: v for k, v in cards.items() if k != victim.id}
+            b2b_catalog.statuses[victim.id] = "BLOCKED"
+        return cards
+
+    monkeypatch.setattr(B2BClient, "batch_public_products", flaky_batch)
+    page1 = client.get(
+        "/api/v1/catalog/products",
+        params={"category_id": cat, "limit": 2, "offset": 0, "sort": "price_asc"},
+    )
+    assert page1.status_code == 200
+    ids1 = [i["id"] for i in page1.json()["items"]]
+    total = page1.json()["total_count"]
+    page2 = client.get(
+        "/api/v1/catalog/products",
+        params={"category_id": cat, "limit": 2, "offset": 2, "sort": "price_asc"},
+    )
+    assert page2.status_code == 200
+    ids2 = [i["id"] for i in page2.json()["items"]]
+    assert set(ids1).isdisjoint(set(ids2))
+    assert victim.id not in ids1 and victim.id not in ids2
+    assert page1.json()["total_count"] == page2.json()["total_count"] == total
+    # 4 products − 1 blocked = 3 visible → pages of 2 cover them without duplicates.
+    assert total == 3
+    assert len(ids1) + len(ids2) == 3

@@ -432,40 +432,43 @@ def list_catalog_products(
         params.append(("search", search))
 
     if sort in B2B_SORTS:
-        # Refill when batch drops cards (status/stock race) so the page still approaches ``limit``.
-        total = 0
-        ordered_cards: list[dict[str, Any]] = []
-        cursor = offset
-        guard = 0
-        while len(ordered_cards) < limit and guard < 5:
-            guard += 1
-            page = b2b.list_public_products(
-                [
-                    *params,
-                    ("sort", B2B_SORTS[sort]),
-                    ("limit", str(limit)),
-                    ("offset", str(cursor)),
-                ]
-            )
-            total = int(page["total_count"])
-            page_ids = [item["id"] for item in page["items"]]
-            if not page_ids:
-                break
-            cards = b2b.batch_public_products(page_ids)
-            for pid in page_ids:
-                card = cards.get(pid)
-                if (
-                    card is not None
-                    and _is_storefront_visible(card)
-                    and _card_matches_attributes(card, catalog_filter.attributes)
-                ):
-                    ordered_cards.append(card)
-                    if len(ordered_cards) >= limit:
-                        break
-            cursor += len(page_ids)
-            if cursor >= total:
-                break
-        ordered_cards = ordered_cards[:limit]
+        # Fast path: one B2B page. If any id disappears in batch (status/stock race), fall back to a
+        # full list→batch→filter→paginate pass so pages never overlap and total_count matches visible.
+        page = b2b.list_public_products(
+            [
+                *params,
+                ("sort", B2B_SORTS[sort]),
+                ("limit", str(limit)),
+                ("offset", str(offset)),
+            ]
+        )
+        total = int(page["total_count"])
+        page_ids = [item["id"] for item in page["items"]]
+        cards = b2b.batch_public_products(page_ids) if page_ids else {}
+        ordered_cards = []
+        dropped = False
+        for pid in page_ids:
+            card = cards.get(pid)
+            if (
+                card is not None
+                and _is_storefront_visible(card)
+                and _card_matches_attributes(card, catalog_filter.attributes)
+            ):
+                ordered_cards.append(card)
+            else:
+                dropped = True
+        if dropped:
+            all_ids = b2b.list_all_public_product_ids([*params, ("sort", B2B_SORTS[sort])])
+            all_cards = b2b.batch_public_products(all_ids)
+            visible = [
+                all_cards[pid]
+                for pid in all_ids
+                if pid in all_cards
+                and _is_storefront_visible(all_cards[pid])
+                and _card_matches_attributes(all_cards[pid], catalog_filter.attributes)
+            ]
+            total = len(visible)
+            ordered_cards = visible[offset : offset + limit]
     else:
         # rating lives in B2C and discount is a SKU field B2B cannot sort by: rank the whole B2B selection here.
         all_ids = b2b.list_all_public_product_ids(params)
@@ -610,9 +613,9 @@ def get_facets(
                 }
             )
     else:
-        # B2B-only category (no local CategoryFilter): facets from the filtered attribute pool.
-        selected_pool = [c for c in pool if _card_matches_attributes(c, catalog_filter.attributes)]
-        for name, values in _facet_defs_from_cards(selected_pool or pool):
+        # B2B-only category (no local CategoryFilter): facet *values* from the full pool;
+        # counters stay disjunctive via attrs_except (same as CategoryFilter branch).
+        for name, values in _facet_defs_from_cards(pool):
             keys = {name}
             attrs_except = {
                 k: v for k, v in catalog_filter.attributes.items() if _norm_key(k) not in keys
