@@ -15,8 +15,11 @@ class Settings(BaseSettings):
     cancel_worker_interval_seconds: float = 2.0
     cancel_retry_base_seconds: float = 2.0
     cancel_retry_max_seconds: float = 60.0
-    # Grace before worker releases a pending reserve with no order (crashed checkout).
-    pending_reserve_grace_seconds: float = 15.0
+    # Grace before worker releases a pending reserve (crashed checkout).
+    # Must exceed worst-case checkout wall time: several B2B round-trips
+    # (enrich + ensure + reserve [+ RESERVE_RELEASED retry]) each up to b2b_timeout_seconds.
+    # Default 60s ≫ 3s × ~6 calls; override via PENDING_RESERVE_GRACE_SECONDS.
+    pending_reserve_grace_seconds: float = 60.0
 
 
 settings = Settings()

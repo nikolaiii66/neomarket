@@ -172,8 +172,28 @@ class HttpB2BCatalogApi:
         raise _b2b_unavailable()
     def unreserve(self, *, order_id: str, items: list[dict[str, Any]]) -> None:
         response = self._post_inventory("/api/v1/inventory/unreserve", {"order_id": order_id, "items": items})
-        if response.status_code != 200:
-            raise _b2b_unavailable()
+        if response.status_code == 200:
+            return
+        # No live hold for this order_id — treat as already released (worker must not retry forever).
+        if response.status_code == 409 and _unreserve_already_gone(response):
+            return
+        raise _b2b_unavailable()
+
+
+def _unreserve_already_gone(response: httpx.Response) -> bool:
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    if not isinstance(body, dict):
+        return False
+    details = body.get("details")
+    if not isinstance(details, dict):
+        return False
+    skus = details.get("skus")
+    if not isinstance(skus, list) or not skus:
+        return False
+    return all(isinstance(p, dict) and p.get("reason") == "RESERVATION_NOT_FOUND" for p in skus)
 
 
 def _failed_items(response: httpx.Response, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -439,6 +459,7 @@ class B2BClient:
                     or (sku.sku_code if sku is not None else None)
                     or sku_id,
                     "price": int(live_sku["price"]),
+                    "discount": max(int(live_sku.get("discount") or 0), 0),
                     "active_quantity": int(live_sku["active_quantity"]),
                     "product_id": card["id"],
                     "product_title": card["title"],
