@@ -559,3 +559,69 @@ def test_queue_claim_does_not_revive_hard_blocked_under_stale_pending_read(db_se
     final = db_session.get(ModerationCard, card_id)
     assert final.status == ModerationCard.Status.HARD_BLOCKED
     assert final.assigned_moderator_id is None
+
+
+def test_ticket_block_wrong_types_returns_400_validation_error(client, db_session) -> None:
+    """field_reports.message=5 and blocking_reason_ids=\"x\" → 400 VALIDATION_ERROR; ticket unchanged."""
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    response = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        json={
+            "blocking_reason_ids": "x",
+            "field_reports": [{"field_path": "title", "message": 5}],
+        },
+        headers=moderator_headers(moderator_id),
+    )
+    assert response.status_code == 400
+    body = response.json()
+    assert body["code"] == "VALIDATION_ERROR"
+    assert "ctx" not in body["message"]
+    assert "input_value" not in body["message"]
+    db_session.refresh(card)
+    assert card.status == ModerationCard.Status.IN_REVIEW
+
+
+def test_hard_block_empty_comment_preserved_and_absent_is_null(client, db_session, monkeypatch) -> None:
+    """Ticket hard block: comment=\"\" → B2B \"\"; no comment → null; field_reports message \"\" kept."""
+    settings.b2b_base_url = "https://b2b.example.test"
+    sent: dict = {}
+
+    class Response:
+        status_code = 200
+
+    def fake_post(url, json=None, headers=None, timeout=None, **_kwargs):
+        sent.setdefault("calls", []).append(json)
+        return Response()
+
+    monkeypatch.setattr("app.services.httpx.post", fake_post)
+
+    empty_mod = str(uuid.uuid4())
+    empty_card = make_card(db_session, moderator_id=empty_mod)
+    reason = _reason(db_session, "COUNTERFEIT")
+    ok = client.post(
+        f"/api/v1/tickets/{empty_card.id}/block",
+        json={
+            "blocking_reason_ids": [reason.id],
+            "comment": "",
+            "field_reports": [{"field_path": "title", "message": ""}],
+        },
+        headers=moderator_headers(empty_mod),
+    )
+    assert ok.status_code == 200, ok.text
+    db_session.refresh(empty_card)
+    assert empty_card.status == ModerationCard.Status.HARD_BLOCKED
+    assert empty_card.decision_comment == ""
+    assert sent["calls"][0]["moderator_comment"] == ""
+    assert sent["calls"][0]["field_reports"] == [{"field_name": "title", "comment": ""}]
+
+    absent_mod = str(uuid.uuid4())
+    absent_card = make_card(db_session, moderator_id=absent_mod)
+    ok2 = client.post(
+        f"/api/v1/tickets/{absent_card.id}/block",
+        json={"blocking_reason_ids": [reason.id], "field_reports": []},
+        headers=moderator_headers(absent_mod),
+    )
+    assert ok2.status_code == 200, ok2.text
+    assert sent["calls"][1]["moderator_comment"] is None
+

@@ -40,7 +40,9 @@ def catalog_products(
     return catalog.list_catalog_products(
         db,
         b2b,
-        catalog_filter=catalog.parse_catalog_filter(request.query_params.multi_items()),
+        catalog_filter=catalog.parse_catalog_filter(
+            request.query_params.multi_items(), allow_flat_attributes=True
+        ),
         sort=sort,
         search=search or q,
         limit=limit,

@@ -15,11 +15,23 @@ with SessionLocal() as session:
     seed_blocking_reasons(session)
 
 
+def _human_validation_message(errors: list) -> str:
+    """Flat human message: loc + msg only — no pydantic input/ctx repr."""
+    parts: list[str] = []
+    for err in errors:
+        loc_parts = [str(x) for x in err.get("loc", ()) if x != "body"]
+        loc = ".".join(loc_parts)
+        msg = str(err.get("msg") or "Invalid value")
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    return "; ".join(parts) if parts else "Invalid request"
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(_: Request, exc: RequestValidationError):
+    # protocols moderation/openapi.yaml tickets/* — 400 BadRequest only.
     return JSONResponse(
-        status_code=422,
-        content={"code": "validation_error", "message": str(exc.errors())},
+        status_code=400,
+        content={"code": "VALIDATION_ERROR", "message": _human_validation_message(exc.errors())},
     )
 
 
