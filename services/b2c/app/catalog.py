@@ -156,7 +156,7 @@ def parse_catalog_filter(
     - ``filter[attributes][x]=v`` / ``filter[price_min]=…`` (protocols deepObject)
     - ``filters[x]=v`` (canon deepObject, ``flows/b2c-catalog-flows.md:67``)
     - ``filters=<JSON>`` (canon facets OpenAPI)
-    - flat ``x=v`` for facets only (``allow_flat_attributes=True``; reserved keys excluded)
+    - flat ``x=v`` for facets and product list when ``allow_flat_attributes=True`` (reserved keys excluded)
     """
     flat: dict[str, str] = {}
     obj: dict[str, str] = {}

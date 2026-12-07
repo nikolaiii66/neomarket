@@ -277,7 +277,9 @@ def approve_card(
         db, card, moderator_id, ModerationCard.Status.MODERATED, approve=True, via_ticket=via_ticket
     )
     card.decision_at = _now()
-    card.decision_comment = (comment or "").strip()
+    # Absent → DB "" (column NOT NULL) but B2B gets null; explicit "" stays "" end-to-end.
+    # Never strip / or-None for this field.
+    card.decision_comment = "" if comment is None else comment
     card.blocking_reason_id = None
     card.field_reports = []
     card.updated_at = _now()
@@ -287,7 +289,7 @@ def approve_card(
         "product_id": card.product_id,
         "event_type": "MODERATED",
         "moderator_id": card.assigned_moderator_id,
-        "moderator_comment": card.decision_comment or None,
+        "moderator_comment": comment,
     }
     send_moderation_event(db, card, event_payload, "MODERATED")
 
@@ -344,7 +346,16 @@ def decline_card(
         via_ticket=via_ticket,
     )
     card.decision_at = _now()
-    card.decision_comment = str(payload.get("moderator_comment") or payload.get("comment") or "").strip()
+    # Absent → B2B null (DB ""); explicit "" stays "". Never strip / or-None.
+    if "moderator_comment" in payload:
+        raw = payload["moderator_comment"]
+        b2b_comment = None if raw is None else str(raw)
+    elif "comment" in payload:
+        raw = payload["comment"]
+        b2b_comment = None if raw is None else str(raw)
+    else:
+        b2b_comment = None
+    card.decision_comment = "" if b2b_comment is None else b2b_comment
     card.blocking_reason_id = reason.id
     card.field_reports = field_reports
     card.updated_at = _now()
@@ -354,7 +365,7 @@ def decline_card(
         "product_id": card.product_id,
         "event_type": "BLOCKED",
         "moderator_id": card.assigned_moderator_id,
-        "moderator_comment": card.decision_comment or None,
+        "moderator_comment": b2b_comment,
         "blocking_reason_id": reason.id,
         "hard_block": reason.hard_block,
         "field_reports": b2b_field_reports(field_reports),

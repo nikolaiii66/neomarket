@@ -387,3 +387,61 @@ def test_ticket_block_foreign_returns_409(client, db_session) -> None:
     )
     assert response.status_code == 409
     assert response.json()["code"] == "TICKET_NOT_ASSIGNED"
+
+
+def test_ticket_approve_wrong_types_returns_400_validation_error(client, db_session) -> None:
+    """RequestValidationError → 400 VALIDATION_ERROR flat; ticket unchanged."""
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    response = client.post(
+        f"/api/v1/tickets/{card.id}/approve",
+        json={"comment": 5},
+        headers=moderator_headers(moderator_id),
+    )
+    assert response.status_code == 400
+    body = response.json()
+    assert body["code"] == "VALIDATION_ERROR"
+    assert "input_value" not in body["message"]
+    assert "ctx" not in body["message"]
+    assert "{" not in body["message"]  # no pydantic error-list dump
+    assert "comment" in body["message"].casefold()
+    db_session.refresh(card)
+    assert card.status == ModerationCard.Status.IN_REVIEW
+
+
+def test_approve_empty_comment_preserved_and_absent_is_null(client, db_session, monkeypatch) -> None:
+    """comment="" → B2B moderator_comment ""; omit comment → null."""
+    settings.b2b_base_url = "https://b2b.example.test"
+    sent: dict = {}
+
+    class Response:
+        status_code = 200
+
+    def fake_post(url, json=None, headers=None, timeout=None, **_kwargs):
+        sent.setdefault("calls", []).append(json)
+        return Response()
+
+    monkeypatch.setattr("app.services.httpx.post", fake_post)
+
+    empty_mod = str(uuid.uuid4())
+    empty_card = make_card(db_session, moderator_id=empty_mod)
+    ok = client.post(
+        f"/api/v1/tickets/{empty_card.id}/approve",
+        json={"comment": ""},
+        headers=moderator_headers(empty_mod),
+    )
+    assert ok.status_code == 200, ok.text
+    db_session.refresh(empty_card)
+    assert empty_card.decision_comment == ""
+    assert sent["calls"][0]["moderator_comment"] == ""
+
+    absent_mod = str(uuid.uuid4())
+    absent_card = make_card(db_session, moderator_id=absent_mod)
+    ok2 = client.post(
+        f"/api/v1/tickets/{absent_card.id}/approve",
+        json={},
+        headers=moderator_headers(absent_mod),
+    )
+    assert ok2.status_code == 200, ok2.text
+    assert sent["calls"][1]["moderator_comment"] is None
+

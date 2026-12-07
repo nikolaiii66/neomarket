@@ -696,6 +696,47 @@ def test_b2b_only_category_disjunctive_facets_keep_unselected_brand(client, b2b_
     assert counts["brand"]["Samsung"] == 2
 
 
+def test_flat_brand_filter_consistent_between_facets_and_product_list(client, b2b_catalog):
+    """Flat brand=Samsung on B2B-only category: list total_count matches facet Samsung count."""
+    remote_id = str(uuid.uuid4())
+    b2b_catalog.remote_categories.add(remote_id)
+    b2b_catalog.register_remote_variant(
+        category_id=remote_id,
+        title="Apple Phone",
+        stock=2,
+        price=5000,
+        characteristics=[{"name": "brand", "value": "Apple"}],
+    )
+    b2b_catalog.register_remote_variant(
+        category_id=remote_id,
+        title="Samsung A",
+        stock=2,
+        price=4000,
+        characteristics=[{"name": "brand", "value": "Samsung"}],
+    )
+    b2b_catalog.register_remote_variant(
+        category_id=remote_id,
+        title="Samsung B",
+        stock=2,
+        price=4500,
+        characteristics=[{"name": "brand", "value": "Samsung"}],
+    )
+    facets = client.get(
+        "/api/v1/catalog/facets",
+        params={"category_id": remote_id, "brand": "Samsung"},
+    )
+    assert facets.status_code == 200
+    samsung_count = _facet_counts(facets)["brand"]["Samsung"]
+    listed = client.get(
+        "/api/v1/catalog/products",
+        params={"category_id": remote_id, "brand": "Samsung"},
+    )
+    assert listed.status_code == 200
+    assert listed.json()["total_count"] == samsung_count
+    assert listed.json()["total_count"] == 2
+
+
+
 def test_status_race_pagination_pages_do_not_overlap(client, rich_catalog, b2b_catalog, monkeypatch):
     """When batch drops a card mid-page, full re-scan keeps pages disjoint and total=visible."""
     from app.b2b_client import B2BClient

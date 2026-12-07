@@ -18,7 +18,20 @@ router = APIRouter()
 
 
 def _decline_payload(body: DeclineRequest) -> dict[str, Any]:
-    return body.model_dump(mode="json")
+    # exclude_unset so absent comment ≠ null, and "" is preserved for B2B.
+    return body.model_dump(mode="json", exclude_unset=True)
+
+
+def _optional_approve_comment(body: ApproveRequest) -> str | None:
+    """Absent → None; explicit "" stays "" (do not use `or` / strip)."""
+    data = body.model_dump(exclude_unset=True)
+    if "moderator_comment" in data:
+        val = data["moderator_comment"]
+        return None if val is None else str(val)
+    if "comment" in data:
+        val = data["comment"]
+        return None if val is None else str(val)
+    return None
 
 
 @router.post("/api/v1/queue/claim")
@@ -51,12 +64,11 @@ def approve_ticket(
     body: ApproveRequest | None = None,
 ):
     body = body or ApproveRequest()
-    comment = body.moderator_comment or body.comment
     return services.approve_card(
         db,
         moderator_id=moderator_id,
         ticket_id=str(ticket_id),
-        comment=comment,
+        comment=_optional_approve_comment(body),
         protocol_response=True,
     )
 
@@ -69,12 +81,11 @@ def approve_product(
     body: ApproveRequest | None = None,
 ):
     body = body or ApproveRequest()
-    comment = body.moderator_comment or body.comment
     return services.approve_card(
         db,
         moderator_id=moderator_id,
         product_id=str(product_id),
-        comment=comment,
+        comment=_optional_approve_comment(body),
         protocol_response=False,
     )
 
