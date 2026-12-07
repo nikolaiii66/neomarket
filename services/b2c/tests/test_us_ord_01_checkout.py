@@ -156,8 +156,10 @@ def _http_b2b(monkeypatch, b2b_catalog, reserve):
 
     def fake_post(url, json=None, headers=None, timeout=None):
         sent.append({"url": url, "json": json, "headers": headers})
-        if url.endswith("/api/v1/public/products/batch"):
-            return httpx.Response(200, json=b2b_catalog.batch_products(json["product_ids"]))
+        if url.endswith("/api/v1/public/products/cart-batch") or url.endswith(
+            "/api/v1/public/products/batch"
+        ):
+            return httpx.Response(200, json=b2b_catalog.cart_batch_products(json["product_ids"]))
         if url.endswith("/api/v1/inventory/reserve"):
             return reserve(json)
         raise AssertionError(url)

@@ -273,7 +273,30 @@ class FakeB2BCatalog:
             raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "down"})
 
     def batch_products(self, product_ids):
-        """Cart batch: return non-deleted cards with live status/stock (blocked/zero-stock included)."""
+        """Catalog batch: publishable cards only (MODERATED + in-stock), matching B2B POST /products/batch."""
+        self.calls.append(list(product_ids))
+        self._fail_if_unavailable()
+        cards = []
+        for product_id in dict.fromkeys(product_ids):
+            if product_id in self.remote_products:
+                card = self.remote_products[product_id]
+                if self.expose_hidden or (
+                    card.get("status") == "MODERATED"
+                    and any(int(s.get("active_quantity") or 0) > 0 for s in card.get("skus") or [])
+                ):
+                    cards.append(card)
+                continue
+            self.db.expire_all()
+            product = self.db.get(Product, product_id)
+            if product is None or product.deleted:
+                continue
+            card, visible = self._card(product)
+            if visible or self.expose_hidden:
+                cards.append(card)
+        return cards
+
+    def cart_batch_products(self, product_ids):
+        """Cart enrichment batch: non-deleted cards (blocked / OOS / on-moderation included)."""
         self.calls.append(list(product_ids))
         self._fail_if_unavailable()
         cards = []
