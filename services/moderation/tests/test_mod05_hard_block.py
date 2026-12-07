@@ -203,6 +203,48 @@ def test_soft_reason_routes_to_blocked_not_hard_blocked(client, db_session) -> N
     assert event.payload["field_reports"] == [{"field_name": "description", "comment": "too short"}]
 
 
+def test_empty_remark_comment_is_saved_and_reaches_b2b(client, db_session, monkeypatch) -> None:
+    """OpenAPI FieldReport.message is required with no minLength — "" saves and is delivered to B2B."""
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    reason = _reason(db_session, "DESCRIPTION_MISMATCH")
+    sent: dict = {}
+    settings.b2b_base_url = "https://b2b.example.test"
+
+    class Response:
+        status_code = 200
+
+    def fake_post(url, json=None, headers=None, timeout=None, **_kwargs):
+        sent["url"] = url
+        sent["json"] = json
+        return Response()
+
+    monkeypatch.setattr("app.services.httpx.post", fake_post)
+    ok = client.post(
+        f"/api/v1/products/{card.product_id}/decline",
+        json={
+            "blocking_reason_id": reason.id,
+            "field_reports": [{"field_path": "title", "comment": ""}],
+        },
+        headers=moderator_headers(moderator_id),
+    )
+    assert ok.status_code == 200
+    db_session.refresh(card)
+    assert card.field_reports == [{"field_path": "title", "message": "", "severity": "ERROR"}]
+    assert sent["json"]["field_reports"] == [{"field_name": "title", "comment": ""}]
+
+    missing = client.post(
+        f"/api/v1/products/{make_card(db_session, moderator_id=moderator_id).product_id}/decline",
+        json={
+            "blocking_reason_id": reason.id,
+            "field_reports": [{"field_path": "title"}],
+        },
+        headers=moderator_headers(moderator_id),
+    )
+    assert missing.status_code == 400
+    assert missing.json()["code"] == "INVALID_FIELD_REPORTS"
+
+
 def test_blocked_event_matches_b2b_openapi_request(client, db_session, monkeypatch) -> None:
     moderator_id = str(uuid.uuid4())
     card = make_card(db_session, moderator_id=moderator_id)

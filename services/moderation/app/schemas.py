@@ -20,6 +20,8 @@ class ApproveRequest(BaseModel):
 class FieldReportIn(BaseModel):
     field_path: str | None = None
     field_name: str | None = None
+    # OpenAPI FieldReport.message is required string with no minLength — "" is valid; missing is not.
+    # Accept either message or comment alias; emptiness is checked in normalize_field_reports.
     message: str | None = None
     comment: str | None = None
     severity: Literal["INFO", "WARNING", "ERROR"] = "ERROR"
