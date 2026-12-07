@@ -441,7 +441,10 @@ class FakeB2BCatalog:
                 needle = one("search").lower()
                 if needle not in product.title.lower() and needle not in product.description.lower():
                     continue
-            price = min(s["price"] for s in card["skus"] if s["active_quantity"] > 0)
+            def _current(s):
+                return max(int(s["price"]) - max(int(s.get("discount") or 0), 0), 0)
+
+            price = min(_current(s) for s in card["skus"] if s["active_quantity"] > 0)
             if one("min_price") is not None and price < int(one("min_price")):
                 continue
             if one("max_price") is not None and price > int(one("max_price")):
@@ -480,7 +483,11 @@ class FakeB2BCatalog:
                 if needle not in card.get("title", "").lower() and needle not in card.get("description", "").lower():
                     continue
             in_stock = [s for s in card["skus"] if int(s.get("active_quantity") or 0) > 0]
-            price = min(int(s["price"]) for s in in_stock)
+
+            def _remote_current(s):
+                return max(int(s["price"]) - max(int(s.get("discount") or 0), 0), 0)
+
+            price = min(_remote_current(s) for s in in_stock)
             if one("min_price") is not None and price < int(one("min_price")):
                 continue
             if one("max_price") is not None and price > int(one("max_price")):
