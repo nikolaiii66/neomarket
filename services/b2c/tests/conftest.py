@@ -237,6 +237,8 @@ class FakeB2BCatalog:
         self.db.commit()
         result = {"reserved": True}
         self._reserve_results[idempotency_key] = result
+        # New live hold invalidates a prior unreserve ack for this order_id (mirrors B2B).
+        self._unreserved_orders.discard(order_id)
         return result
 
     def unreserve(self, *, order_id, items):
@@ -246,8 +248,15 @@ class FakeB2BCatalog:
             from fastapi import HTTPException
 
             raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "unreserve down"})
-        if order_id in self._unreserved_orders:
-            return  # B2B unreserve is idempotent per order_id: a repeat releases nothing
+        # Stale ack only short-circuits when nothing live is held for this order.
+        held = False
+        for item in items:
+            sku = self.db.get(SKU, item["sku_id"])
+            if sku is not None and sku.reserved_quantity > 0:
+                held = True
+                break
+        if order_id in self._unreserved_orders and not held:
+            return  # B2B unreserve is idempotent per order_id when no live hold remains
         self._unreserved_orders.add(order_id)
         # Drop cached reserve confirmations for this order so a released hold is never treated as live.
         stale_keys = {c["idempotency_key"] for c in self.reserve_calls if c["order_id"] == order_id}

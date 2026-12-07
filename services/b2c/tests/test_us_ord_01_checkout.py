@@ -678,3 +678,56 @@ def test_add_and_order_b2b_only_sku_without_preloaded_catalog(
     assert order.status_code == 201, order.text
     assert order.json()["items"][0]["sku_id"] == sku["id"]
     assert order.json()["items"][0]["unit_price"] == 3333
+
+
+def test_cancel_after_failed_write_replay_releases_live_reserve(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, monkeypatch
+):
+    """Order write fails → unreserve → replay re-reserves → cancel must free the live hold."""
+    from sqlalchemy.orm import Session
+
+    from app.models import Order
+
+    key = str(uuid.uuid4())
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    before = sku.active_quantity
+    real_commit = Session.commit
+    blow_once = {"armed": True}
+
+    def flaky_commit(self):
+        if blow_once["armed"] and any(isinstance(obj, Order) for obj in self.new):
+            blow_once["armed"] = False
+            raise RuntimeError("order write failed")
+        return real_commit(self)
+
+    monkeypatch.setattr(Session, "commit", flaky_commit)
+    with pytest.raises(RuntimeError, match="order write failed"):
+        checkout(client, auth_headers, address, payment_method, key=key)
+
+    # Re-add cart line (failed write may have left cart depending on timing; ensure present).
+    from app.models import CartItem
+
+    if db_session.scalar(select(CartItem).where(CartItem.sku_id == sku.id)) is None:
+        db_session.add(
+            CartItem(
+                user_id=cart_with_item["item"].user_id,
+                sku_id=sku.id,
+                quantity=qty,
+                unit_price_at_add=sku.price,
+            )
+        )
+        db_session.commit()
+
+    second = checkout(client, auth_headers, address, payment_method, key=key)
+    assert second.status_code == 201, second.text
+    order_id = second.json()["id"]
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty
+
+    cancelled = client.post(f"/api/v1/orders/{order_id}/cancel", headers=auth_headers)
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["status"] == "CANCELLED"
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == 0
+    assert sku.active_quantity == before

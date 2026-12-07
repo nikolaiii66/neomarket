@@ -141,3 +141,35 @@ def test_unknown_sku_still_accepted_for_delivery(client, db_session):
     )
     assert row is not None
     assert row.event_type == "SKU_OUT_OF_STOCK"
+
+
+def test_concurrent_duplicate_event_returns_409_not_integrity_error(
+    client, seeded_catalog, monkeypatch
+):
+    """Two deliveries with the same key: second must be 409 DUPLICATE_EVENT (arbiter B2B-08)."""
+    from sqlalchemy.orm import Session
+
+    sku = seeded_catalog["skus"][0]
+    key = str(uuid4())
+    body = _event(
+        "SKU_OUT_OF_STOCK",
+        {"sku_id": sku.id, "product_id": sku.product_id, "available_quantity": 0},
+        key=key,
+    )
+    assert client.post("/api/v1/b2b/events", headers=SERVICE_HEADERS, json=body).status_code == 202
+
+    real_scalar = Session.scalar
+    calls = {"n": 0}
+
+    def blind_first_lookup(self, statement, *args, **kwargs):
+        # First lookup in handle_b2b_event is the idempotency pre-check — pretend we saw nothing.
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None
+        return real_scalar(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(Session, "scalar", blind_first_lookup)
+    again = client.post("/api/v1/b2b/events", headers=SERVICE_HEADERS, json=body)
+    assert again.status_code == 409, again.text
+    assert again.json()["code"] == "DUPLICATE_EVENT"
+    assert "IntegrityError" not in again.text

@@ -469,8 +469,11 @@ def test_reserve_unique_key_conflict_returns_stored_success(
     calls = {"n": 0}
 
     def blind_first_lookup(db, scope, k):
-        calls["n"] += 1
-        return None if calls["n"] == 1 else real_find(db, scope, k)
+        # Only the reserve-scope pre-check should be blinded; unreserve stale-ack lookups stay real.
+        if scope == "reserve":
+            calls["n"] += 1
+            return None if calls["n"] == 1 else real_find(db, scope, k)
+        return real_find(db, scope, k)
 
     monkeypatch.setattr(services, "_find_idempotency", blind_first_lookup)
     loser = _reserve(client, b2c_headers, [(sku["id"], 2)], order_id=order_id, key=key)
@@ -478,3 +481,50 @@ def test_reserve_unique_key_conflict_returns_stored_success(
     assert loser.json() == winner.json()
     assert calls["n"] == 2
     assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 2, 3)
+
+
+def test_rereserve_after_unreserve_cancel_releases_live_hold(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """Stale unreserve ack must not leave a newer live reserve stuck (arbiter B2B-08)."""
+    sku = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    order_id = str(uuid4())
+    items = [{"sku_id": sku["id"], "quantity": 2}]
+
+    assert (
+        client.post(
+            RESERVE,
+            headers=b2c_headers,
+            json={"idempotency_key": str(uuid4()), "order_id": order_id, "items": items},
+        ).status_code
+        == 200
+    )
+    first_release = client.post(
+        UNRESERVE, headers=b2c_headers, json={"order_id": order_id, "items": items}
+    )
+    assert first_release.status_code == 200
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 0, 5)
+
+    # Replay / second attempt takes a fresh hold under a new reserve key, same order_id.
+    assert (
+        client.post(
+            RESERVE,
+            headers=b2c_headers,
+            json={"idempotency_key": str(uuid4()), "order_id": order_id, "items": items},
+        ).status_code
+        == 200
+    )
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 2, 3)
+
+    # Cancel / second unreserve must free the live hold, not replay the stale ack.
+    second_release = client.post(
+        UNRESERVE, headers=b2c_headers, json={"order_id": order_id, "items": items}
+    )
+    assert second_release.status_code == 200
+    assert second_release.json()["status"] == "UNRESERVED"
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 0, 5)
+
+    # Exact replay of the second unreserve stays idempotent and does not double-credit stock.
+    replay = client.post(UNRESERVE, headers=b2c_headers, json={"order_id": order_id, "items": items})
+    assert replay.status_code == 200
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 0, 5)
