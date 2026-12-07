@@ -846,6 +846,22 @@ def apply_moderation_event(db: Session, payload: ModerationEventRequest) -> dict
                     "product_edited_pending",
                     "Seller edit is pending delivery to moderation; approve would publish an unreviewed card",
                 )
+            # Only publish from ON_MODERATION. If a concurrent seller edit already rewrote the card
+            # (still ON_MODERATION) after the moderator's snapshot, refuse when updated_at is newer
+            # than the decision's occurred_at — otherwise an old MODERATED would publish unseen edits.
+            occurred = payload.occurred_at
+            if occurred.tzinfo is None:
+                occurred = occurred.replace(tzinfo=timezone.utc)
+            product_updated = product.updated_at
+            if product_updated is not None:
+                if product_updated.tzinfo is None:
+                    product_updated = product_updated.replace(tzinfo=timezone.utc)
+                if product_updated > occurred:
+                    raise _err(
+                        409,
+                        "product_edited_pending",
+                        "Product changed after the moderation decision; approve would publish an unreviewed card",
+                    )
             # Conditional write: a hard block committed under the lock is never overwritten.
             cleared = db.execute(
                 update(Product)

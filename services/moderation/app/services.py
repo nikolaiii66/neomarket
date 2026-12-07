@@ -78,9 +78,10 @@ def _assert_decision_preconditions(
 ) -> None:
     """Status codes: ticket-route foreign/wrong-state → 409; product-route foreign → 403.
 
-    Protocols ``neomarket-moderation.yaml:344–348`` / ``:373–374``: ticket approve/block refusal is
-    only 409 («Неверный статус или чужой тикет»). Product approve keeps 403 for foreign
-    (``moderation-flows.md:550–605``). HARD_BLOCKED approve → 409; block/decline of hard → 403 (MOD-05).
+    Protocols ``moderation/neomarket-moderation.yaml:344–348`` / ``:373–374``: ticket approve/block
+    refusal is only 409 («Неверный статус или чужой тикет»). Product approve keeps 403 for foreign
+    (``flows/moderation-flows.md:550–605``). HARD_BLOCKED approve → 409; block/decline of hard → 403 (MOD-05).
+    (Repo has ``neomarket-moderation.yaml``, not ``openapi.yaml``.)
     """
     codes = _decision_codes(via_ticket=via_ticket)
     if card.status == ModerationCard.Status.HARD_BLOCKED:
