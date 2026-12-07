@@ -8,6 +8,7 @@ rating. Any B2B failure is an error (503 ``B2B_UNAVAILABLE``), never an empty ca
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -34,7 +35,25 @@ B2B_SORTS = {
 }
 
 _FILTER_KEY = re.compile(r"^filter\[(?P<name>[a-z_]+)\](?:\[(?P<attr>[^\]]+)\])?(?P<list>\[\])?$")
+# Canon deepObject: filters[brand]=Apple (flows/b2c-catalog-flows.md:67, apis/b2c/catalog/openapi.yaml:122–135).
+_FILTERS_DEEP = re.compile(r"^filters\[(?P<attr>[^\]]+)\](?P<list>\[\])?$")
 _FILTER_FIELDS = {"category_id", "price_min", "price_max", "seller_id", "attributes"}
+# Reserved query keys that must not be treated as flat facet attribute shortcuts.
+_RESERVED_QUERY_KEYS = {
+    "category_id",
+    "search",
+    "q",
+    "sort",
+    "limit",
+    "offset",
+    "page",
+    "price_min",
+    "price_max",
+    "min_price",
+    "max_price",
+    "seller_id",
+    "filters",
+}
 
 
 def _bad_request(message: str) -> HTTPException:
@@ -104,10 +123,40 @@ def _parse_price(raw: str, name: str) -> int:
     return value
 
 
-def parse_catalog_filter(query_items: list[tuple[str, str]]) -> CatalogFilter:
-    """Reads ``filter[category_id|price_min|price_max|seller_id|attributes][name]`` and the legacy flat params.
+def _merge_attribute(attributes: dict[str, list[str]], name: str, value: str) -> None:
+    if not name.strip():
+        raise _bad_request("Attribute filter requires a name")
+    attributes.setdefault(name, []).append(value)
 
-    The published ``filter[...]`` object wins over the flat ``category_id/price_min/price_max`` shortcuts.
+
+def _merge_json_filters(attributes: dict[str, list[str]], raw: str) -> None:
+    """Canon facets: ``filters={"brand":["Apple"]}`` (apis/b2c/catalog/openapi.yaml:660–690)."""
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise _bad_request("filters must be valid JSON object") from exc
+    if not isinstance(data, dict):
+        raise _bad_request("filters JSON must be an object")
+    for name, value in data.items():
+        if isinstance(value, list):
+            for item in value:
+                _merge_attribute(attributes, str(name), str(item))
+        elif value is None:
+            continue
+        else:
+            _merge_attribute(attributes, str(name), str(value))
+
+
+def parse_catalog_filter(
+    query_items: list[tuple[str, str]], *, allow_flat_attributes: bool = False
+) -> CatalogFilter:
+    """Merge all catalog filter forms into one ``CatalogFilter``.
+
+    Accepted shapes (canon + protocols):
+    - ``filter[attributes][x]=v`` / ``filter[price_min]=…`` (protocols deepObject)
+    - ``filters[x]=v`` (canon deepObject, ``flows/b2c-catalog-flows.md:67``)
+    - ``filters=<JSON>`` (canon facets OpenAPI)
+    - flat ``x=v`` for facets only (``allow_flat_attributes=True``; reserved keys excluded)
     """
     flat: dict[str, str] = {}
     obj: dict[str, str] = {}
@@ -116,20 +165,35 @@ def parse_catalog_filter(query_items: list[tuple[str, str]]) -> CatalogFilter:
         if key in {"category_id", "price_min", "price_max", "seller_id"}:
             flat[key] = value
             continue
-        if not key.startswith("filter["):
+        if key in {"min_price", "max_price"}:
+            flat["price_min" if key == "min_price" else "price_max"] = value
             continue
-        match = _FILTER_KEY.match(key)
-        if not match or match["name"] not in _FILTER_FIELDS:
-            raise _bad_request(f"Unknown filter parameter: {key}")
-        name, attr = match["name"], match["attr"]
-        if name == "attributes":
-            if not attr:
-                raise _bad_request("filter[attributes] requires an attribute name: filter[attributes][color]=red")
-            attributes.setdefault(attr, []).append(value)
-        elif attr or match["list"]:
-            raise _bad_request(f"{key} does not accept nested values")
-        else:
-            obj[name] = value
+        if key == "filters":
+            _merge_json_filters(attributes, value)
+            continue
+        deep = _FILTERS_DEEP.match(key)
+        if deep:
+            _merge_attribute(attributes, deep["attr"], value)
+            continue
+        if key.startswith("filter["):
+            match = _FILTER_KEY.match(key)
+            if not match or match["name"] not in _FILTER_FIELDS:
+                raise _bad_request(f"Unknown filter parameter: {key}")
+            name, attr = match["name"], match["attr"]
+            if name == "attributes":
+                if not attr:
+                    raise _bad_request(
+                        "filter[attributes] requires an attribute name: filter[attributes][color]=red"
+                    )
+                _merge_attribute(attributes, attr, value)
+            elif attr or match["list"]:
+                raise _bad_request(f"{key} does not accept nested values")
+            else:
+                obj[name] = value
+            continue
+        if allow_flat_attributes and key not in _RESERVED_QUERY_KEYS and not key.startswith("filter"):
+            # Facets OpenAPI: brand=Apple&color=Black (apis/b2c/catalog/openapi.yaml:681).
+            _merge_attribute(attributes, key, value)
     merged = {**flat, **obj}
     return CatalogFilter(
         category_id=_parse_uuid(merged["category_id"], "category_id") if "category_id" in merged else None,
@@ -362,20 +426,40 @@ def list_catalog_products(
         params.append(("search", search))
 
     if sort in B2B_SORTS:
-        page = b2b.list_public_products(
-            [*params, ("sort", B2B_SORTS[sort]), ("limit", str(limit)), ("offset", str(offset))]
-        )
-        page_ids = [item["id"] for item in page["items"]]
-        total = int(page["total_count"])
-        cards = b2b.batch_public_products(page_ids)
-        ordered_cards = [
-            cards[pid]
-            for pid in page_ids
-            if pid in cards
-            and _is_storefront_visible(cards[pid])
-            and _card_matches_attributes(cards[pid], catalog_filter.attributes)
-        ]
-        # total_count stays the B2B list total; dropped cards (status race) are omitted from items only.
+        # Refill when batch drops cards (status/stock race) so the page still approaches ``limit``.
+        total = 0
+        ordered_cards: list[dict[str, Any]] = []
+        cursor = offset
+        guard = 0
+        while len(ordered_cards) < limit and guard < 5:
+            guard += 1
+            page = b2b.list_public_products(
+                [
+                    *params,
+                    ("sort", B2B_SORTS[sort]),
+                    ("limit", str(limit)),
+                    ("offset", str(cursor)),
+                ]
+            )
+            total = int(page["total_count"])
+            page_ids = [item["id"] for item in page["items"]]
+            if not page_ids:
+                break
+            cards = b2b.batch_public_products(page_ids)
+            for pid in page_ids:
+                card = cards.get(pid)
+                if (
+                    card is not None
+                    and _is_storefront_visible(card)
+                    and _card_matches_attributes(card, catalog_filter.attributes)
+                ):
+                    ordered_cards.append(card)
+                    if len(ordered_cards) >= limit:
+                        break
+            cursor += len(page_ids)
+            if cursor >= total:
+                break
+        ordered_cards = ordered_cards[:limit]
     else:
         # rating lives in B2C and discount is a SKU field B2B cannot sort by: rank the whole B2B selection here.
         all_ids = b2b.list_all_public_product_ids(params)
@@ -449,29 +533,36 @@ def get_facets(
     catalog_filter: CatalogFilter,
     search: str | None = None,
 ) -> dict[str, Any]:
-    """Facet counters over the products that match the *current* selection (category + applied filters)."""
+    """Facet counters with disjunctive semantics for the selected attribute.
+
+    Canon example ``filters[brand]=Apple`` still shows non-zero Samsung/Xiaomi counts
+    (``flows/b2c-catalog-flows.md:154–174``): counters for attribute X use the selection with
+    every filter *except* X; other attributes keep all filters including X.
+    """
     _require_category(db, b2b, category_id)
     search = _clean_search(search)
-    selection = CatalogFilter(
+    # Pull the category/price/seller pool without attributes so we can re-apply attrs per facet.
+    base = CatalogFilter(
         category_id=category_id,
         price_min=catalog_filter.price_min,
         price_max=catalog_filter.price_max,
         seller_id=catalog_filter.seller_id,
-        attributes=catalog_filter.attributes,
+        attributes={},
     )
-    params = selection.to_b2b_params()
+    params = base.to_b2b_params()
     if search:
         params.append(("search", search))
     ids = b2b.list_all_public_product_ids(params)
     cards = b2b.batch_public_products(ids)
-    visible_cards = [
+    pool = [
         cards[pid]
         for pid in ids
-        if pid in cards
-        and _is_storefront_visible(cards[pid])
-        and _card_matches_attributes(cards[pid], selection.attributes)
+        if pid in cards and _is_storefront_visible(cards[pid])
     ]
-    pairs_by_product = [_card_pairs(card) for card in visible_cards]
+
+    def _pairs_for(attrs: dict[str, list[str]]) -> list[set[tuple[str, str]]]:
+        matched = [c for c in pool if _card_matches_attributes(c, attrs)]
+        return [_card_pairs(card) for card in matched]
 
     filters = list(
         db.scalars(
@@ -492,6 +583,10 @@ def get_facets(
                 {"id": filt.id, "name": filt.name, "type": filt.filter_type, "value": values}
             )
             keys = {_norm_key(filt.slug or ""), _norm_key(filt.name)} - {""}
+            attrs_except = {
+                k: v for k, v in catalog_filter.attributes.items() if _norm_key(k) not in keys
+            }
+            pairs_by_product = _pairs_for(attrs_except)
             facets.append(
                 {
                     "name": name,
@@ -509,9 +604,14 @@ def get_facets(
                 }
             )
     else:
-        # B2B-only category (no local CategoryFilter): facets from visible product characteristics.
-        for name, values in _facet_defs_from_cards(visible_cards):
+        # B2B-only category (no local CategoryFilter): facets from the filtered attribute pool.
+        selected_pool = [c for c in pool if _card_matches_attributes(c, catalog_filter.attributes)]
+        for name, values in _facet_defs_from_cards(selected_pool or pool):
             keys = {name}
+            attrs_except = {
+                k: v for k, v in catalog_filter.attributes.items() if _norm_key(k) not in keys
+            }
+            pairs_by_product = _pairs_for(attrs_except)
             facets.append(
                 {
                     "name": name,
