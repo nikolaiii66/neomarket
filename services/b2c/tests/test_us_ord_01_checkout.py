@@ -271,10 +271,10 @@ def test_b2b_down_before_reserve_returns_503(client, auth_headers, cart_with_ite
 
 
 def test_cart_validation_error_returns_422(
-    client, auth_headers, cart_with_item, address, payment_method, db_session
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session
 ):
-    cart_with_item["sku"].active_quantity = 0
-    db_session.commit()
+    """Non-shortage cart problems (e.g. blocked product) stay 422; shortage alone is RESERVE_FAILED."""
+    b2b_catalog.statuses[cart_with_item["product"].id] = "BLOCKED"
     response = client.post(
         "/api/v1/orders",
         headers={**auth_headers, "Idempotency-Key": str(uuid.uuid4())},
@@ -510,19 +510,21 @@ def test_startup_upgrades_existing_db_with_orders_missing_new_columns():
         assert order.items[0].product_title == "" and order.items[0].sku_code is None
 
 
-def test_matching_snapshot_with_shortage_returns_reserve_failed(
-    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session
+@pytest.mark.parametrize("with_snapshot", [True, False], ids=["with-snapshot", "without-snapshot"])
+def test_shortage_returns_reserve_failed_independent_of_snapshot(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, with_snapshot
 ):
-    """Early-known shortage + matching snapshot must be RESERVE_FAILED (per-line), not cart 422."""
+    """Shortage → RESERVE_FAILED whether or not items_snapshot is present (not cart 422 / snapshot mismatch)."""
     sku = cart_with_item["sku"]
     cart_with_item["item"].quantity = 5
     db_session.commit()
     b2b_catalog.stock[sku.id] = 2
-    snap = snapshot_of(cart_with_item, quantity=5)
+    snap = snapshot_of(cart_with_item, quantity=5) if with_snapshot else None
     response = checkout(client, auth_headers, address, payment_method, items_snapshot=snap)
     assert response.status_code == 409
     body = response.json()
     assert body["code"] == "RESERVE_FAILED"
+    assert body["code"] != "CART_SNAPSHOT_MISMATCH"
     assert body["details"]["failed_items"] == [
         {"sku_id": sku.id, "reason": "INSUFFICIENT_STOCK", "requested": 5, "available": 2}
     ]
