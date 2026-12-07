@@ -736,6 +736,51 @@ def test_flat_brand_filter_consistent_between_facets_and_product_list(client, b2
     assert listed.json()["total_count"] == 2
 
 
+@pytest.mark.parametrize("noise", ["utm_source", "_", "in_stock", "locale"])
+def test_unknown_flat_query_keys_ignored_on_products_and_facets(client, rich_catalog, noise):
+    """Pass8: flat x=v is an attribute filter only for known facet names; junk keys are silent no-ops."""
+    cat = rich_catalog["category"].id
+    base_list = client.get("/api/v1/catalog/products", params={"category_id": cat})
+    assert base_list.status_code == 200
+    base_total = base_list.json()["total_count"]
+    assert base_total == 4
+
+    base_facets = client.get("/api/v1/catalog/facets", params={"category_id": cat})
+    assert base_facets.status_code == 200
+    base_counts = _facet_counts(base_facets)
+
+    noisy_list = client.get(
+        "/api/v1/catalog/products",
+        params={"category_id": cat, noise: "tg" if noise == "utm_source" else "1"},
+    )
+    assert noisy_list.status_code == 200
+    assert noisy_list.json()["total_count"] == base_total
+
+    noisy_facets = client.get(
+        "/api/v1/catalog/facets",
+        params={"category_id": cat, noise: "tg" if noise == "utm_source" else "1"},
+    )
+    assert noisy_facets.status_code == 200
+    assert _facet_counts(noisy_facets) == base_counts
+
+
+def test_canonical_unknown_attribute_filter_still_applies(client, rich_catalog):
+    """Canonical filters[x] / filter[attributes][x] still filter even when x is unknown."""
+    cat = rich_catalog["category"].id
+    via_filters = client.get(
+        "/api/v1/catalog/products",
+        params=[("category_id", cat), ("filters[utm_source]", "tg")],
+    )
+    assert via_filters.status_code == 200
+    assert via_filters.json()["total_count"] == 0
+
+    via_deep = client.get(
+        "/api/v1/catalog/products",
+        params=[("category_id", cat), ("filter[attributes][utm_source]", "tg")],
+    )
+    assert via_deep.status_code == 200
+    assert via_deep.json()["total_count"] == 0
+
 
 def test_status_race_pagination_pages_do_not_overlap(client, rich_catalog, b2b_catalog, monkeypatch):
     """When batch drops a card mid-page, full re-scan keeps pages disjoint and total=visible."""
