@@ -522,3 +522,64 @@ def test_qty_change_zero_stock_returns_409_not_404(
     )
     assert missing.status_code == 404
     assert missing.json()["code"] == "NOT_FOUND"
+
+
+def test_sku_out_of_stock_event_keeps_line_get_cart_patch_qty_409(
+    client, auth_headers, cart_with_item, db_session, b2b_catalog
+):
+    """Arbiter e2e: SKU_OUT_OF_STOCK → GET cart keeps «Нет в наличии» line → PATCH qty is 409 not 404."""
+    from datetime import datetime, timezone
+    from uuid import uuid4
+
+    from app.config import settings
+
+    sku = cart_with_item["sku"]
+    assert sku.active_quantity > 0
+    headers = {"X-Service-Key": settings.service_key or "dev-service-key"}
+    # Align live B2B mirror with the event (B2B emits after stock hits zero).
+    b2b_catalog.stock[sku.id] = 0
+    event = client.post(
+        "/api/v1/b2b/events",
+        headers=headers,
+        json={
+            "event_type": "SKU_OUT_OF_STOCK",
+            "idempotency_key": str(uuid4()),
+            "occurred_at": datetime.now(timezone.utc).isoformat(),
+            "payload": {
+                "sku_id": sku.id,
+                "product_id": sku.product_id,
+                "available_quantity": 0,
+            },
+        },
+    )
+    assert event.status_code == 202
+
+    cart = client.get("/api/v1/cart", headers=auth_headers)
+    assert cart.status_code == 200
+    items = cart.json()["items"]
+    assert len(items) == 1
+    item = items[0]
+    assert item["sku_id"] == sku.id
+    assert item["is_available"] is False
+    assert item["unavailable_reason"] == "OUT_OF_STOCK"
+    assert item["unavailable_message"] == "Нет в наличии"
+    assert item["available_quantity"] == 0
+    assert item["line_total"] == 0
+
+    patch = client.patch(
+        f"/api/v1/cart/items/{sku.id}",
+        json={"quantity": 1},
+        headers=auth_headers,
+    )
+    assert patch.status_code == 409
+    assert patch.json()["code"] == "INSUFFICIENT_STOCK"
+    body = patch.json()
+    assert "code" in body and "message" in body
+    assert "detail" not in body
+
+    db_session.expire_all()
+    from sqlalchemy import select
+
+    from app.models import CartItem
+
+    assert db_session.scalar(select(CartItem).where(CartItem.sku_id == sku.id)) is not None

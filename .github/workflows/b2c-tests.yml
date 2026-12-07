@@ -27,7 +27,7 @@ jobs:
         run: |
           python -m pytest -q \
             tests/test_us_cart_03_cart.py \
-            -k "add_sku_increments_quantity_if_already_in_cart or get_cart_enriched_with_b2b_data or unavailable_sku_shown_with_reason or guest_cart_merged_on_login or login_without_session or explicit_merge or live_b2b or http_catalog or add_requires_moderated or re_moderation or invalid_cart_item_body or re_add_is_capped or omits or vanished_sku or add_and_order_b2b_only_sku or b2b_status_change_is_not_out_of_stock or qty_change_zero_stock_returns_409_not_404"
+            -k "add_sku_increments_quantity_if_already_in_cart or get_cart_enriched_with_b2b_data or unavailable_sku_shown_with_reason or guest_cart_merged_on_login or login_without_session or explicit_merge or live_b2b or http_catalog or add_requires_moderated or re_moderation or invalid_cart_item_body or re_add_is_capped or omits or vanished_sku or add_and_order_b2b_only_sku or b2b_status_change_is_not_out_of_stock or qty_change_zero_stock_returns_409_not_404 or sku_out_of_stock_event_keeps_line"
       - name: Run US-CAT-01 DoD tests
         run: |
           python -m pytest -q \
@@ -52,6 +52,6 @@ jobs:
         run: |
           python -m pytest -q \
             tests/test_us_b2b_events_ingest.py \
-            -k "sku_out_of_stock_zeros_local_quantity_and_clears_cart or soft_and_hard_block_remove_in_stock_cart_lines or product_hard_blocked_and_deleted or duplicate_idempotency_key_returns_409 or missing_service_key_returns_401 or unknown_sku_still_accepted_for_delivery"
+            -k "sku_out_of_stock_zeros_local_quantity_and_keeps_cart or soft_and_hard_block_remove_in_stock_cart_lines or product_hard_blocked_and_deleted or duplicate_idempotency_key_returns_409 or missing_service_key_returns_401 or unknown_sku_still_accepted_for_delivery"
       - name: Run full B2C suite
         run: python -m pytest -q

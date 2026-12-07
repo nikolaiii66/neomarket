@@ -68,6 +68,14 @@ def _cart_query(user_id: str | None, session_id: str | None):
 
 BLOCKED_STATUSES = {"BLOCKED", "HARD_BLOCKED"}
 
+# Buyer-facing labels for unavailable_reason (OpenAPI reason codes stay English).
+_UNAVAILABLE_MESSAGES = {
+    "OUT_OF_STOCK": "Нет в наличии",
+    "PRODUCT_BLOCKED": "Товар заблокирован",
+    "PRODUCT_ON_MODERATION": "Товар на модерации",
+    "PRODUCT_DELETED": "Товар удалён",
+}
+
 
 def _unavailable_reason(data: dict | None, quantity: int) -> str | None:
     """Compute why a cart line cannot be checked out. Never stored in DB.
@@ -87,6 +95,12 @@ def _unavailable_reason(data: dict | None, quantity: int) -> str | None:
     if available_qty <= 0 or available_qty < quantity:
         return "OUT_OF_STOCK"
     return None
+
+
+def _unavailable_message(reason: str | None) -> str | None:
+    if reason is None:
+        return None
+    return _UNAVAILABLE_MESSAGES.get(reason)
 
 
 def _live_sellable(data: dict | None) -> bool:
@@ -161,6 +175,7 @@ def _build_cart_response(
             "available_quantity": available_qty,
             "is_available": available,
             "unavailable_reason": reason,
+            "unavailable_message": _unavailable_message(reason),
         }
         if image is not None:
             line["image"] = image
@@ -967,11 +982,10 @@ def handle_b2b_event(db: Session, payload: dict[str, Any]) -> dict:
             product.deleted = True
         _clear_cart_lines_for_product(db, product_id_str)
     elif event_type == "SKU_OUT_OF_STOCK":
+        # Keep cart lines: buyer still sees «Нет в наличии» (OUT_OF_STOCK); qty change → 409.
         sku = db.get(SKU, sku_id_str)
         if sku is not None:
             sku.active_quantity = available_qty or 0
-            if (available_qty or 0) <= 0:
-                _clear_cart_lines_for_sku(db, sku_id_str)
     elif event_type == "SKU_BACK_IN_STOCK":
         sku = db.get(SKU, sku_id_str)
         if sku is not None and available_qty and available_qty > 0:
