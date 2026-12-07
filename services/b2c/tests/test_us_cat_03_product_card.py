@@ -193,6 +193,37 @@ def test_card_old_price_follows_min_price_sku_not_max_discount(client, product_c
     assert by_id[pricey.id]["old_price"] == 9000 and by_id[pricey.id]["discount"] == 4000
 
 
+def test_cheapest_available_sku_after_discount_sets_current_and_strikethrough(
+    client, product_card_data, b2b_catalog
+):
+    """Arbiter: B2B price=current, discount=off; card uses cheapest current + that SKU's strikethrough."""
+    product = product_card_data["base_product"]
+    cheap, pricey = product_card_data["skus"]
+    # Inject live B2B discount fields (not local old_price): current prices 8000 vs 10000.
+    b2b_catalog.prices[cheap.id] = 8000
+    b2b_catalog.prices[pricey.id] = 10000
+    real_card = b2b_catalog.get_product
+
+    def card_with_discounts(product_id):
+        card = real_card(product_id)
+        assert card is not None
+        for sku in card["skus"]:
+            if sku["id"] == cheap.id:
+                sku["discount"] = 500  # base/strikethrough 8500
+            elif sku["id"] == pricey.id:
+                sku["discount"] = 4000  # larger discount must not win the card
+        return card
+
+    b2b_catalog.get_product = card_with_discounts  # type: ignore[method-assign]
+    body = client.get(f"/api/v1/products/{product.id}").json()
+    assert body["min_price"] == 8000
+    assert body["price"] == 8000
+    assert body["old_price"] == 8500
+    assert body["discount"] == 500
+    by_id = {s["id"]: s for s in body["skus"]}
+    assert by_id[cheap.id]["price"] == 8000 and by_id[cheap.id]["old_price"] == 8500
+    assert by_id[pricey.id]["price"] == 10000 and by_id[pricey.id]["old_price"] == 14000
+
 def test_image_ordering_clamped_to_openapi_minimum(client, product_card_data, db_session):
     from app.models import ProductImage
 
