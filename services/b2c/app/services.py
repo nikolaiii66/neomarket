@@ -984,11 +984,13 @@ def _load_order_for_cancel(db: Session, order_id: str) -> Order | None:
 
 
 def _cancel_backoff_seconds(attempts: int) -> float:
+    """Exponential backoff with capped exponent to avoid overflow on huge attempt counts."""
     from app.config import settings
 
     base = max(float(settings.cancel_retry_base_seconds), 0.1)
     cap = max(float(settings.cancel_retry_max_seconds), base)
-    return min(cap, base * (2 ** max(attempts - 1, 0)))
+    exp = min(max(attempts - 1, 0), 30)
+    return min(cap, base * (2 ** exp))
 
 
 def _claim_cancel_pending(db: Session, order_id: str) -> Order | None:
@@ -1232,8 +1234,21 @@ def handle_b2b_event(db: Session, payload: dict[str, Any]) -> dict:
         raise _err(400, "INVALID_REQUEST", "Unsupported or missing event_type")
     if not idempotency_key:
         raise _err(400, "INVALID_REQUEST", "idempotency_key is required")
-    if not payload.get("occurred_at"):
+    occurred_raw = payload.get("occurred_at")
+    if not occurred_raw:
         raise _err(400, "INVALID_REQUEST", "occurred_at is required")
+    # Same strict RFC3339 (with seconds) as B2B/Moderation.
+    import re
+
+    if not isinstance(occurred_raw, str) or not re.match(
+        r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$",
+        occurred_raw,
+    ):
+        raise _err(
+            400,
+            "INVALID_REQUEST",
+            "occurred_at must be RFC 3339 date-time with seconds and timezone",
+        )
 
     product_id = event_payload.get("product_id")
     sku_id = event_payload.get("sku_id")

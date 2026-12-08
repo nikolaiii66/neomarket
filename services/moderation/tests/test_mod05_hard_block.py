@@ -625,3 +625,52 @@ def test_hard_block_empty_comment_preserved_and_absent_is_null(client, db_sessio
     assert ok2.status_code == 200, ok2.text
     assert sent["calls"][1]["moderator_comment"] is None
 
+
+def test_block_accepts_empty_field_path(client, db_session, monkeypatch) -> None:
+    """Explicit field_path \"\" is accepted; absent/null → 400 INVALID_FIELD_REPORTS."""
+    settings.b2b_base_url = "https://b2b.example.test"
+    sent: dict = {}
+
+    class Response:
+        status_code = 200
+
+    def fake_post(url, json=None, headers=None, timeout=None, **_kwargs):
+        sent["json"] = json
+        return Response()
+
+    monkeypatch.setattr("app.services.httpx.post", fake_post)
+
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    reason = _reason(db_session, "COUNTERFEIT")
+    headers = moderator_headers(moderator_id)
+
+    ok = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        json={
+            "blocking_reason_ids": [reason.id],
+            "field_reports": [{"field_path": "", "message": "empty path"}],
+        },
+        headers=headers,
+    )
+    assert ok.status_code == 200, ok.text
+    db_session.refresh(card)
+    assert card.status == ModerationCard.Status.HARD_BLOCKED
+    assert card.field_reports[0]["field_path"] == ""
+    assert sent["json"]["field_reports"] == [{"field_name": "", "comment": "empty path"}]
+
+    for bad_reports in (
+        [{"message": "no path"}],
+        [{"field_path": None, "message": "null path"}],
+    ):
+        other = make_card(db_session, moderator_id=moderator_id)
+        bad = client.post(
+            f"/api/v1/tickets/{other.id}/block",
+            json={"blocking_reason_ids": [reason.id], "field_reports": bad_reports},
+            headers=headers,
+        )
+        assert bad.status_code == 400, bad_reports
+        assert bad.json()["code"] == "INVALID_FIELD_REPORTS"
+        db_session.refresh(other)
+        assert other.status == ModerationCard.Status.IN_REVIEW
+

@@ -257,9 +257,22 @@ def update_product_for_seller(
 
 def delete_product_for_seller(db: Session, seller_id: str, product_id: str) -> None:
     product = get_product_for_seller(db, seller_id, product_id)
-    if product.status == "HARD_BLOCKED":
-        raise _err(403, "hard_blocked", "Product is hard-blocked")
-    product.deleted = True
+    # Atomic soft-delete: concurrent HARD_BLOCKED must win (rowcount 0 → 403).
+    cleared = db.execute(
+        update(Product)
+        .where(
+            Product.id == product.id,
+            Product.seller_id == seller_id,
+            Product.status != "HARD_BLOCKED",
+        )
+        .values(deleted=True)
+        .execution_options(synchronize_session=False)
+    )
+    if cleared.rowcount != 1:
+        db.refresh(product)
+        if product.status == "HARD_BLOCKED":
+            raise _err(403, "hard_blocked", "Product is hard-blocked")
+        raise _err(404, "not_found", "Product not found")
     db.commit()
 
 
@@ -273,8 +286,13 @@ _CHARACTERISTIC_KEY_ALIASES = {
     "бренд": "brand",
     "memory": "memory",
     "память": "memory",
+    # Canon full name "Объём памяти" / "Объем памяти" → same key as filters[memory]
+    "объём_памяти": "memory",
+    "объем_памяти": "memory",
     "color": "color",
     "цвет": "color",
+    "original": "original",
+    "оригинальный_товар": "original",
 }
 
 
@@ -982,6 +1000,7 @@ def apply_moderation_event(db: Session, payload: ModerationEventRequest) -> dict
             str(payload.idempotency_key),
             req_hash,
             compute,
+            ttl_seconds=settings.moderation_event_idempotency_ttl_seconds,
             duplicate_raises=False,
         )
     safe_dispatch_pending_b2c_events(db)

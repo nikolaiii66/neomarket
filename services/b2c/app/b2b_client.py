@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import logging
+import re
 from dataclasses import dataclass
 from typing import Any, Protocol
+from urllib.parse import urljoin, urlsplit, urlunsplit
 from uuid import NAMESPACE_URL, uuid5
 
 import httpx
@@ -11,6 +14,37 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.config import settings
 from app.models import Category, Product, ProductImage, SKU, SKUImage
+
+logger = logging.getLogger(__name__)
+
+# Absolute http(s) URL with host; optional %HH escapes (RFC3986).
+_ABS_HTTP_URL_RE = re.compile(
+    r"^https?://[A-Za-z0-9._~%-]+(?::\d+)?(?:/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)?(?:\?[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*)?(?:#[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*)?$",
+    re.IGNORECASE,
+)
+
+
+def _public_image_url(raw: Any) -> str | None:
+    """Normalize a B2B image URL for the storefront; invalid → None (caller skips + logs)."""
+    if raw is None:
+        return None
+    url = str(raw).strip()
+    if not url:
+        return None
+    if url.startswith("/") and not url.startswith("//"):
+        base = (settings.b2b_public_media_base_url or "").strip().rstrip("/")
+        if not base:
+            return None
+        url = urljoin(base + "/", url.lstrip("/"))
+    if not _ABS_HTTP_URL_RE.match(url):
+        return None
+    parts = urlsplit(url)
+    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
+        return None
+    # Reject bare % that is not a hex escape.
+    if re.search(r"%(?![0-9A-Fa-f]{2})", parts.path + (parts.query or "") + (parts.fragment or "")):
+        return None
+    return urlunsplit(parts)
 
 
 class B2BCatalogApi(Protocol):
@@ -244,9 +278,20 @@ def _normalize_ordering(raw: Any) -> int:
 
 
 def _image_refs(images: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """ImageRef list: sort by B2B ordering, clamp negatives, reindex 0..n-1, mark first as main."""
+    """ImageRef list: sort by B2B ordering, clamp negatives, reindex 0..n-1, mark first as main.
+
+    Invalid / unresolvable URLs are dropped (logged) so ordering stays contiguous.
+    """
+    cleaned: list[dict[str, Any]] = []
+    for image in images:
+        public = _public_image_url(image.get("url"))
+        if public is None:
+            if image.get("url"):
+                logger.warning("dropping invalid product image url=%r", image.get("url"))
+            continue
+        cleaned.append({**image, "url": public})
     ordered = sorted(
-        (i for i in images if i.get("url")),
+        cleaned,
         key=lambda i: (_normalize_ordering(i.get("ordering")), str(i.get("url") or "")),
     )
     refs: list[dict[str, Any]] = []

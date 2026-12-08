@@ -448,3 +448,68 @@ def test_catalog_filters_and_sorts_by_current_price_after_discount(
 
     ordered = _ids(client.get(CATALOG, headers=b2c_headers, params={"sort": "price_asc"}))
     assert ordered.index(discounted) < ordered.index(full)
+
+
+def test_catalog_memory_filter_matches_full_canon_name(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """filters[memory]=256 must match characteristic name «Объём памяти» (and «Объем памяти»)."""
+    from app.services import _norm_key
+
+    for name in ("Объём памяти", "Объем памяти", "память", "memory"):
+        assert _norm_key(name) == "memory"
+    assert _norm_key("оригинальный товар") == "original"
+
+    product_id = _publish(
+        client,
+        auth_headers,
+        moderation_headers,
+        category_id,
+        title="MemoryCanonPhone",
+        characteristics=[{"name": "Бренд", "value": "Apple"}],
+        sku_characteristics=[{"name": "Объём памяти", "value": "256"}],
+    )[0]["id"]
+    other = _publish(
+        client,
+        auth_headers,
+        moderation_headers,
+        category_id,
+        title="MemoryOtherPhone",
+        sku_characteristics=[{"name": "Объём памяти", "value": "128"}],
+    )[0]["id"]
+
+    def ids(query: str) -> set[str]:
+        return set(_ids(client.get(f"{CATALOG}?{query}", headers=b2c_headers)))
+
+    assert ids("filters[memory]=256") == {product_id}
+    assert product_id not in ids("filters[memory]=128")
+    assert other in ids("filters[memory]=128")
+    # Value chain: filter value equals stored value (no strip of units if present).
+    gb = _publish(
+        client,
+        auth_headers,
+        moderation_headers,
+        category_id,
+        title="MemoryGbPhone",
+        sku_characteristics=[{"name": "Объём памяти", "value": "256 ГБ"}],
+    )[0]["id"]
+    assert ids("filters[memory]=256%20ГБ") == {gb}
+    assert gb not in ids("filters[memory]=256")
+
+
+def test_characteristic_alias_pairs_match_b2c():
+    """Canon alias pairs must normalize to the same key in B2B (parity with B2C)."""
+    from app.services import _norm_key
+
+    pairs = [
+        ("brand", "Бренд"),
+        ("memory", "Объём памяти"),
+        ("memory", "Объем памяти"),
+        ("memory", "Память"),
+        ("color", "Цвет"),
+        ("original", "Оригинальный товар"),
+    ]
+    for english, cyrillic in pairs:
+        assert _norm_key(english) == _norm_key(cyrillic) == (
+            "brand" if english == "brand" else "memory" if english == "memory" else "color" if english == "color" else "original"
+        )

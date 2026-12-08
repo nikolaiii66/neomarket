@@ -1,10 +1,34 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+# Strict RFC3339 date-time (requires seconds). Shared rule with B2B/B2C.
+_RFC3339_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$"
+)
+
+
+def _require_rfc3339_datetime(value: object, *, field_name: str = "occurred_at") -> datetime:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be an RFC 3339 date-time string")
+    if not _RFC3339_RE.match(value):
+        raise ValueError(
+            f"{field_name} must be RFC 3339 date-time with seconds and timezone "
+            f"(YYYY-MM-DDThh:mm:ss[.fff]Z|±hh:mm)"
+        )
+    normalized = value.replace("Z", "+00:00").replace("z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} must be a valid RFC 3339 date-time") from exc
+    if parsed.tzinfo is None:
+        raise ValueError(f"{field_name} must include a timezone offset")
+    return parsed
 
 
 class ErrorBody(BaseModel):
@@ -95,3 +119,8 @@ class IncomingProtocolEvent(BaseModel):
     idempotency_key: UUID | str
     occurred_at: datetime
     payload: dict[str, Any]
+
+    @field_validator("occurred_at", mode="before")
+    @classmethod
+    def _occurred_at_rfc3339(cls, value):
+        return _require_rfc3339_datetime(value)

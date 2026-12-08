@@ -140,10 +140,19 @@ def normalize_field_reports(raw: list[Any] | None) -> list[dict]:
     normalized: list[dict] = []
     for item in raw:
         if hasattr(item, "model_dump"):
-            item = item.model_dump()
+            # exclude_unset so absent field_path ≠ null; explicit "" stays "".
+            item = item.model_dump(exclude_unset=True)
         if not isinstance(item, dict):
             raise _http_error(400, "INVALID_FIELD_REPORTS", "field_reports must contain field_path and message")
-        field_path = item.get("field_path") or item.get("field_name")
+        # Absent / null field_path → 400; explicit "" is accepted (do not use `or`).
+        if "field_path" in item:
+            field_path = item["field_path"]
+        elif "field_name" in item:
+            field_path = item["field_name"]
+        else:
+            raise _http_error(400, "INVALID_FIELD_REPORTS", "field_reports must contain field_path and message")
+        if field_path is None or not isinstance(field_path, str):
+            raise _http_error(400, "INVALID_FIELD_REPORTS", "field_reports must contain field_path and message")
         # Prefer explicit message; comment is an alias. Empty string "" is valid (OpenAPI no minLength).
         if "message" in item and item["message"] is not None:
             message = item["message"]
@@ -151,12 +160,14 @@ def normalize_field_reports(raw: list[Any] | None) -> list[dict]:
             message = item["comment"]
         else:
             message = None
-        if not field_path or message is None:
+        if message is None or not isinstance(message, str):
             raise _http_error(400, "INVALID_FIELD_REPORTS", "field_reports must contain field_path and message")
+        if len(message) > 1000:
+            raise _http_error(400, "INVALID_FIELD_REPORTS", "field_reports message max length is 1000")
         severity = item.get("severity") or "ERROR"
         if severity not in {"INFO", "WARNING", "ERROR"}:
             raise _http_error(400, "INVALID_FIELD_REPORTS", "field_reports must contain field_path and message")
-        entry = {"field_path": str(field_path), "message": str(message), "severity": severity}
+        entry = {"field_path": field_path, "message": message, "severity": severity}
         sku_id = item.get("sku_id")
         if sku_id:
             entry["sku_id"] = str(sku_id)

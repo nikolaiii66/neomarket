@@ -393,3 +393,52 @@ def test_pending_cancel_batch_continues_after_one_failure(
     assert first not in cancelled
     assert client.get(f"/api/v1/orders/{second}", headers=auth_headers).json()["status"] == "CANCELLED"
     assert client.get(f"/api/v1/orders/{first}", headers=auth_headers).json()["status"] == "CANCEL_PENDING"
+
+
+def test_cancel_retry_completes_after_long_outage(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, b2b_catalog
+):
+    """attempts=10000 must not overflow backoff; worker still completes cancel when B2B recovers."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import PendingReserveRelease
+    from app.services import _cancel_backoff_seconds, process_pending_cancel_retries, process_pending_reserve_releases
+
+    # Cap exponent so huge attempt counts stay finite.
+    assert _cancel_backoff_seconds(10000) == _cancel_backoff_seconds(31)
+    assert _cancel_backoff_seconds(10000) <= settings.cancel_retry_max_seconds
+
+    sku = seeded_catalog["skus"][0]
+    product = seeded_catalog["products"][0]
+    order_id = _checkout(client, auth_headers, buyer_id, address, payment_method, sku, db_session, quantity=1)
+
+    b2b_catalog.fail_unreserve = True
+    assert client.post(f"/api/v1/orders/{order_id}/cancel", headers=auth_headers).json()["status"] == "CANCEL_PENDING"
+
+    order = db_session.get(Order, order_id)
+    order.cancel_attempts = 10000
+    order.cancel_next_retry_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    db_session.commit()
+
+    b2b_catalog.fail_unreserve = False
+    cancelled = process_pending_cancel_retries(db_session, b2b_catalog)
+    assert order_id in cancelled
+    assert client.get(f"/api/v1/orders/{order_id}", headers=auth_headers).json()["status"] == "CANCELLED"
+
+    # Same backoff helper for PendingReserveRelease requeue after long outage.
+    pending_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    db_session.add(
+        PendingReserveRelease(
+            order_id=pending_id,
+            items_json=__import__("json").dumps([{"sku_id": sku.id, "quantity": 1}]),
+            epoch=0,
+            attempts=10000,
+            release_after=now - timedelta(seconds=1),
+            created_at=now,
+        )
+    )
+    db_session.commit()
+    # No Order row → worker releases.
+    released = process_pending_reserve_releases(db_session, b2b_catalog)
+    assert pending_id in released

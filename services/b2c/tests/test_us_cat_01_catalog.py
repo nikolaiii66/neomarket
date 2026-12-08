@@ -782,6 +782,62 @@ def test_canonical_unknown_attribute_filter_still_applies(client, rich_catalog):
     assert via_deep.json()["total_count"] == 0
 
 
+def test_memory_facet_full_name_counts_and_filters(client, b2b_catalog):
+    """«Объём памяти» facets + filters[memory] share the same key; value is not stripped to bare digits."""
+    from app.catalog import _norm_key
+
+    for name in ("Объём памяти", "Объем памяти", "память", "memory"):
+        assert _norm_key(name) == "memory"
+    assert _norm_key("оригинальный товар") == "original"
+
+    remote_id = str(uuid.uuid4())
+    b2b_catalog.remote_categories.add(remote_id)
+    phone256 = b2b_catalog.register_remote_variant(
+        category_id=remote_id,
+        title="Mem 256",
+        stock=2,
+        price=5000,
+        characteristics=[{"name": "Объём памяти", "value": "256"}],
+    )[0]["id"]
+    phone128 = b2b_catalog.register_remote_variant(
+        category_id=remote_id,
+        title="Mem 128",
+        stock=2,
+        price=4000,
+        characteristics=[{"name": "Объём памяти", "value": "128"}],
+    )[0]["id"]
+    phone_gb = b2b_catalog.register_remote_variant(
+        category_id=remote_id,
+        title="Mem 256GB",
+        stock=2,
+        price=4500,
+        characteristics=[{"name": "Объём памяти", "value": "256 ГБ"}],
+    )[0]["id"]
+
+    facets = client.get("/api/v1/catalog/facets", params={"category_id": remote_id})
+    assert facets.status_code == 200
+    counts = _facet_counts(facets)
+    assert "memory" in counts
+    assert counts["memory"]["256"] == 1
+    assert counts["memory"]["128"] == 1
+    assert counts["memory"]["256 ГБ"] == 1
+
+    listed = client.get(
+        "/api/v1/catalog/products",
+        params=[("category_id", remote_id), ("filters[memory]", "256")],
+    )
+    assert listed.status_code == 200
+    ids = {i["id"] for i in listed.json()["items"]}
+    assert ids == {phone256}
+    assert phone_gb not in ids
+
+    listed_gb = client.get(
+        "/api/v1/catalog/products",
+        params=[("category_id", remote_id), ("filters[memory]", "256 ГБ")],
+    )
+    assert {i["id"] for i in listed_gb.json()["items"]} == {phone_gb}
+
+
 def test_status_race_pagination_pages_do_not_overlap(client, rich_catalog, b2b_catalog, monkeypatch):
     """When batch drops a card mid-page, full re-scan keeps pages disjoint and total=visible."""
     from app.b2b_client import B2BClient

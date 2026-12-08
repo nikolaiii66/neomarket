@@ -283,3 +283,32 @@ def test_http_adapter_maps_b2b_statuses(client, monkeypatch, b2b_status, expecte
 def test_http_adapter_returns_card_json(monkeypatch):
     monkeypatch.setattr(httpx, "get", lambda *a, **k: httpx.Response(200, json={"id": "x"}))
     assert HttpB2BCatalogApi().get_product("x") == {"id": "x"}
+
+
+def test_invalid_image_urls_are_dropped_and_ordering_renumbered(client, product_card_data, db_session):
+    from app.models import ProductImage
+
+    product = product_card_data["base_product"]
+    product.images.clear()
+    product.images.append(ProductImage(url="not a url", ordering=0, is_main=True))
+    product.images.append(ProductImage(url="https://cdn.example/ok.jpg", ordering=1, is_main=False))
+    product.images.append(ProductImage(url="ftp://cdn.example/no.jpg", ordering=2, is_main=False))
+    db_session.commit()
+
+    body = client.get(f"/api/v1/products/{product.id}").json()
+    assert [img["url"] for img in body["images"]] == ["https://cdn.example/ok.jpg"]
+    assert body["images"][0]["ordering"] == 0
+    assert body["images"][0]["is_main"] is True
+
+
+def test_relative_image_url_resolved_with_media_base(client, product_card_data, db_session, monkeypatch):
+    from app.models import ProductImage
+
+    monkeypatch.setattr(settings, "b2b_public_media_base_url", "https://media.example")
+    product = product_card_data["base_product"]
+    product.images.clear()
+    product.images.append(ProductImage(url="/s3/phone.jpg", ordering=0, is_main=True))
+    db_session.commit()
+
+    body = client.get(f"/api/v1/products/{product.id}").json()
+    assert body["images"][0]["url"] == "https://media.example/s3/phone.jpg"
