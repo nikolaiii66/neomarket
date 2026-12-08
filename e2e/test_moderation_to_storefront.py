@@ -345,7 +345,7 @@ def test_concurrent_seller_edit_and_approve_never_publishes_unseen_title(stack):
 
 
 def test_hard_block_is_not_finalized_while_b2b_is_down(stack):
-    """Runs last: it stops B2B. Client must get an error; decision stays undelivered (not a successful finalize)."""
+    """Runs last: it stops B2B. Moderation must answer an error and keep the ticket in review."""
     moderator = str(uuid.uuid4())
     product_id, _headers, ticket = _seller_product_in_review(stack, moderator)
 
@@ -358,6 +358,5 @@ def test_hard_block_is_not_finalized_while_b2b_is_down(stack):
     )
     assert blocked.status_code >= 500, blocked.text
     detail = httpx.get(stack["moderation"] + f"/api/v1/tickets/{ticket['id']}", headers={"X-Moderator-Id": moderator})
-    # Outbox-before-HTTP: local HARD_BLOCKED + undelivered event; HTTP to client still failed (B2B down).
-    assert detail.json()["status"] == "HARD_BLOCKED"
+    assert detail.json()["status"] == "IN_REVIEW"
     assert blocked.json().get("code") == "B2B_EVENT_FAILED"

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 
+import httpx
 from sqlalchemy import select
 
 from app.config import settings
@@ -450,7 +451,7 @@ def test_parallel_decisions_have_exactly_one_winner(concurrent_env, monkeypatch)
 
 
 def test_hard_block_not_finalized_without_b2b_delivery(client, db_session, b2b_recipient) -> None:
-    """Client is not 200 until B2B delivery; outbox keeps undelivered HARD_BLOCKED for same-key retry."""
+    """Canon: B2B down → 500 and IN_REVIEW; undelivered kept; retry with same key finalizes."""
     moderator_id = str(uuid.uuid4())
     card = make_card(db_session, moderator_id=moderator_id)
     reason = _reason(db_session, "COUNTERFEIT")
@@ -462,7 +463,8 @@ def test_hard_block_not_finalized_without_b2b_delivery(client, db_session, b2b_r
     assert no_url.status_code >= 500 and no_url.json()["code"] == "B2B_EVENT_FAILED"
     db_session.expire_all()
     db_session.refresh(card)
-    assert card.status == ModerationCard.Status.HARD_BLOCKED
+    assert card.status == ModerationCard.Status.IN_REVIEW
+    assert card.decision_at is None
     undelivered = db_session.scalars(
         select(OutgoingModerationEvent).where(
             OutgoingModerationEvent.card_id == card.id,
@@ -476,10 +478,9 @@ def test_hard_block_not_finalized_without_b2b_delivery(client, db_session, b2b_r
     b2b_recipient.status_code = 503
     rejected = client.post(f"/api/v1/products/{card.product_id}/decline", json=body, headers=headers)
     assert rejected.status_code >= 500
-    # Still undelivered — not client-finalized; outbound key unchanged.
     db_session.expire_all()
     db_session.refresh(card)
-    assert card.status == ModerationCard.Status.HARD_BLOCKED
+    assert card.status == ModerationCard.Status.IN_REVIEW
     still = db_session.scalars(
         select(OutgoingModerationEvent).where(
             OutgoingModerationEvent.card_id == card.id,
@@ -488,11 +489,33 @@ def test_hard_block_not_finalized_without_b2b_delivery(client, db_session, b2b_r
     ).all()
     assert len(still) == 1 and still[0].idempotency_key == original_key
 
-    b2b_recipient.status_code = 204  # B2B is back / dup ack: same moderator finalizes
+    b2b_recipient.status_code = 204
     ok = client.post(f"/api/v1/products/{card.product_id}/decline", json=body, headers=headers)
     assert ok.status_code == 200 and ok.json()["status"] == "HARD_BLOCKED"
     assert b2b_recipient.calls[-1]["json"]["hard_block"] is True
     assert b2b_recipient.calls[-1]["json"]["idempotency_key"] == original_key
+
+
+def test_hard_block_delivery_failure_keeps_in_review_then_retry_blocks(client, db_session, b2b_recipient) -> None:
+    """Hard-block delivery failure keeps IN_REVIEW; retry completes HARD_BLOCKED with same key."""
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    reason = _reason(db_session, "COUNTERFEIT")
+    headers = moderator_headers(moderator_id)
+    body = {"blocking_reason_ids": [reason.id], "field_reports": []}
+    b2b_recipient.error = httpx.ReadTimeout("lost")
+
+    first = client.post(f"/api/v1/tickets/{card.id}/block", json=body, headers=headers)
+    assert first.status_code >= 500
+    db_session.refresh(card)
+    assert card.status == ModerationCard.Status.IN_REVIEW
+    key = b2b_recipient.calls[0]["json"]["idempotency_key"]
+
+    b2b_recipient.error = None
+    b2b_recipient.status_code = 204
+    ok = client.post(f"/api/v1/tickets/{card.id}/block", json=body, headers=headers)
+    assert ok.status_code == 200 and ok.json()["status"] == "HARD_BLOCKED"
+    assert b2b_recipient.calls[-1]["json"]["idempotency_key"] == key
 
 
 def test_late_edited_event_does_not_reset_a_hard_block_committed_meanwhile(client, db_session) -> None:
@@ -688,4 +711,65 @@ def test_block_accepts_empty_field_path(client, db_session, monkeypatch) -> None
         assert bad.json()["code"] == "INVALID_FIELD_REPORTS"
         db_session.refresh(other)
         assert other.status == ModerationCard.Status.IN_REVIEW
+
+
+def test_ticket_block_wrong_status_returns_409_product_edit_returns_403(client, db_session) -> None:
+    """Split: ticket /block wrong status → 409; product-route decline on hard-blocked → 403."""
+    moderator_id = str(uuid.uuid4())
+    reason = _reason(db_session, "COUNTERFEIT")
+    pending = make_card(db_session, moderator_id=moderator_id, status=ModerationCard.Status.PENDING)
+    ticket_block = client.post(
+        f"/api/v1/tickets/{pending.id}/block",
+        json={"blocking_reason_ids": [reason.id], "field_reports": []},
+        headers=moderator_headers(moderator_id),
+    )
+    assert ticket_block.status_code == 409
+    assert ticket_block.json()["code"] == "TICKET_WRONG_STATUS"
+
+    hard = make_card(db_session, moderator_id=moderator_id, status=ModerationCard.Status.HARD_BLOCKED)
+    product_decline = client.post(
+        f"/api/v1/products/{hard.product_id}/decline",
+        json={"blocking_reason_id": reason.id, "field_reports": []},
+        headers=moderator_headers(moderator_id),
+    )
+    assert product_decline.status_code == 403
+    assert product_decline.json()["code"] == "HARD_BLOCKED"
+
+
+def test_concurrent_duplicate_product_edited_keeps_hard_blocked(concurrent_env) -> None:
+    """Dual PRODUCT_EDITED while HARD_BLOCKED: both accepted/ignored, card stays HARD_BLOCKED, no 500."""
+    client, Session, _recipient = concurrent_env
+    with Session() as db:
+        card = make_card(db, status=ModerationCard.Status.HARD_BLOCKED)
+        card_id = card.id
+        product_id = card.product_id
+
+    def edited(key: str):
+        return client.post(
+            "/api/v1/events/product",
+            headers=service_headers(),
+            json={
+                "event_type": "PRODUCT_EDITED",
+                "idempotency_key": key,
+                "occurred_at": "2026-01-01T00:00:00Z",
+                "payload": {
+                    "product_id": product_id,
+                    "json_after": {"title": "x", "skus": [{"id": str(uuid.uuid4())}]},
+                },
+            },
+        )
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(edited, str(uuid.uuid4()))
+        f2 = pool.submit(edited, str(uuid.uuid4()))
+        r1, r2 = f1.result(timeout=10), f2.result(timeout=10)
+
+    assert r1.status_code in {200, 202}
+    assert r2.status_code in {200, 202}
+    with Session() as db:
+        final = db.get(ModerationCard, card_id)
+        assert final is not None
+        assert final.status == ModerationCard.Status.HARD_BLOCKED
 
