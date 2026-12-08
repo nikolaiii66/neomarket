@@ -5,6 +5,7 @@ from fastapi.responses import JSONResponse
 from app.db import Base, SessionLocal, engine, ensure_columns
 from app.models import seed_blocking_reasons
 from app.routes import router
+from app.services import backfill_outbound_hard_block
 
 app = FastAPI(title="NeoMarket Moderation API", version="0.1.0")
 app.include_router(router)
@@ -13,6 +14,7 @@ Base.metadata.create_all(bind=engine)
 ensure_columns(engine)
 with SessionLocal() as session:
     seed_blocking_reasons(session)
+    backfill_outbound_hard_block(session)
 
 
 def _human_validation_message(errors: list) -> str:

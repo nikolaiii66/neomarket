@@ -1170,3 +1170,228 @@ def test_orphan_hard_event_from_previous_moderator_can_be_resent(client, db_sess
     assert ok.status_code == 200, ok.text
     assert ok.json()["status"] == "HARD_BLOCKED"
     assert b2b_recipient.calls[-1]["json"]["idempotency_key"] == key
+
+
+# --- pass 14 (J1–J3) -------------------------------------------------------------------------
+
+
+def _edited_event(product_id: str) -> dict:
+    return {
+        "event_type": "EDITED",
+        "idempotency_key": str(uuid.uuid4()),
+        "product_id": product_id,
+        "payload": {"product_id": product_id, "json_after": {"skus": [{"id": "x"}], "title": "edited"}},
+    }
+
+
+def test_legacy_db_without_hard_block_column_keeps_h1(concurrent_env) -> None:
+    """J1: DB created before the hard_block column; migration + backfill must keep H1 (no reset on EDITED)."""
+    from sqlalchemy import text
+
+    import app.services as svc
+    from app.db import ensure_columns
+
+    c, Session, rec = concurrent_env
+    mid = str(uuid.uuid4())
+    with Session() as s:
+        card = make_card(s, moderator_id=mid)
+        pid, cid = card.product_id, card.id
+        hard = _reason(s, "COUNTERFEIT").id
+    rec.error = httpx.ReadTimeout("lost")
+    failed = c.post(
+        f"/api/v1/tickets/{cid}/block",
+        json={"blocking_reason_ids": [hard], "field_reports": []},
+        headers=moderator_headers(mid),
+    )
+    assert failed.status_code == 500
+    rec.error = None
+    rec.status_code = 204
+
+    # Turn the DB into a pre-PR-I one: no hard_block column, hard flag only in payload.
+    with Session() as s:
+        engine = s.get_bind()
+        s.execute(text("ALTER TABLE outgoing_moderation_events DROP COLUMN hard_block"))
+        s.commit()
+    engine.dispose()
+
+    assert ensure_columns(engine) == ["outgoing_moderation_events.hard_block"]
+    with Session() as s:
+        assert s.execute(text("SELECT hard_block FROM outgoing_moderation_events")).scalar_one() is not None
+        assert svc.backfill_outbound_hard_block(s) == 1
+        assert svc.backfill_outbound_hard_block(s) == 0  # idempotent
+        assert s.execute(text("SELECT hard_block FROM outgoing_moderation_events")).scalar_one() == 1
+
+    with Session() as s:
+        assert svc.handle_product_event(s, _edited_event(pid)) == {"status": "ignored_hard_block_pending"}
+    with Session() as s:
+        fresh = s.get(ModerationCard, cid)
+        assert fresh.status == ModerationCard.Status.IN_REVIEW
+        assert fresh.assigned_moderator_id == mid
+        events = s.scalars(select(OutgoingModerationEvent).where(OutgoingModerationEvent.card_id == cid)).all()
+        assert [(e.event_type, e.delivered, e.hard_block) for e in events] == [("BLOCKED", False, True)]
+
+
+def test_edited_treats_unbackfilled_null_blocked_row_as_possibly_hard(concurrent_env) -> None:
+    """J1 defense in depth: a BLOCKED row with hard_block NULL (not yet backfilled) never lets EDITED reset."""
+    from sqlalchemy import text
+
+    import app.services as svc
+
+    c, Session, rec = concurrent_env
+    mid = str(uuid.uuid4())
+    with Session() as s:
+        card = make_card(s, moderator_id=mid)
+        pid, cid = card.product_id, card.id
+        hard = _reason(s, "COUNTERFEIT").id
+    rec.error = httpx.ReadTimeout("lost")
+    c.post(
+        f"/api/v1/tickets/{cid}/block",
+        json={"blocking_reason_ids": [hard], "field_reports": []},
+        headers=moderator_headers(mid),
+    )
+    with Session() as s:
+        # Recreate the table with a nullable column (as a plain ALTER ADD COLUMN would).
+        s.execute(text("ALTER TABLE outgoing_moderation_events DROP COLUMN hard_block"))
+        s.execute(text("ALTER TABLE outgoing_moderation_events ADD COLUMN hard_block BOOLEAN"))
+        s.commit()
+    with Session() as s:
+        assert svc.handle_product_event(s, _edited_event(pid)) == {"status": "ignored_hard_block_pending"}
+    with Session() as s:
+        assert s.get(ModerationCard, cid).status == ModerationCard.Status.IN_REVIEW
+        assert s.scalar(select(OutgoingModerationEvent.id).where(OutgoingModerationEvent.card_id == cid))
+
+
+def test_orphan_hard_resend_with_different_comment_uses_saved_body(client, db_session, b2b_recipient) -> None:
+    """J2: new assignee does not know the saved hard decision; any hard block resends the saved body."""
+    old_mod = str(uuid.uuid4())
+    new_mod = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=old_mod)
+    counterfeit = _reason(db_session, "COUNTERFEIT")
+    forbidden = _reason(db_session, "FORBIDDEN_GOODS")
+    soft = _reason(db_session, "INVALID_PRICE")
+    b2b_recipient.error = httpx.ReadTimeout("lost")
+    failed = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        json={
+            "blocking_reason_ids": [counterfeit.id],
+            "moderator_comment": "fake brand",
+            "field_reports": [{"field_path": "title", "message": "logo copied", "severity": "WARNING"}],
+        },
+        headers=moderator_headers(old_mod),
+    )
+    assert failed.status_code == 500
+    saved_body = b2b_recipient.calls[0]["json"]
+
+    db_session.expire_all()
+    db_session.refresh(card)
+    card.assigned_moderator_id = new_mod
+    db_session.commit()
+
+    # Approve / soft are refused and the 409 tells the moderator what is pending.
+    refused = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        json={"blocking_reason_ids": [soft.id], "field_reports": []},
+        headers=moderator_headers(new_mod),
+    )
+    assert refused.status_code == 409
+    body = refused.json()
+    assert body["code"] == "HARD_BLOCK_DELIVERY_PENDING"
+    assert body["details"]["pending_decision"] == {
+        "blocking_reason_id": counterfeit.id,
+        "moderator_comment": "fake brand",
+        "field_reports": [{"field_name": "title", "comment": "logo copied"}],
+    }
+
+    b2b_recipient.error = None
+    b2b_recipient.status_code = 204
+    ok = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        json={"blocking_reason_ids": [forbidden.id], "field_reports": []},
+        headers=moderator_headers(new_mod),
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["status"] == "HARD_BLOCKED"
+    assert b2b_recipient.calls[-1]["json"] == saved_body  # byte-for-byte resend
+    assert not any(k.startswith("_") for k in saved_body)
+
+    db_session.expire_all()
+    fresh = db_session.get(ModerationCard, card.id)
+    assert fresh.status == ModerationCard.Status.HARD_BLOCKED
+    assert fresh.decision_comment == "fake brand"
+    assert fresh.blocking_reason_id == counterfeit.id
+    assert fresh.field_reports == [{"field_path": "title", "message": "logo copied", "severity": "WARNING"}]
+    events = db_session.scalars(
+        select(OutgoingModerationEvent).where(OutgoingModerationEvent.card_id == card.id)
+    ).all()
+    assert [(e.delivered, e.idempotency_key) for e in events] == [(True, saved_body["idempotency_key"])]
+
+
+def test_lost_bind_while_still_in_review_returns_decision_in_progress(concurrent_env, monkeypatch) -> None:
+    """J3: lease taken over between acquire and bind → 409 DECISION_IN_PROGRESS, no B2B call, nothing persisted."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import update
+
+    import app.services as svc
+
+    c, Session, rec = concurrent_env
+    mid = str(uuid.uuid4())
+    with Session() as s:
+        card = make_card(s, moderator_id=mid)
+        cid = card.id
+    real_bind = svc._bind_lease_to_event
+
+    def bind_after_takeover(db, card, lease_token, event_id):
+        db.execute(
+            update(ModerationCard)
+            .where(ModerationCard.id == cid)
+            .values(
+                decision_lease="peer-" + str(uuid.uuid4()),
+                decision_lease_expires_at=datetime.now(timezone.utc) + timedelta(seconds=30),
+            )
+        )
+        return real_bind(db, card, lease_token, event_id)
+
+    monkeypatch.setattr(svc, "_bind_lease_to_event", bind_after_takeover)
+    response = c.post(f"/api/v1/tickets/{cid}/approve", json={}, headers=moderator_headers(mid))
+    assert response.status_code == 409
+    assert response.json()["code"] == "TICKET_WRONG_STATUS"
+    assert response.json()["details"]["reason"] == "DECISION_IN_PROGRESS"
+    assert response.json()["details"]["current_status"] == "IN_REVIEW"
+    assert rec.calls == []
+    with Session() as s:
+        assert s.get(ModerationCard, cid).status == ModerationCard.Status.IN_REVIEW
+        assert s.scalars(select(OutgoingModerationEvent).where(OutgoingModerationEvent.card_id == cid)).all() == []
+
+
+def test_edited_heals_legacy_flag_without_startup_backfill(concurrent_env) -> None:
+    """J1: migration ran (column = DEFAULT false) but backfill did not; EDITED still must not reset."""
+    from sqlalchemy import text
+
+    import app.services as svc
+    from app.db import ensure_columns
+
+    c, Session, rec = concurrent_env
+    mid = str(uuid.uuid4())
+    with Session() as s:
+        card = make_card(s, moderator_id=mid)
+        pid, cid = card.product_id, card.id
+        hard = _reason(s, "COUNTERFEIT").id
+    rec.error = httpx.ReadTimeout("lost")
+    c.post(
+        f"/api/v1/tickets/{cid}/block",
+        json={"blocking_reason_ids": [hard], "field_reports": []},
+        headers=moderator_headers(mid),
+    )
+    with Session() as s:
+        engine = s.get_bind()
+        s.execute(text("ALTER TABLE outgoing_moderation_events DROP COLUMN hard_block"))
+        s.commit()
+    engine.dispose()
+    ensure_columns(engine)
+    with Session() as s:
+        assert s.execute(text("SELECT hard_block FROM outgoing_moderation_events")).scalar_one() == 0
+        assert svc.handle_product_event(s, _edited_event(pid)) == {"status": "ignored_hard_block_pending"}
+    with Session() as s:
+        assert s.get(ModerationCard, cid).status == ModerationCard.Status.IN_REVIEW
+        assert s.execute(text("SELECT hard_block FROM outgoing_moderation_events")).scalar_one() == 1
