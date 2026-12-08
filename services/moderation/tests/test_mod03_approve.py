@@ -192,7 +192,7 @@ def test_approve_without_configured_b2b_keeps_ticket_in_review(client, db_sessio
 
     response = client.post(path, json={}, headers=moderator_headers(moderator_id))
 
-    assert response.status_code >= 500
+    assert response.status_code == 500
     assert response.json()["code"] == "B2B_EVENT_FAILED"
     status, delivered = _decision_state(db_session, card)
     assert status == ModerationCard.Status.IN_REVIEW
@@ -223,7 +223,8 @@ def test_failed_delivery_keeps_ticket_in_review_and_retry_succeeds(client, db_se
     response = client.post(
         f"/api/v1/products/{card.product_id}/approve", json={}, headers=moderator_headers(moderator_id)
     )
-    assert response.status_code >= 500
+    assert response.status_code == 500
+    assert response.json()["code"] == "B2B_EVENT_FAILED"
     status, delivered = _decision_state(db_session, card)
     assert status == ModerationCard.Status.IN_REVIEW and delivered == []
     assert card.decision_at is None and card.assigned_moderator_id == moderator_id
@@ -255,7 +256,8 @@ def test_failed_block_delivery_keeps_ticket_in_review(client, db_session, b2b_re
         headers=moderator_headers(moderator_id),
     )
 
-    assert response.status_code >= 500
+    assert response.status_code == 500
+    assert response.json()["code"] == "B2B_EVENT_FAILED"
     assert _decision_state(db_session, card) == (ModerationCard.Status.IN_REVIEW, [])
     assert card.decision_at is None
 
@@ -271,7 +273,7 @@ def test_approve_retry_after_lost_response_completes_without_reapply(client, db_
         json={},
         headers=moderator_headers(moderator_id),
     )
-    assert first.status_code >= 500
+    assert first.status_code == 500
     assert first.json()["code"] == "B2B_EVENT_FAILED"
     assert len(b2b_recipient.calls) == 1
     original = {k: v for k, v in b2b_recipient.calls[0]["json"].items() if not str(k).startswith("_")}
@@ -309,7 +311,8 @@ def test_approve_retry_after_real_edit_still_rejected(client, db_session, b2b_re
         json={},
         headers=moderator_headers(moderator_id),
     )
-    assert first.status_code >= 500
+    assert first.status_code == 500
+    assert first.json()["code"] == "B2B_EVENT_FAILED"
     status, delivered = _decision_state(db_session, card)
     assert status == ModerationCard.Status.IN_REVIEW and delivered == []
 
@@ -350,7 +353,8 @@ def test_block_retry_after_lost_response_completes_without_reapply(client, db_se
         json={"blocking_reason_ids": [reason.id], "field_reports": []},
         headers=moderator_headers(moderator_id),
     )
-    assert first.status_code >= 500
+    assert first.status_code == 500
+    assert first.json()["code"] == "B2B_EVENT_FAILED"
     original = {k: v for k, v in b2b_recipient.calls[0]["json"].items() if not str(k).startswith("_")}
     status, delivered = _decision_state(db_session, card)
     assert status == ModerationCard.Status.IN_REVIEW and delivered == []
@@ -385,7 +389,8 @@ def test_retry_with_different_decision_supersedes_undelivered(client, db_session
         json={},
         headers=moderator_headers(moderator_id),
     )
-    assert failed.status_code >= 500
+    assert failed.status_code == 500
+    assert failed.json()["code"] == "B2B_EVENT_FAILED"
     undelivered = db_session.scalars(
         select(OutgoingModerationEvent).where(
             OutgoingModerationEvent.card_id == card.id,
@@ -609,3 +614,167 @@ def test_approve_empty_comment_preserved_and_absent_is_null(client, db_session, 
     assert ok2.status_code == 200, ok2.text
     assert sent["calls"][1]["moderator_comment"] is None
 
+
+
+def test_stale_decision_lease_token_is_taken_over(client, db_session, b2b_recipient) -> None:
+    """Expired lease + stale token UUID: new decision takes over and finalizes."""
+    from datetime import datetime, timedelta, timezone
+
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    card.decision_lease = str(uuid.uuid4())
+    card.decision_lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    db_session.commit()
+
+    ok = client.post(
+        f"/api/v1/products/{card.product_id}/approve",
+        json={},
+        headers=moderator_headers(moderator_id),
+    )
+    assert ok.status_code == 200, ok.text
+    db_session.refresh(card)
+    assert card.status == ModerationCard.Status.MODERATED
+    assert card.decision_lease is None
+    assert card.decision_lease_expires_at is None
+
+
+def test_stale_inflight_resends_same_undelivered_body(client, db_session, b2b_recipient) -> None:
+    """Expired lease with undelivered+inflight row: retry reuses exact body/key (takeover clears inflight)."""
+    from datetime import datetime, timedelta, timezone
+
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    b2b_recipient.error = httpx.ReadTimeout("lost")
+    first = client.post(
+        f"/api/v1/tickets/{card.id}/approve",
+        json={},
+        headers=moderator_headers(moderator_id),
+    )
+    assert first.status_code == 500
+    original = {k: v for k, v in b2b_recipient.calls[0]["json"].items() if not str(k).startswith("_")}
+    db_session.expire_all()
+    db_session.refresh(card)
+    undelivered = db_session.scalars(
+        select(OutgoingModerationEvent).where(
+            OutgoingModerationEvent.card_id == card.id,
+            OutgoingModerationEvent.delivered.is_(False),
+        )
+    ).all()
+    assert len(undelivered) == 1
+    undelivered[0].inflight = True
+    card.decision_lease = undelivered[0].id
+    card.decision_lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+    db_session.commit()
+
+    b2b_recipient.error = None
+    b2b_recipient.status_code = 204
+    retry = client.post(
+        f"/api/v1/tickets/{card.id}/approve",
+        json={},
+        headers=moderator_headers(moderator_id),
+    )
+    assert retry.status_code == 200, retry.text
+    second = {k: v for k, v in b2b_recipient.calls[-1]["json"].items() if not str(k).startswith("_")}
+    assert second == original
+
+
+def test_fresh_decision_lease_returns_409_immediately(client, db_session, b2b_recipient) -> None:
+    """Fresh (unexpired) lease → immediate 409 DECISION_IN_PROGRESS, no sleep/503."""
+    import time
+    from datetime import datetime, timedelta, timezone
+
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    card.decision_lease = str(uuid.uuid4())
+    card.decision_lease_expires_at = datetime.now(timezone.utc) + timedelta(seconds=60)
+    db_session.commit()
+
+    started = time.monotonic()
+    response = client.post(
+        f"/api/v1/tickets/{card.id}/approve",
+        json={},
+        headers=moderator_headers(moderator_id),
+    )
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0, elapsed
+    assert response.status_code == 409
+    body = response.json()
+    assert body["code"] == "TICKET_WRONG_STATUS"
+    assert body["details"]["reason"] == "DECISION_IN_PROGRESS"
+    assert b2b_recipient.calls == []
+
+
+def test_product_edited_during_delivery_returns_409_and_card_pending(
+    client, db_session, b2b_recipient, monkeypatch
+) -> None:
+    """PRODUCT_EDITED mid-HTTP: finalize CAS fails cleanly → 409; card PENDING; no StaleDataError 500."""
+    from sqlalchemy.orm import sessionmaker
+
+    from app.services import handle_product_event
+
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    product_id = card.product_id
+    card_id = card.id
+    real_post = b2b_recipient.post
+    SideSession = sessionmaker(bind=db_session.get_bind(), autoflush=False, autocommit=False)
+
+    def post_then_edit(url, json=None, headers=None, timeout=None, **kwargs):
+        with SideSession() as side:
+            handle_product_event(
+                side,
+                {
+                    "event_type": "PRODUCT_EDITED",
+                    "idempotency_key": str(uuid.uuid4()),
+                    "occurred_at": "2026-01-01T00:00:00Z",
+                    "payload": {
+                        "product_id": product_id,
+                        "json_after": {"title": "edited-mid-flight", "skus": [{"id": str(uuid.uuid4())}]},
+                    },
+                },
+            )
+        return real_post(url, json=json, headers=headers, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr("app.services.httpx.post", post_then_edit)
+
+    response = client.post(
+        f"/api/v1/products/{product_id}/approve",
+        json={},
+        headers=moderator_headers(moderator_id),
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "PRODUCT_WRONG_STATUS"
+    db_session.expire_all()
+    fresh = db_session.get(ModerationCard, card_id)
+    assert fresh is not None
+    assert fresh.status == ModerationCard.Status.PENDING
+    assert fresh.decision_lease is None
+
+
+def test_unhandled_exception_returns_flat_internal_error(db_session, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from app import services
+    from app.db import get_db
+    from app.main import app
+
+    def boom(*_a, **_k):
+        raise RuntimeError("unexpected boom")
+
+    monkeypatch.setattr(services, "approve_card", boom)
+
+    def _override():
+        yield db_session
+
+    app.dependency_overrides[get_db] = _override
+    try:
+        with TestClient(app, raise_server_exceptions=False) as c:
+            response = c.post(
+                f"/api/v1/products/{uuid.uuid4()}/approve",
+                json={},
+                headers=moderator_headers(str(uuid.uuid4())),
+            )
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+    assert response.status_code == 500
+    assert response.json() == {"code": "INTERNAL_ERROR", "message": "Internal server error"}

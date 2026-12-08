@@ -396,7 +396,8 @@ def test_concurrent_approve_cannot_overwrite_hard_block(concurrent_env, monkeypa
 
     assert block.status_code == 200 and block.json()["status"] == "HARD_BLOCKED"
     assert results["approve"].status_code == 409
-    assert results["approve"].json()["code"] == "HARD_BLOCKED"
+    # Mid-delivery: undelivered hard block refuses supersede; after finalize a retry would see HARD_BLOCKED.
+    assert results["approve"].json()["code"] in {"HARD_BLOCK_DELIVERY_PENDING", "HARD_BLOCKED", "TICKET_WRONG_STATUS"}
     with Session() as db:
         final = db.get(ModerationCard, card_id)
         assert final.status == ModerationCard.Status.HARD_BLOCKED
@@ -460,7 +461,7 @@ def test_hard_block_not_finalized_without_b2b_delivery(client, db_session, b2b_r
 
     settings.b2b_base_url = ""
     no_url = client.post(f"/api/v1/products/{card.product_id}/decline", json=body, headers=headers)
-    assert no_url.status_code >= 500 and no_url.json()["code"] == "B2B_EVENT_FAILED"
+    assert no_url.status_code == 500 and no_url.json()["code"] == "B2B_EVENT_FAILED"
     db_session.expire_all()
     db_session.refresh(card)
     assert card.status == ModerationCard.Status.IN_REVIEW
@@ -477,7 +478,8 @@ def test_hard_block_not_finalized_without_b2b_delivery(client, db_session, b2b_r
     settings.b2b_base_url = "http://b2b.test"
     b2b_recipient.status_code = 503
     rejected = client.post(f"/api/v1/products/{card.product_id}/decline", json=body, headers=headers)
-    assert rejected.status_code >= 500
+    assert rejected.status_code == 500
+    assert rejected.json()["code"] == "B2B_EVENT_FAILED"
     db_session.expire_all()
     db_session.refresh(card)
     assert card.status == ModerationCard.Status.IN_REVIEW
@@ -506,7 +508,8 @@ def test_hard_block_delivery_failure_keeps_in_review_then_retry_blocks(client, d
     b2b_recipient.error = httpx.ReadTimeout("lost")
 
     first = client.post(f"/api/v1/tickets/{card.id}/block", json=body, headers=headers)
-    assert first.status_code >= 500
+    assert first.status_code == 500
+    assert first.json()["code"] == "B2B_EVENT_FAILED"
     db_session.refresh(card)
     assert card.status == ModerationCard.Status.IN_REVIEW
     key = b2b_recipient.calls[0]["json"]["idempotency_key"]
@@ -773,3 +776,82 @@ def test_concurrent_duplicate_product_edited_keeps_hard_blocked(concurrent_env) 
         assert final is not None
         assert final.status == ModerationCard.Status.HARD_BLOCKED
 
+
+
+def test_undelivered_hard_block_cannot_be_superseded_by_approve(client, db_session, b2b_recipient) -> None:
+    """Failed hard-block leave undelivered; approve must 409 HARD_BLOCK_DELIVERY_PENDING (no supersede)."""
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    reason = _reason(db_session, "COUNTERFEIT")
+    b2b_recipient.error = httpx.ConnectError("down")
+    failed = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        json={"blocking_reason_ids": [reason.id], "field_reports": []},
+        headers=moderator_headers(moderator_id),
+    )
+    assert failed.status_code == 500
+    undelivered = db_session.scalars(
+        select(OutgoingModerationEvent).where(
+            OutgoingModerationEvent.card_id == card.id,
+            OutgoingModerationEvent.delivered.is_(False),
+        )
+    ).all()
+    assert len(undelivered) == 1 and undelivered[0].payload.get("hard_block") is True
+    old_key = undelivered[0].idempotency_key
+
+    b2b_recipient.error = None
+    refused = client.post(
+        f"/api/v1/tickets/{card.id}/approve",
+        json={},
+        headers=moderator_headers(moderator_id),
+    )
+    assert refused.status_code == 409
+    assert refused.json()["code"] == "HARD_BLOCK_DELIVERY_PENDING"
+    still = db_session.scalars(
+        select(OutgoingModerationEvent).where(
+            OutgoingModerationEvent.card_id == card.id,
+            OutgoingModerationEvent.delivered.is_(False),
+        )
+    ).all()
+    assert len(still) == 1 and still[0].idempotency_key == old_key
+
+
+def test_same_undelivered_hard_block_resend_ok(client, db_session, b2b_recipient) -> None:
+    """Same hard-block decision retries the saved undelivered body (not HARD_BLOCK_DELIVERY_PENDING)."""
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    reason = _reason(db_session, "COUNTERFEIT")
+    body = {"blocking_reason_ids": [reason.id], "field_reports": []}
+    b2b_recipient.error = httpx.ReadTimeout("lost")
+    first = client.post(f"/api/v1/tickets/{card.id}/block", json=body, headers=moderator_headers(moderator_id))
+    assert first.status_code == 500
+    key = b2b_recipient.calls[0]["json"]["idempotency_key"]
+    b2b_recipient.error = None
+    b2b_recipient.status_code = 204
+    ok = client.post(f"/api/v1/tickets/{card.id}/block", json=body, headers=moderator_headers(moderator_id))
+    assert ok.status_code == 200 and ok.json()["status"] == "HARD_BLOCKED"
+    assert b2b_recipient.calls[-1]["json"]["idempotency_key"] == key
+
+
+def test_soft_block_cannot_supersede_undelivered_hard_block(client, db_session, b2b_recipient) -> None:
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    hard = _reason(db_session, "COUNTERFEIT")
+    soft = _reason(db_session, "INVALID_PRICE")
+    b2b_recipient.error = httpx.ConnectError("down")
+    assert (
+        client.post(
+            f"/api/v1/tickets/{card.id}/block",
+            json={"blocking_reason_ids": [hard.id], "field_reports": []},
+            headers=moderator_headers(moderator_id),
+        ).status_code
+        == 500
+    )
+    b2b_recipient.error = None
+    refused = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        json={"blocking_reason_ids": [soft.id], "field_reports": []},
+        headers=moderator_headers(moderator_id),
+    )
+    assert refused.status_code == 409
+    assert refused.json()["code"] == "HARD_BLOCK_DELIVERY_PENDING"

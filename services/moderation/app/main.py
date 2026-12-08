@@ -2,15 +2,15 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from app.db import Base, engine
+from app.db import Base, SessionLocal, engine, ensure_columns
 from app.models import seed_blocking_reasons
-from app.db import SessionLocal
 from app.routes import router
 
 app = FastAPI(title="NeoMarket Moderation API", version="0.1.0")
 app.include_router(router)
 
 Base.metadata.create_all(bind=engine)
+ensure_columns(engine)
 with SessionLocal() as session:
     seed_blocking_reasons(session)
 
@@ -41,3 +41,13 @@ async def http_exception_handler(_: Request, exc: HTTPException):
     if isinstance(detail, dict):
         return JSONResponse(status_code=exc.status_code, content=detail)
     return JSONResponse(status_code=exc.status_code, content={"code": "error", "message": str(detail)})
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(_: Request, exc: Exception):
+    if isinstance(exc, HTTPException):
+        return await http_exception_handler(_, exc)
+    return JSONResponse(
+        status_code=500,
+        content={"code": "INTERNAL_ERROR", "message": "Internal server error"},
+    )
