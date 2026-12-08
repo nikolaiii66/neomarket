@@ -3,6 +3,7 @@ from __future__ import annotations
 import uuid
 
 import httpx
+import pytest
 from sqlalchemy import select
 
 from app.config import settings
@@ -911,23 +912,23 @@ def test_edited_does_not_drop_undelivered_hard_block(client, db_session, b2b_rec
     assert len(still) == 1 and still[0].idempotency_key == old_key
 
 
-def test_edited_during_inflight_hard_block_keeps_it(client, db_session, b2b_recipient, monkeypatch) -> None:
-    """EDITED mid hard-block HTTP: keep undelivered hard event; hard block still finalizes."""
-    from sqlalchemy.orm import sessionmaker
-
+def test_edited_during_inflight_hard_block_keeps_it(concurrent_env, monkeypatch) -> None:
+    """EDITED mid hard-block HTTP on file SQLite: keep undelivered hard event; hard block still finalizes."""
     from app.services import handle_product_event
 
+    client, Session, recipient = concurrent_env
     moderator_id = str(uuid.uuid4())
-    card = make_card(db_session, moderator_id=moderator_id)
-    reason = _reason(db_session, "COUNTERFEIT")
-    product_id = card.product_id
-    card_id = card.id
-    real_post = b2b_recipient.post
-    SideSession = sessionmaker(bind=db_session.get_bind(), autoflush=False, autocommit=False)
+    with Session() as db:
+        card = make_card(db, moderator_id=moderator_id)
+        reason_id = _reason(db, "COUNTERFEIT").id
+        product_id = card.product_id
+        card_id = card.id
+
+    real_post = recipient.post
     edited_status: dict = {}
 
     def post_then_edit(url, json=None, headers=None, timeout=None, **kwargs):
-        with SideSession() as side:
+        with Session() as side:
             result = handle_product_event(
                 side,
                 {
@@ -946,14 +947,14 @@ def test_edited_during_inflight_hard_block_keeps_it(client, db_session, b2b_reci
     monkeypatch.setattr("app.services.httpx.post", post_then_edit)
     ok = client.post(
         f"/api/v1/tickets/{card_id}/block",
-        json={"blocking_reason_ids": [reason.id], "field_reports": []},
+        json={"blocking_reason_ids": [reason_id], "field_reports": []},
         headers=moderator_headers(moderator_id),
     )
     assert edited_status.get("result", {}).get("status") == "ignored_hard_block_pending"
     assert ok.status_code == 200, ok.text
     assert ok.json()["status"] == "HARD_BLOCKED"
-    db_session.expire_all()
-    assert db_session.get(ModerationCard, card_id).status == ModerationCard.Status.HARD_BLOCKED
+    with Session() as db:
+        assert db.get(ModerationCard, card_id).status == ModerationCard.Status.HARD_BLOCKED
 
 
 def test_edited_still_resets_after_undelivered_soft_decision(client, db_session, b2b_recipient) -> None:
@@ -995,3 +996,177 @@ def test_edited_still_resets_after_undelivered_soft_decision(client, db_session,
         )
     ).all()
     assert leftover == []
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["approve", "soft", "hard"],
+)
+def test_edited_between_lease_and_insert_aborts_without_b2b_call(
+    client, db_session, b2b_recipient, monkeypatch, kind
+) -> None:
+    """EDITED after lease acquire, before outbound insert: bind CAS fails → 409, zero B2B HTTP."""
+    from app import services
+    from app.services import handle_product_event
+
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    product_id = card.product_id
+    soft = _reason(db_session, "INVALID_PRICE")
+    hard = _reason(db_session, "COUNTERFEIT")
+    real_persist = services._persist_outbound_event
+    edited_once = {"done": False}
+
+    def persist_after_edited(db, card_obj, **kwargs):
+        # I1: race window is between lease and insert — EDITED must run before hard row exists.
+        if not edited_once["done"]:
+            edited_once["done"] = True
+            handle_product_event(
+                db,
+                {
+                    "event_type": "PRODUCT_EDITED",
+                    "idempotency_key": str(uuid.uuid4()),
+                    "occurred_at": "2026-01-01T00:00:00Z",
+                    "payload": {
+                        "product_id": product_id,
+                        "json_after": {"title": "between-lease-insert", "skus": [{"id": str(uuid.uuid4())}]},
+                    },
+                },
+            )
+            db.expire_all()
+        return real_persist(db, card_obj, **kwargs)
+
+    monkeypatch.setattr(services, "_persist_outbound_event", persist_after_edited)
+    headers = moderator_headers(moderator_id)
+    if kind == "approve":
+        response = client.post(f"/api/v1/tickets/{card.id}/approve", json={}, headers=headers)
+    elif kind == "soft":
+        response = client.post(
+            f"/api/v1/tickets/{card.id}/block",
+            json={"blocking_reason_ids": [soft.id], "field_reports": []},
+            headers=headers,
+        )
+    else:
+        response = client.post(
+            f"/api/v1/tickets/{card.id}/block",
+            json={"blocking_reason_ids": [hard.id], "field_reports": []},
+            headers=headers,
+        )
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "TICKET_WRONG_STATUS"
+    assert b2b_recipient.calls == []
+    db_session.expire_all()
+    db_session.refresh(card)
+    assert card.status == ModerationCard.Status.PENDING
+
+
+def test_edited_racing_hard_block_commit_keeps_event(concurrent_env) -> None:
+    """Hard undelivered committed before EDITED UPDATE: atomic NOT EXISTS → ignored_hard_block_pending."""
+    import threading
+
+    client, Session, _recipient = concurrent_env
+    with Session() as db:
+        card = make_card(db, moderator_id=str(uuid.uuid4()))
+        card_id = card.id
+        product_id = card.product_id
+        reason = _reason(db, "COUNTERFEIT")
+        event = OutgoingModerationEvent(
+            card_id=card_id,
+            event_type="BLOCKED",
+            delivered=False,
+            inflight=False,
+            hard_block=True,
+            idempotency_key=str(uuid.uuid4()),
+        )
+        event.payload = {
+            "product_id": product_id,
+            "event_type": "BLOCKED",
+            "moderator_id": card.assigned_moderator_id,
+            "blocking_reason_id": reason.id,
+            "hard_block": True,
+            "field_reports": [],
+        }
+        db.add(event)
+        db.commit()
+        event_id = event.id
+
+    barrier = threading.Barrier(2)
+    results: dict = {}
+
+    def do_edited():
+        barrier.wait(timeout=10)
+        results["edited"] = client.post(
+            "/api/v1/events/product",
+            headers=service_headers(),
+            json={
+                "event_type": "PRODUCT_EDITED",
+                "idempotency_key": str(uuid.uuid4()),
+                "occurred_at": "2026-01-01T00:00:00Z",
+                "payload": {
+                    "product_id": product_id,
+                    "json_after": {"title": "race", "skus": [{"id": str(uuid.uuid4())}]},
+                },
+            },
+        )
+
+    t = threading.Thread(target=do_edited)
+    t.start()
+    barrier.wait(timeout=10)
+    t.join(timeout=20)
+
+    assert results["edited"].status_code == 202
+    assert results["edited"].json()["status"] == "ignored_hard_block_pending"
+    with Session() as db:
+        card = db.get(ModerationCard, card_id)
+        assert card.status == ModerationCard.Status.IN_REVIEW
+        kept = db.get(OutgoingModerationEvent, event_id)
+        assert kept is not None and kept.delivered is False and kept.hard_block is True
+
+
+def test_orphan_hard_event_from_previous_moderator_can_be_resent(client, db_session, b2b_recipient) -> None:
+    """Undelivered hard from moderator A; assignee B can resend same hard; soft/approve still 409."""
+    old_mod = str(uuid.uuid4())
+    new_mod = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=old_mod)
+    reason = _reason(db_session, "COUNTERFEIT")
+    soft = _reason(db_session, "INVALID_PRICE")
+    b2b_recipient.error = httpx.ConnectError("down")
+    failed = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        json={"blocking_reason_ids": [reason.id], "field_reports": []},
+        headers=moderator_headers(old_mod),
+    )
+    assert failed.status_code == 500
+    key = b2b_recipient.calls[0]["json"]["idempotency_key"]
+
+    db_session.expire_all()
+    db_session.refresh(card)
+    card.assigned_moderator_id = new_mod
+    db_session.commit()
+
+    refuse_approve = client.post(
+        f"/api/v1/tickets/{card.id}/approve",
+        json={},
+        headers=moderator_headers(new_mod),
+    )
+    assert refuse_approve.status_code == 409
+    assert refuse_approve.json()["code"] == "HARD_BLOCK_DELIVERY_PENDING"
+
+    refuse_soft = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        json={"blocking_reason_ids": [soft.id], "field_reports": []},
+        headers=moderator_headers(new_mod),
+    )
+    assert refuse_soft.status_code == 409
+    assert refuse_soft.json()["code"] == "HARD_BLOCK_DELIVERY_PENDING"
+
+    b2b_recipient.error = None
+    b2b_recipient.status_code = 204
+    ok = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        json={"blocking_reason_ids": [reason.id], "field_reports": []},
+        headers=moderator_headers(new_mod),
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["status"] == "HARD_BLOCKED"
+    assert b2b_recipient.calls[-1]["json"]["idempotency_key"] == key

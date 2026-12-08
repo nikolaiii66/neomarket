@@ -130,6 +130,8 @@ class OutgoingModerationEvent(Base):
     delivered: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # True while HTTP to B2B is in progress — concurrent different decisions wait (card stays IN_REVIEW).
     inflight: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # Denormalized from payload for atomic EDITED vs hard-pending CAS (I2).
+    hard_block: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
