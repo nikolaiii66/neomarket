@@ -6,7 +6,7 @@ from uuid import UUID
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import or_, select, update
+from sqlalchemy import exists, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -223,7 +223,7 @@ def _find_undelivered_event(db: Session, card: ModerationCard) -> OutgoingModera
 
 
 def _supersede_undelivered(db: Session, card: ModerationCard) -> None:
-    """Drop all undelivered outbound rows for this card (decision changed or PRODUCT_EDITED)."""
+    """Drop undelivered outbound rows (decision change / PRODUCT_EDITED). Never deletes hard_block=true."""
     rows = list(
         db.scalars(
             select(OutgoingModerationEvent).where(
@@ -233,16 +233,20 @@ def _supersede_undelivered(db: Session, card: ModerationCard) -> None:
         ).all()
     )
     for row in rows:
+        if _is_hard_block_event(row):
+            continue
         db.delete(row)
     db.flush()
 
 
-def _decision_fingerprint(event_type: str, payload: dict) -> dict:
+def _decision_fingerprint(event_type: str, payload: dict, *, ignore_moderator: bool = False) -> dict:
     """Comparable decision identity (excludes idempotency_key / occurred_at / expected_updated_at)."""
     keys = ("event_type", "moderator_id", "moderator_comment", "blocking_reason_id", "hard_block", "field_reports")
     fp = {"event_type": event_type}
     for key in keys:
         if key == "event_type":
+            continue
+        if ignore_moderator and key == "moderator_id":
             continue
         if key in payload:
             fp[key] = payload[key]
@@ -250,8 +254,14 @@ def _decision_fingerprint(event_type: str, payload: dict) -> dict:
 
 
 def _same_decision(event: OutgoingModerationEvent, event_type: str, payload: dict) -> bool:
+    """Hard-block identity ignores moderator_id (orphan hard can be resent by a new assignee)."""
     saved = event.payload or {}
-    return _decision_fingerprint(event.event_type, saved) == _decision_fingerprint(event_type, payload)
+    ignore_mod = _is_hard_block_event(event) or (
+        event_type == "BLOCKED" and bool(payload.get("hard_block"))
+    )
+    return _decision_fingerprint(event.event_type, saved, ignore_moderator=ignore_mod) == _decision_fingerprint(
+        event_type, payload, ignore_moderator=ignore_mod
+    )
 
 
 def _product_edited_http_error(exc: httpx.HTTPStatusError) -> HTTPException | None:
@@ -323,6 +333,8 @@ def _clear_inflight(db: Session, card: ModerationCard, event: OutgoingModeration
 
 
 def _is_hard_block_event(event: OutgoingModerationEvent) -> bool:
+    if bool(getattr(event, "hard_block", False)):
+        return True
     if event.event_type != "BLOCKED":
         return False
     return bool((event.payload or {}).get("hard_block"))
@@ -515,9 +527,10 @@ def _deliver_and_finalize(
     )
 
 
-def _bind_lease_to_event(db: Session, card: ModerationCard, lease_token: str, event_id: str) -> None:
+def _bind_lease_to_event(db: Session, card: ModerationCard, lease_token: str, event_id: str) -> bool:
+    """Rebind lease token → event id. Returns False if lease was cleared (e.g. EDITED) mid-flight."""
     now = _now()
-    db.execute(
+    bound = db.execute(
         update(ModerationCard)
         .where(ModerationCard.id == card.id, ModerationCard.decision_lease == lease_token)
         .values(
@@ -527,6 +540,7 @@ def _bind_lease_to_event(db: Session, card: ModerationCard, lease_token: str, ev
         )
         .execution_options(synchronize_session=False)
     )
+    return bound.rowcount == 1
 
 
 def _persist_outbound_event(
@@ -540,12 +554,14 @@ def _persist_outbound_event(
     """Create outbound row while caller holds decision_lease. Card stays IN_REVIEW."""
     from uuid import uuid4 as _uuid4
 
+    hard = bool(payload.get("hard_block")) if event_type == "BLOCKED" else False
     event = OutgoingModerationEvent(
         card_id=card.id,
         event_type=event_type,
         payload={},
         delivered=False,
         inflight=True,
+        hard_block=hard,
         idempotency_key=str(_uuid4()),
     )
     db.add(event)
@@ -631,7 +647,22 @@ def _execute_decision(
             if existing is not None and _same_decision(existing, event_type, payload):
                 event = existing
                 _set_event_inflight(db, event.id, inflight=True)
-                _bind_lease_to_event(db, card, lease_token, event.id)
+                if not _bind_lease_to_event(db, card, lease_token, event.id):
+                    db.rollback()
+                    db.expire_all()
+                    fresh = db.get(ModerationCard, card.id)
+                    if fresh is None:
+                        raise _http_error(
+                            404, _decision_codes(via_ticket=via_ticket)["not_found"], "Product not found"
+                        )
+                    _assert_decision_preconditions(
+                        fresh, moderator_id, approve=approve, via_ticket=via_ticket
+                    )
+                    raise _http_error(
+                        409,
+                        _decision_codes(via_ticket=via_ticket)["wrong_status"],
+                        "Product is not in review status",
+                    )
                 db.commit()
                 db.refresh(event)
                 db.refresh(card)
@@ -641,7 +672,23 @@ def _execute_decision(
                 event = _persist_outbound_event(
                     db, card, event_type=event_type, payload=payload, target_status=target_status
                 )
-                _bind_lease_to_event(db, card, lease_token, event.id)
+                if not _bind_lease_to_event(db, card, lease_token, event.id):
+                    # I1: EDITED cleared lease between acquire and bind — abort, no B2B HTTP.
+                    db.rollback()
+                    db.expire_all()
+                    fresh = db.get(ModerationCard, card.id)
+                    if fresh is None:
+                        raise _http_error(
+                            404, _decision_codes(via_ticket=via_ticket)["not_found"], "Product not found"
+                        )
+                    _assert_decision_preconditions(
+                        fresh, moderator_id, approve=approve, via_ticket=via_ticket
+                    )
+                    raise _http_error(
+                        409,
+                        _decision_codes(via_ticket=via_ticket)["wrong_status"],
+                        "Product is not in review status",
+                    )
                 db.commit()
                 db.refresh(event)
                 db.refresh(card)
@@ -941,19 +988,20 @@ def handle_product_event(db: Session, payload: dict) -> dict:
         return {"status": "accepted"}
 
     if event_type == "EDITED" and card is not None:
-        # H1: undelivered hard block must survive EDITED (keep IN_REVIEW / lease / json_after / event).
-        pending = _find_undelivered_event(db, card)
-        if pending is not None and _is_hard_block_event(pending):
-            db.commit()  # IncomingProductEvent only
-            return {"status": "ignored_hard_block_pending"}
-
-        # Soft undelivered (or none): reset to PENDING and supersede outbound decision.
-        # Conditional write: a hard block committed in the meantime is never reset by a late EDITED.
+        # I2: atomic reset — refuse if undelivered hard_block row exists (same txn as UPDATE).
+        hard_pending = exists(
+            select(OutgoingModerationEvent.id).where(
+                OutgoingModerationEvent.card_id == card.id,
+                OutgoingModerationEvent.delivered.is_(False),
+                OutgoingModerationEvent.hard_block.is_(True),
+            )
+        )
         reset = db.execute(
             update(ModerationCard)
             .where(
                 ModerationCard.id == card.id,
                 ModerationCard.status != ModerationCard.Status.HARD_BLOCKED,
+                ~hard_pending,
             )
             .values(
                 status=ModerationCard.Status.PENDING,
@@ -971,9 +1019,12 @@ def handle_product_event(db: Session, payload: dict) -> dict:
         )
         if reset.rowcount != 1:
             db.commit()
+            pending = _find_undelivered_event(db, card)
+            if pending is not None and _is_hard_block_event(pending):
+                return {"status": "ignored_hard_block_pending"}
             return {"status": "ignored_hard_blocked"}
         db.refresh(card)
-        _supersede_undelivered(db, card)
+        _supersede_undelivered(db, card)  # never deletes hard_block=true
         card.json_before = card.json_after
         card.json_after = event_payload.get("json_after") or event_payload.get("product") or card.json_after
         card.kind = ModerationCard.Kind.EDIT
