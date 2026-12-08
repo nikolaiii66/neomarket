@@ -778,3 +778,110 @@ def test_unhandled_exception_returns_flat_internal_error(db_session, monkeypatch
         app.dependency_overrides.pop(get_db, None)
     assert response.status_code == 500
     assert response.json() == {"code": "INTERNAL_ERROR", "message": "Internal server error"}
+
+
+@pytest.mark.parametrize("route", ["product", "ticket"])
+def test_product_deleted_during_delivery_returns_404(
+    client, db_session, b2b_recipient, monkeypatch, route
+) -> None:
+    """DELETED mid-HTTP: finalize finds no card → 404 TICKET/PRODUCT_NOT_FOUND."""
+    from sqlalchemy.orm import sessionmaker
+
+    from app.services import handle_product_event
+
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    product_id = card.product_id
+    card_id = card.id
+    real_post = b2b_recipient.post
+    SideSession = sessionmaker(bind=db_session.get_bind(), autoflush=False, autocommit=False)
+
+    def post_then_delete(url, json=None, headers=None, timeout=None, **kwargs):
+        with SideSession() as side:
+            handle_product_event(
+                side,
+                {
+                    "event_type": "DELETED",
+                    "idempotency_key": str(uuid.uuid4()),
+                    "occurred_at": "2026-01-01T00:00:00Z",
+                    "payload": {"product_id": product_id},
+                },
+            )
+        return real_post(url, json=json, headers=headers, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr("app.services.httpx.post", post_then_delete)
+    path = (
+        f"/api/v1/products/{product_id}/approve"
+        if route == "product"
+        else f"/api/v1/tickets/{card_id}/approve"
+    )
+    response = client.post(path, json={}, headers=moderator_headers(moderator_id))
+    assert response.status_code == 404, response.text
+    expected = "PRODUCT_NOT_FOUND" if route == "product" else "TICKET_NOT_FOUND"
+    assert response.json()["code"] == expected
+    db_session.expire_all()
+    assert db_session.get(ModerationCard, card_id) is None
+
+
+def test_original_request_after_takeover_returns_200_same_result(concurrent_env, monkeypatch) -> None:
+    """Lease expires mid-HTTP; retry finalizes; original 2xx then CAS-miss → still 200 same result."""
+    import threading
+    from datetime import datetime, timedelta, timezone
+
+    client, Session, recipient = concurrent_env
+    moderator_id = str(uuid.uuid4())
+    with Session() as db:
+        card = make_card(db, moderator_id=moderator_id)
+        product_id = card.product_id
+        card_id = card.id
+
+    entered = threading.Barrier(2)
+    release_original = threading.Event()
+    real_post = recipient.post
+    stall_once = {"armed": True}
+
+    def stall_then_ok(url, json=None, headers=None, timeout=None, **kwargs):
+        if stall_once["armed"]:
+            stall_once["armed"] = False
+            entered.wait(timeout=10)
+            assert release_original.wait(timeout=20)
+        return real_post(url, json=json, headers=headers, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr("app.services.httpx.post", stall_then_ok)
+    outcomes: dict = {}
+
+    def original():
+        outcomes["orig"] = client.post(
+            f"/api/v1/products/{product_id}/approve",
+            json={},
+            headers=moderator_headers(moderator_id),
+        )
+
+    t = threading.Thread(target=original)
+    t.start()
+    entered.wait(timeout=10)
+
+    # Expire lease so retry can take over while original is mid-HTTP.
+    with Session() as side:
+        row = side.get(ModerationCard, card_id)
+        assert row is not None and row.decision_lease is not None
+        row.decision_lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        side.commit()
+
+    monkeypatch.setattr("app.services.httpx.post", real_post)
+    retry = client.post(
+        f"/api/v1/products/{product_id}/approve",
+        json={},
+        headers=moderator_headers(moderator_id),
+    )
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["status"] == "MODERATED"
+    release_original.set()
+    t.join(timeout=30)
+
+    orig = outcomes["orig"]
+    assert orig.status_code == 200, orig.text
+    assert orig.json()["status"] == "MODERATED"
+    with Session() as db:
+        final = db.get(ModerationCard, card_id)
+        assert final is not None and final.status == ModerationCard.Status.MODERATED
