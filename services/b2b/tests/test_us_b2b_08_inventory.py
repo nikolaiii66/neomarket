@@ -297,7 +297,7 @@ def test_unreserve_conflict_lists_problem_skus(
     body = response.json()
     assert body["code"] == "unreserve_conflict"
     assert body["details"]["skus"] == [
-        {"sku_id": sku["id"], "reason": "RESERVATION_NOT_FOUND", "requested": 3, "available": 2}
+        {"sku_id": sku["id"], "reason": "RESERVATION_MISMATCH", "requested": 3, "available": 2}
     ]
     assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 2, 3)
 
@@ -561,4 +561,44 @@ def test_reserve_after_unreserve_same_key_returns_reserve_released(
     )
     assert again.status_code == 409
     assert again.json()["code"] == "RESERVE_RELEASED"
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 0, 5)
+
+
+def test_partial_unreserve_replay_does_not_release_twice(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """Partial unreserve ack (same seq) replays 200 without freeing the remaining hold twice."""
+    sku = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    order_id = str(uuid4())
+    assert _reserve(client, b2c_headers, [(sku["id"], 3)], order_id=order_id).status_code == 200
+
+    partial = {"order_id": order_id, "items": [{"sku_id": sku["id"], "quantity": 1}]}
+    first = client.post(UNRESERVE, headers=b2c_headers, json=partial)
+    assert first.status_code == 200
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 2, 3)
+
+    replay = client.post(UNRESERVE, headers=b2c_headers, json=partial)
+    assert replay.status_code == 200
+    assert replay.json() == first.json()
+    # Remaining hold of 2 must still be there (no double release).
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 2, 3)
+
+    # Different payload on same seq applies against live remainder.
+    rest = client.post(
+        UNRESERVE,
+        headers=b2c_headers,
+        json={"order_id": order_id, "items": [{"sku_id": sku["id"], "quantity": 2}]},
+    )
+    assert rest.status_code == 200
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 0, 5)
+
+    # Partial then new reserve then unreserve (seq bump clears prior ack).
+    assert _reserve(client, b2c_headers, [(sku["id"], 2)], order_id=order_id).status_code == 200
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 2, 3)
+    again = client.post(
+        UNRESERVE,
+        headers=b2c_headers,
+        json={"order_id": order_id, "items": [{"sku_id": sku["id"], "quantity": 2}]},
+    )
+    assert again.status_code == 200
     assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 0, 5)

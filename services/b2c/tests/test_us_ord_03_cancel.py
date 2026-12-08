@@ -395,6 +395,64 @@ def test_pending_cancel_batch_continues_after_one_failure(
     assert client.get(f"/api/v1/orders/{first}", headers=auth_headers).json()["status"] == "CANCEL_PENDING"
 
 
+def test_cancel_stays_pending_when_b2b_still_holds_part(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, b2b_catalog
+):
+    """If B2B still holds part of the reservation (MISMATCH), cancel stays CANCEL_PENDING."""
+    from fastapi import HTTPException
+
+    sku = seeded_catalog["skus"][0]
+    order_id = _checkout(client, auth_headers, buyer_id, address, payment_method, sku, db_session, quantity=2)
+
+    def partial_hold(*, order_id, items):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "unreserve_conflict",
+                "message": "partial",
+                "details": {
+                    "skus": [
+                        {
+                            "sku_id": items[0]["sku_id"],
+                            "reason": "RESERVATION_MISMATCH",
+                            "requested": items[0]["quantity"],
+                            "available": 1,
+                        }
+                    ]
+                },
+            },
+        )
+
+    b2b_catalog.unreserve = partial_hold  # type: ignore[method-assign]
+    body = client.post(f"/api/v1/orders/{order_id}/cancel", headers=auth_headers).json()
+    assert body["status"] == "CANCEL_PENDING"
+    assert client.get(f"/api/v1/orders/{order_id}", headers=auth_headers).json()["status"] == "CANCEL_PENDING"
+
+
+def test_concurrent_cancel_one_wins_other_409(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, b2b_catalog
+):
+    """Atomic CANCEL_PENDING claim: second cancel sees non-cancellable → 409; one history entry."""
+    import json
+
+    sku = seeded_catalog["skus"][0]
+    order_id = _checkout(client, auth_headers, buyer_id, address, payment_method, sku, db_session, quantity=1)
+
+    first = client.post(f"/api/v1/orders/{order_id}/cancel", headers=auth_headers)
+    assert first.status_code == 200
+    assert first.json()["status"] in {"CANCELLED", "CANCEL_PENDING"}
+
+    second = client.post(f"/api/v1/orders/{order_id}/cancel", headers=auth_headers)
+    assert second.status_code == 409
+    assert second.json()["code"] == "CANCEL_NOT_ALLOWED"
+
+    db_session.expire_all()
+    order = db_session.get(Order, order_id)
+    history = json.loads(order.status_history_json or "[]")
+    pending_entries = [h for h in history if h.get("status") == "CANCEL_PENDING"]
+    assert len(pending_entries) == 1
+
+
 def test_cancel_retry_completes_after_long_outage(
     client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, b2b_catalog
 ):
