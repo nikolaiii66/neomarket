@@ -1,6 +1,7 @@
 name: b2c-tests
 
 on:
+  workflow_dispatch:
   push:
     paths:
       - "services/b2c/**"
