@@ -63,3 +63,13 @@ async def http_exception_handler(_: Request, exc: HTTPException):
         status_code=exc.status_code,
         content={"code": "error", "message": str(detail)},
     )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(_: Request, exc: Exception):
+    if isinstance(exc, HTTPException):
+        return await http_exception_handler(_, exc)
+    return JSONResponse(
+        status_code=500,
+        content={"code": "INTERNAL_ERROR", "message": "Internal server error"},
+    )

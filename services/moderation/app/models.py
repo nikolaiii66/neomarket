@@ -75,6 +75,8 @@ class ModerationCard(Base):
     decision_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Outbound delivery lease (event id) — held while HTTP is in flight; status stays IN_REVIEW.
     decision_lease: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # Wall-clock expiry for decision_lease (now + b2b_timeout + 5s). Expired leases are takeable.
+    decision_lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     decision_comment: Mapped[str] = mapped_column(Text, default="", nullable=False)
     json_before_text: Mapped[str | None] = mapped_column("json_before", Text, nullable=True)
     json_after_text: Mapped[str] = mapped_column("json_after", Text, default="{}", nullable=False)
