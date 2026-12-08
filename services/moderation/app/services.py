@@ -370,6 +370,23 @@ def _acquire_decision_lease(db: Session, card: ModerationCard, event_id: str) ->
     return True
 
 
+def _sync_card_from(db: Session, card: ModerationCard, fresh: ModerationCard) -> None:
+    """Copy finalized state onto the caller's card instance for serializers."""
+    db.expire(card)
+    try:
+        db.refresh(card)
+    except Exception:
+        # Card row may be gone (DELETED) — leave caller to handle via fresh.
+        card.status = fresh.status
+        card.decision_at = fresh.decision_at
+        card.decision_comment = fresh.decision_comment
+        card.blocking_reason_id = fresh.blocking_reason_id
+        card.assigned_moderator_id = fresh.assigned_moderator_id
+        card.decision_lease = fresh.decision_lease
+        card.decision_lease_expires_at = fresh.decision_lease_expires_at
+        card.field_reports = fresh.field_reports
+
+
 def _finalize_card_after_delivery(
     db: Session,
     card: ModerationCard,
@@ -384,13 +401,15 @@ def _finalize_card_after_delivery(
     via_ticket: bool,
 ) -> None:
     """Txn2 after B2B 2xx: CAS IN_REVIEW → final status + mark delivered. Card was never finalized early."""
+    card_id = card.id
+    event_id = event.id
     claimed = db.execute(
         update(ModerationCard)
         .where(
-            ModerationCard.id == card.id,
+            ModerationCard.id == card_id,
             ModerationCard.status == ModerationCard.Status.IN_REVIEW,
             ModerationCard.assigned_moderator_id == moderator_id,
-            ModerationCard.decision_lease == event.id,
+            ModerationCard.decision_lease == event_id,
         )
         .values(
             status=target_status,
@@ -404,16 +423,27 @@ def _finalize_card_after_delivery(
         .execution_options(synchronize_session=False)
     )
     if claimed.rowcount != 1:
-        # PRODUCT_EDITED (or peer) may have reset/deleted rows mid-HTTP — Core UPDATE, 0 rows OK.
-        _set_event_inflight(db, event.id, inflight=False)
-        _release_decision_lease(db, card, event.id)
+        # Peer takeover / EDITED / DELETED mid-HTTP — Core UPDATE, 0 rows OK.
+        _set_event_inflight(db, event_id, inflight=False)
+        _release_decision_lease(db, card, event_id)
         db.commit()
         db.expire_all()
-        fresh = db.get(ModerationCard, card.id)
+        fresh = db.get(ModerationCard, card_id)
         if fresh is None:
+            # DELETED during delivery.
             raise _http_error(
                 404, _decision_codes(via_ticket=via_ticket)["not_found"], "Product not found"
             )
+        delivered_evt = db.get(OutgoingModerationEvent, event_id)
+        # H3: takeover already finalized the same decision → treat as success (200).
+        if (
+            delivered_evt is not None
+            and delivered_evt.delivered
+            and fresh.status == target_status
+            and fresh.assigned_moderator_id == moderator_id
+        ):
+            _sync_card_from(db, card, fresh)
+            return
         # Defense: already HARD_BLOCKED → 409/403 HARD_BLOCKED; else flat wrong-status / not-assigned.
         _assert_decision_preconditions(fresh, moderator_id, approve=approve, via_ticket=via_ticket)
         raise _http_error(
@@ -426,12 +456,12 @@ def _finalize_card_after_delivery(
     # Mark delivered via Core + ORM-safe refresh (event row may be contested).
     marked = db.execute(
         update(OutgoingModerationEvent)
-        .where(OutgoingModerationEvent.id == event.id)
+        .where(OutgoingModerationEvent.id == event_id)
         .values(delivered=True, delivered_at=_now(), inflight=False)
         .execution_options(synchronize_session=False)
     )
     if marked.rowcount != 1:
-        # Event gone (EDITED supersede) after card CAS won — roll card? Should not happen if lease held.
+        # Event gone after card CAS won — unusual; keep card finalization.
         db.commit()
         db.refresh(card)
         return
@@ -911,8 +941,14 @@ def handle_product_event(db: Session, payload: dict) -> dict:
         return {"status": "accepted"}
 
     if event_type == "EDITED" and card is not None:
+        # H1: undelivered hard block must survive EDITED (keep IN_REVIEW / lease / json_after / event).
+        pending = _find_undelivered_event(db, card)
+        if pending is not None and _is_hard_block_event(pending):
+            db.commit()  # IncomingProductEvent only
+            return {"status": "ignored_hard_block_pending"}
+
+        # Soft undelivered (or none): reset to PENDING and supersede outbound decision.
         # Conditional write: a hard block committed in the meantime is never reset by a late EDITED.
-        # IN_REVIEW + undelivered: reset to PENDING and supersede the outbound decision.
         reset = db.execute(
             update(ModerationCard)
             .where(

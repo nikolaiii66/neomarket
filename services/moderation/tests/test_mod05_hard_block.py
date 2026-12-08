@@ -855,3 +855,143 @@ def test_soft_block_cannot_supersede_undelivered_hard_block(client, db_session, 
     )
     assert refused.status_code == 409
     assert refused.json()["code"] == "HARD_BLOCK_DELIVERY_PENDING"
+
+
+def test_edited_does_not_drop_undelivered_hard_block(client, db_session, b2b_recipient) -> None:
+    """EDITED while undelivered hard block exists: keep IN_REVIEW + event; 202 ignored_hard_block_pending."""
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    reason = _reason(db_session, "COUNTERFEIT")
+    b2b_recipient.error = httpx.ConnectError("down")
+    failed = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        json={"blocking_reason_ids": [reason.id], "field_reports": []},
+        headers=moderator_headers(moderator_id),
+    )
+    assert failed.status_code == 500
+    db_session.expire_all()
+    db_session.refresh(card)
+    before_json = card.json_after
+    before_lease = card.decision_lease
+    undelivered = db_session.scalars(
+        select(OutgoingModerationEvent).where(
+            OutgoingModerationEvent.card_id == card.id,
+            OutgoingModerationEvent.delivered.is_(False),
+        )
+    ).all()
+    assert len(undelivered) == 1
+    old_key = undelivered[0].idempotency_key
+
+    edited = client.post(
+        "/api/v1/events/product",
+        headers=service_headers(),
+        json={
+            "event_type": "PRODUCT_EDITED",
+            "idempotency_key": str(uuid.uuid4()),
+            "occurred_at": "2026-01-01T00:00:00Z",
+            "payload": {
+                "product_id": card.product_id,
+                "json_after": {"title": "should-not-apply", "skus": [{"id": str(uuid.uuid4())}]},
+            },
+        },
+    )
+    assert edited.status_code == 202
+    assert edited.json()["status"] == "ignored_hard_block_pending"
+    db_session.expire_all()
+    db_session.refresh(card)
+    assert card.status == ModerationCard.Status.IN_REVIEW
+    assert card.assigned_moderator_id == moderator_id
+    assert card.json_after == before_json
+    still = db_session.scalars(
+        select(OutgoingModerationEvent).where(
+            OutgoingModerationEvent.card_id == card.id,
+            OutgoingModerationEvent.delivered.is_(False),
+        )
+    ).all()
+    assert len(still) == 1 and still[0].idempotency_key == old_key
+
+
+def test_edited_during_inflight_hard_block_keeps_it(client, db_session, b2b_recipient, monkeypatch) -> None:
+    """EDITED mid hard-block HTTP: keep undelivered hard event; hard block still finalizes."""
+    from sqlalchemy.orm import sessionmaker
+
+    from app.services import handle_product_event
+
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    reason = _reason(db_session, "COUNTERFEIT")
+    product_id = card.product_id
+    card_id = card.id
+    real_post = b2b_recipient.post
+    SideSession = sessionmaker(bind=db_session.get_bind(), autoflush=False, autocommit=False)
+    edited_status: dict = {}
+
+    def post_then_edit(url, json=None, headers=None, timeout=None, **kwargs):
+        with SideSession() as side:
+            result = handle_product_event(
+                side,
+                {
+                    "event_type": "PRODUCT_EDITED",
+                    "idempotency_key": str(uuid.uuid4()),
+                    "occurred_at": "2026-01-01T00:00:00Z",
+                    "payload": {
+                        "product_id": product_id,
+                        "json_after": {"title": "mid-flight", "skus": [{"id": str(uuid.uuid4())}]},
+                    },
+                },
+            )
+            edited_status["result"] = result
+        return real_post(url, json=json, headers=headers, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr("app.services.httpx.post", post_then_edit)
+    ok = client.post(
+        f"/api/v1/tickets/{card_id}/block",
+        json={"blocking_reason_ids": [reason.id], "field_reports": []},
+        headers=moderator_headers(moderator_id),
+    )
+    assert edited_status.get("result", {}).get("status") == "ignored_hard_block_pending"
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["status"] == "HARD_BLOCKED"
+    db_session.expire_all()
+    assert db_session.get(ModerationCard, card_id).status == ModerationCard.Status.HARD_BLOCKED
+
+
+def test_edited_still_resets_after_undelivered_soft_decision(client, db_session, b2b_recipient) -> None:
+    """Soft undelivered + EDITED still → PENDING and supersedes outbound (H1 soft path unchanged)."""
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    b2b_recipient.error = httpx.ConnectError("down")
+    assert (
+        client.post(
+            f"/api/v1/tickets/{card.id}/approve",
+            json={},
+            headers=moderator_headers(moderator_id),
+        ).status_code
+        == 500
+    )
+    edited = client.post(
+        "/api/v1/events/product",
+        headers=service_headers(),
+        json={
+            "event_type": "PRODUCT_EDITED",
+            "idempotency_key": str(uuid.uuid4()),
+            "occurred_at": "2026-01-01T00:00:00Z",
+            "payload": {
+                "product_id": card.product_id,
+                "json_after": {"title": "soft-reset", "skus": [{"id": str(uuid.uuid4())}]},
+            },
+        },
+    )
+    assert edited.status_code == 202
+    assert edited.json()["status"] == "accepted"
+    db_session.expire_all()
+    db_session.refresh(card)
+    assert card.status == ModerationCard.Status.PENDING
+    assert card.assigned_moderator_id is None
+    leftover = db_session.scalars(
+        select(OutgoingModerationEvent).where(
+            OutgoingModerationEvent.card_id == card.id,
+            OutgoingModerationEvent.delivered.is_(False),
+        )
+    ).all()
+    assert leftover == []
