@@ -1062,3 +1062,306 @@ def test_worker_stale_epoch_pending_does_not_unreserve_paid_order(
     assert len(b2b_catalog.unreserve_calls) == unreserve_before
     assert db_session.get(PendingReserveRelease, order_id) is None
 
+
+def test_retry_after_unknown_unreserve_does_not_double_reserve(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, monkeypatch
+):
+    """Fail-before-unreserve: epoch must NOT bump; retry must not stack a second live hold."""
+    from sqlalchemy.orm import Session
+
+    from app.services import _order_id_for, _reserve_epoch, process_pending_reserve_releases
+
+    key = str(uuid.uuid4())
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+    before_active = sku.active_quantity
+
+    real_commit = Session.commit
+    blow_once = {"armed": True}
+
+    def flaky_commit(self):
+        if blow_once["armed"] and any(isinstance(obj, Order) for obj in self.new):
+            blow_once["armed"] = False
+            raise RuntimeError("order write failed")
+        return real_commit(self)
+
+    monkeypatch.setattr(Session, "commit", flaky_commit)
+    b2b_catalog.fail_unreserve = True
+    with pytest.raises(RuntimeError, match="order write failed"):
+        checkout(client, auth_headers, address, payment_method, key=key)
+
+    db_session.expire_all()
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty
+    assert _reserve_epoch(db_session, order_id) == 0
+    assert db_session.get(PendingReserveRelease, order_id) is not None
+
+    # Worker recovers the single hold (pass after fail-before-unreserve).
+    b2b_catalog.fail_unreserve = False
+    monkeypatch.setattr(Session, "commit", real_commit)
+    released = process_pending_reserve_releases(db_session, b2b_catalog)
+    assert order_id in released
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == 0
+    assert sku.active_quantity == before_active
+
+    # Ensure cart line for retry.
+    if db_session.scalar(select(CartItem).where(CartItem.sku_id == sku.id)) is None:
+        db_session.add(
+            CartItem(
+                user_id=cart_with_item["item"].user_id,
+                sku_id=sku.id,
+                quantity=qty,
+                unit_price_at_add=sku.price,
+            )
+        )
+        db_session.commit()
+
+    paid = checkout(client, auth_headers, address, payment_method, key=key)
+    assert paid.status_code == 201, paid.text
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty
+    assert sku.active_quantity == before_active - qty
+
+
+def test_retry_after_lost_unreserve_response_uses_reserve_released(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, monkeypatch
+):
+    """Lost-unreserve-response: B2B applied but ack 503 — no epoch bump; RESERVE_RELEASED drives bump."""
+    from fastapi import HTTPException
+    from sqlalchemy.orm import Session
+
+    from app.services import _order_id_for, _reserve_epoch, process_pending_reserve_releases
+
+    key = str(uuid.uuid4())
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+    before_active = sku.active_quantity
+
+    real_commit = Session.commit
+    blow_once = {"armed": True}
+
+    def flaky_commit(self):
+        if blow_once["armed"] and any(isinstance(obj, Order) for obj in self.new):
+            blow_once["armed"] = False
+            raise RuntimeError("order write failed")
+        return real_commit(self)
+
+    real_unreserve = b2b_catalog.unreserve
+
+    def apply_then_503(*, order_id, items):
+        real_unreserve(order_id=order_id, items=items)
+        raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "ack lost"})
+
+    monkeypatch.setattr(Session, "commit", flaky_commit)
+    b2b_catalog.unreserve = apply_then_503  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="order write failed"):
+        checkout(client, auth_headers, address, payment_method, key=key)
+
+    db_session.expire_all()
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == 0
+    assert _reserve_epoch(db_session, order_id) == 0  # unconfirmed — no bump
+    assert db_session.get(PendingReserveRelease, order_id) is not None
+
+    # Worker pass: idempotent unreserve confirms → bump.
+    b2b_catalog.unreserve = real_unreserve  # type: ignore[method-assign]
+    monkeypatch.setattr(Session, "commit", real_commit)
+    released = process_pending_reserve_releases(db_session, b2b_catalog)
+    assert order_id in released
+    assert _reserve_epoch(db_session, order_id) >= 1
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == 0
+    assert sku.active_quantity == before_active
+
+
+def test_concurrent_checkout_after_winner_committed_returns_same_order(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session
+):
+    """Loser after winner committed must replay the same order (exact B2B stock once)."""
+    key = str(uuid.uuid4())
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    before_active = sku.active_quantity
+
+    first = checkout(client, auth_headers, address, payment_method, key=key)
+    assert first.status_code == 201, first.text
+    order_id = first.json()["id"]
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty
+
+    second = checkout(client, auth_headers, address, payment_method, key=key)
+    assert second.status_code == 201
+    assert second.json()["id"] == order_id
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty
+    assert sku.active_quantity == before_active - qty
+    assert len(b2b_catalog.reserve_calls) >= 1
+
+
+def test_worker_and_checkout_cannot_both_own_reserve(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, monkeypatch
+):
+    """HELD→RELEASING claim: checkout cannot DELETE while worker owns RELEASING."""
+    import app.services as services
+    from app.services import _order_id_for, process_pending_reserve_releases
+
+    key = str(uuid.uuid4())
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    barrier = Barrier(2)
+    synced = {"once": False}
+
+    real_record = services._record_pending_reserve
+
+    def record_and_sync(db, oid, items):
+        status = real_record(db, oid, items)
+        row = db.get(PendingReserveRelease, oid)
+        if row is not None:
+            row.release_after = row.created_at
+            db.commit()
+        if not synced["once"]:
+            synced["once"] = True
+            barrier.wait(timeout=10)
+        return status
+
+    monkeypatch.setattr(services, "_record_pending_reserve", record_and_sync)
+    outcomes: dict[str, object] = {}
+
+    def do_checkout():
+        outcomes["checkout"] = checkout(client, auth_headers, address, payment_method, key=key)
+
+    def do_worker():
+        barrier.wait(timeout=10)
+        Session = sessionmaker(bind=db_session.get_bind(), autoflush=False, autocommit=False)
+        with Session() as worker_db:
+            outcomes["released"] = process_pending_reserve_releases(worker_db, b2b_catalog)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(do_checkout)
+        f2 = pool.submit(do_worker)
+        f1.result(timeout=20)
+        f2.result(timeout=20)
+
+    try:
+        db_session.rollback()
+    except Exception:
+        pass
+    db_session.expire_all()
+    order = db_session.get(Order, order_id)
+    db_session.refresh(sku)
+    # Mutual exclusion: never PAID order without a live hold, and never two owners.
+    if order is not None:
+        assert order.status == "PAID"
+        assert sku.reserved_quantity == qty
+        assert outcomes.get("checkout") is not None and outcomes["checkout"].status_code == 201
+    else:
+        assert sku.reserved_quantity == 0
+        resp = outcomes.get("checkout")
+        if resp is not None:
+            assert resp.status_code != 201
+
+def test_concurrent_first_insert_same_key_no_integrity_error(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session
+):
+    """Two first inserts for the same order_id: ON CONFLICT path — no IntegrityError to the caller."""
+    from app.services import _order_id_for, _record_pending_reserve
+
+    key = str(uuid.uuid4())
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+    snap = [
+        {
+            "sku_id": sku.id,
+            "quantity": qty,
+            "product_id": sku.product_id,
+            "product_title": "t",
+            "sku_name": sku.name,
+            "sku_code": sku.sku_code,
+            "unit_price": sku.price,
+            "image_url": None,
+        }
+    ]
+    barrier = Barrier(2)
+    Session = sessionmaker(bind=db_session.get_bind(), autoflush=False, autocommit=False)
+    outcomes: list[tuple[str, str]] = []
+
+    def insert_one():
+        with Session() as s:
+            barrier.wait(timeout=5)
+            try:
+                status = _record_pending_reserve(s, order_id, snap)
+                outcomes.append(("ok", status))
+            except Exception as exc:  # noqa: BLE001
+                outcomes.append(("err", type(exc).__name__))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(insert_one)
+        f2 = pool.submit(insert_one)
+        f1.result(timeout=10)
+        f2.result(timeout=10)
+
+    assert len(outcomes) == 2
+    assert all(kind == "ok" for kind, _ in outcomes), outcomes
+    statuses = {status for _, status in outcomes}
+    assert statuses <= {"OK", "CONFLICT", "RELEASING", "NEWER"}
+    assert "OK" in statuses or "CONFLICT" in statuses
+    db_session.expire_all()
+    row = db_session.get(PendingReserveRelease, order_id)
+    assert row is not None
+    assert row.state == PendingReserveRelease.STATE_HELD
+
+    # Cleanup pending then a normal checkout still reserves exact qty once.
+    db_session.delete(row)
+    db_session.commit()
+    paid = checkout(client, auth_headers, address, payment_method, key=key)
+    assert paid.status_code == 201, paid.text
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty
+
+
+def test_cart_changed_between_attempts_order_matches_reserve(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, monkeypatch
+):
+    """Order lines come from pre-reserve snapshot; cart mutation after reserve must not alter them."""
+    from sqlalchemy.orm import Session
+
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    buyer = cart_with_item["item"].user_id
+    before_active = sku.active_quantity
+    key = str(uuid.uuid4())
+    unit = max(int(sku.price) - int(getattr(sku, "discount", 0) or 0), 0)
+
+    real_commit = Session.commit
+    mutated = {"done": False}
+
+    def mutate_cart_after_pending(self):
+        # After pending-reserve commit (no Order yet), change cart qty — must not affect order lines.
+        if not mutated["done"] and not any(isinstance(obj, Order) for obj in self.new):
+            pending_objs = [obj for obj in self.new if isinstance(obj, PendingReserveRelease)]
+            if pending_objs or any(isinstance(obj, PendingReserveRelease) for obj in self.dirty):
+                mutated["done"] = True
+                result = real_commit(self)
+                line = self.scalar(select(CartItem).where(CartItem.sku_id == sku.id))
+                if line is not None:
+                    line.quantity = qty + 5
+                    real_commit(self)
+                return result
+        return real_commit(self)
+
+    monkeypatch.setattr(Session, "commit", mutate_cart_after_pending)
+    response = checkout(client, auth_headers, address, payment_method, key=key)
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert len(body["items"]) == 1
+    assert body["items"][0]["quantity"] == qty
+    assert body["items"][0]["unit_price"] == unit
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty
+    assert sku.active_quantity == before_active - qty
+
