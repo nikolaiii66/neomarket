@@ -638,7 +638,12 @@ def _reserve_conflict(problems: list[dict]) -> HTTPException:
 
 
 def reserve(db: Session, payload: ReserveRequest) -> dict:
-    """All-or-nothing reserve: quantities are summed per SKU and checked against one available balance."""
+    """All-or-nothing reserve: quantities are summed per SKU and checked against one available balance.
+
+    Idempotent by ``idempotency_key`` (SQLite: BEGIN IMMEDIATE via db engine; other engines: unique key).
+    Notes for operators: unreserve ack is bound to ``order_inv_seq`` (TTL/replay via IdempotencyRecord);
+    SKU_OUT_OF_STOCK outbox rows retry until B2C accepts — do not drop on transient 5xx.
+    """
     req_hash = _hash_payload(payload.model_dump(mode="json"))
     requested = _aggregate_items(payload.items)
     order_id = str(payload.order_id)

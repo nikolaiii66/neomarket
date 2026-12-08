@@ -293,10 +293,16 @@ def test_invalid_image_urls_are_dropped_and_ordering_renumbered(client, product_
     product.images.append(ProductImage(url="not a url", ordering=0, is_main=True))
     product.images.append(ProductImage(url="https://cdn.example/ok.jpg", ordering=1, is_main=False))
     product.images.append(ProductImage(url="ftp://cdn.example/no.jpg", ordering=2, is_main=False))
+    # Bare % in hostname is not a valid %HH escape — drop it.
+    product.images.append(ProductImage(url="https://cdn%zz.example/bad.jpg", ordering=3, is_main=False))
+    product.images.append(ProductImage(url="https://cdn.example/ok%2Fpath.jpg", ordering=4, is_main=False))
     db_session.commit()
 
     body = client.get(f"/api/v1/products/{product.id}").json()
-    assert [img["url"] for img in body["images"]] == ["https://cdn.example/ok.jpg"]
+    assert [img["url"] for img in body["images"]] == [
+        "https://cdn.example/ok.jpg",
+        "https://cdn.example/ok%2Fpath.jpg",
+    ]
     assert body["images"][0]["ordering"] == 0
     assert body["images"][0]["is_main"] is True
 

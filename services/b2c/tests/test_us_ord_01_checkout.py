@@ -1308,8 +1308,8 @@ def test_concurrent_first_insert_same_key_no_integrity_error(
     assert len(outcomes) == 2
     assert all(kind == "ok" for kind, _ in outcomes), outcomes
     statuses = {status for _, status in outcomes}
-    assert statuses <= {"OK", "CONFLICT", "RELEASING", "NEWER"}
-    assert "OK" in statuses or "CONFLICT" in statuses
+    assert statuses <= {"OK", "CONFLICT", "RELEASING", "NEWER", "IN_FLIGHT"}
+    assert "OK" in statuses or "CONFLICT" in statuses or "IN_FLIGHT" in statuses
     db_session.expire_all()
     row = db_session.get(PendingReserveRelease, order_id)
     assert row is not None
@@ -1322,6 +1322,103 @@ def test_concurrent_first_insert_same_key_no_integrity_error(
     assert paid.status_code == 201, paid.text
     db_session.refresh(sku)
     assert sku.reserved_quantity == qty
+
+
+def test_loser_after_winner_commit_mid_flight_no_extra_reserve(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, monkeypatch
+):
+    """Loser mid-_perform_reserve after winner commit must replay — no epoch bump / second reserve."""
+    import threading
+
+    import app.services as services
+    from app.services import _order_id_for, _reserve_epoch
+
+    key = str(uuid.uuid4())
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    buyer = cart_with_item["item"].user_id
+    order_id = _order_id_for(buyer, key)
+    before_active = sku.active_quantity
+
+    entered = threading.Barrier(2)
+    release_loser = threading.Event()
+    real_perform = services._perform_reserve
+    stall_once = {"armed": True}
+
+    def mid_flight_perform(db, b2b, idempotency_key, oid, reserve_items):
+        if stall_once["armed"]:
+            stall_once["armed"] = False
+            entered.wait(timeout=10)
+            assert release_loser.wait(timeout=20), "winner never released loser"
+        return real_perform(db, b2b, idempotency_key, oid, reserve_items)
+
+    monkeypatch.setattr(services, "_perform_reserve", mid_flight_perform)
+    outcomes: dict[str, object] = {}
+
+    def loser_checkout():
+        outcomes["loser"] = checkout(client, auth_headers, address, payment_method, key=key)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(loser_checkout)
+        entered.wait(timeout=10)
+        # Winner completes while loser is paused inside _perform_reserve.
+        winner = checkout(client, auth_headers, address, payment_method, key=key)
+        outcomes["winner"] = winner
+        release_loser.set()
+        fut.result(timeout=30)
+
+    winner_resp = outcomes["winner"]
+    loser_resp = outcomes["loser"]
+    assert winner_resp.status_code == 201, getattr(winner_resp, "text", winner_resp)
+    assert loser_resp.status_code == 201, getattr(loser_resp, "text", loser_resp)
+    assert loser_resp.json()["id"] == winner_resp.json()["id"] == order_id
+
+    db_session.expire_all()
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty
+    assert sku.active_quantity == before_active - qty
+    assert _reserve_epoch(db_session, order_id) == 0
+    # Same B2B idempotency key only — never a bumped-epoch second reserve.
+    keys = [c["idempotency_key"] for c in b2b_catalog.reserve_calls if c["order_id"] == order_id]
+    assert len(set(keys)) == 1, keys
+
+
+def test_concurrent_same_key_does_not_overwrite_held_snapshot(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session
+):
+    """Second _record_pending_reserve for same epoch must return IN_FLIGHT and keep winner snapshot."""
+    from app.services import _order_id_for, _record_pending_reserve
+
+    key = str(uuid.uuid4())
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+    winner_snap = [
+        {
+            "sku_id": sku.id,
+            "quantity": qty,
+            "product_id": sku.product_id,
+            "product_title": "winner-title",
+            "sku_name": sku.name,
+            "sku_code": sku.sku_code,
+            "unit_price": max(int(sku.price) - int(getattr(sku, "discount", 0) or 0), 0),
+            "image_url": None,
+        }
+    ]
+    loser_snap = [{**winner_snap[0], "product_title": "loser-clobber", "unit_price": 1}]
+
+    assert _record_pending_reserve(db_session, order_id, winner_snap) == "OK"
+    assert _record_pending_reserve(db_session, order_id, loser_snap) == "IN_FLIGHT"
+    db_session.expire_all()
+    row = db_session.get(PendingReserveRelease, order_id)
+    assert row is not None
+    saved = json.loads(row.items_json)
+    assert saved[0]["product_title"] == "winner-title"
+    assert saved[0]["unit_price"] == winner_snap[0]["unit_price"]
+
+    paid = checkout(client, auth_headers, address, payment_method, key=key)
+    assert paid.status_code == 201, paid.text
+    assert paid.json()["items"][0]["product_title"] == "winner-title"
 
 
 def test_cart_changed_between_attempts_order_matches_reserve(

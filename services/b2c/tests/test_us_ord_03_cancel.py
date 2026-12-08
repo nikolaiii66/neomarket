@@ -500,3 +500,81 @@ def test_cancel_retry_completes_after_long_outage(
     # No Order row → worker releases.
     released = process_pending_reserve_releases(db_session, b2b_catalog)
     assert pending_id in released
+
+
+def test_worker_tick_during_buyer_cancel_single_unreserve_single_history(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, b2b_catalog, monkeypatch
+):
+    """Buyer cancel lease covers in-flight unreserve: worker must not double-unreserve or double-history."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.services import process_pending_cancel_retries
+
+    sku = seeded_catalog["skus"][0]
+    order_id = _checkout(client, auth_headers, buyer_id, address, payment_method, sku, db_session)
+    entered = threading.Barrier(2)
+    release_buyer = threading.Event()
+    real_unreserve = b2b_catalog.unreserve
+
+    def slow_unreserve(*, order_id, items):
+        entered.wait(timeout=10)
+        assert release_buyer.wait(timeout=20)
+        return real_unreserve(order_id=order_id, items=items)
+
+    b2b_catalog.unreserve = slow_unreserve  # type: ignore[method-assign]
+    outcomes: dict[str, object] = {}
+
+    def buyer_cancel():
+        outcomes["cancel"] = client.post(f"/api/v1/orders/{order_id}/cancel", headers=auth_headers)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(buyer_cancel)
+        entered.wait(timeout=10)
+        # Worker tick while buyer holds the cancel lease — must skip (next_retry_at in future).
+        outcomes["worker"] = process_pending_cancel_retries(db_session, b2b_catalog)
+        release_buyer.set()
+        fut.result(timeout=30)
+
+    cancel_resp = outcomes["cancel"]
+    assert cancel_resp.status_code == 200, cancel_resp.text
+    assert cancel_resp.json()["status"] == "CANCELLED"
+    assert outcomes["worker"] == []
+    assert len(b2b_catalog.unreserve_calls) == 1
+    history = cancel_resp.json()["status_history"]
+    assert [h["status"] for h in history] == ["PAID", "CANCEL_PENDING", "CANCELLED"]
+    assert sum(1 for h in history if h["status"] == "CANCELLED") == 1
+
+
+def test_order_response_omits_optional_null_fields(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog
+):
+    """OrderResponse: optional unset fields are omitted, not serialized as null."""
+    from app.schemas import OrderResponse
+
+    sku = seeded_catalog["skus"][0]
+    product = seeded_catalog["products"][0]
+    address.apartment = None
+    address.comment = None
+    address.region = None
+    db_session.commit()
+    order = _seed_order(db_session, buyer_id, address, payment_method, sku, product, status="PAID")
+    order.comment = None
+    order.cancel_reason = None
+    order.delivered_at = None
+    db_session.commit()
+
+    body = client.get(f"/api/v1/orders/{order.id}", headers=auth_headers).json()
+    OrderResponse.model_validate(body)
+    assert "comment" not in body
+    assert "cancel_reason" not in body
+    assert "delivered_at" not in body
+    assert None not in body.values()
+    assert "apartment" not in body["address"]
+    assert "comment" not in body["address"]
+    assert "region" not in body["address"]
+
+    cancelled = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers).json()
+    OrderResponse.model_validate(cancelled)
+    assert cancelled["status"] == "CANCELLED"
+    assert None not in cancelled.values()
