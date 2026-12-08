@@ -67,8 +67,13 @@ _CHARACTERISTIC_KEY_ALIASES = {
     "бренд": "brand",
     "memory": "memory",
     "память": "memory",
+    # Canon full name "Объём памяти" / "Объем памяти" → same key as filters[memory]
+    "объём_памяти": "memory",
+    "объем_памяти": "memory",
     "color": "color",
     "цвет": "color",
+    "original": "original",
+    "оригинальный_товар": "original",
 }
 
 

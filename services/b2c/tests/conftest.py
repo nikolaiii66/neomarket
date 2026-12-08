@@ -406,8 +406,18 @@ class FakeB2BCatalog:
             )
         self.db.expire_all()
         # Preserve Unicode letters (Cyrillic names); [^a-z0-9] used to collapse them to "" and mix attributes.
-        aliases = {"brand": "brand", "бренд": "brand", "memory": "memory", "память": "memory",
-                   "color": "color", "цвет": "color"}
+        aliases = {
+            "brand": "brand",
+            "бренд": "brand",
+            "memory": "memory",
+            "память": "memory",
+            "объём_памяти": "memory",
+            "объем_памяти": "memory",
+            "color": "color",
+            "цвет": "color",
+            "original": "original",
+            "оригинальный_товар": "original",
+        }
 
         def norm_key(v: str) -> str:
             key = re.sub(r"[^\w]+", "_", v.strip().casefold(), flags=re.UNICODE).strip("_")

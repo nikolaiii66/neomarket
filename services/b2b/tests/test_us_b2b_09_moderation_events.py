@@ -507,3 +507,127 @@ def test_seller_edit_cas_keeps_hard_blocked_when_orm_stale(
     fresh = db_session.get(Product, product["id"])
     assert fresh.status == "HARD_BLOCKED"
     assert fresh.title != "Should not stick"
+
+
+def test_field_report_empty_field_name_is_accepted(
+    client, auth_headers, category_id, moderation_headers
+):
+    """Empty field_name "" is valid; missing / null / non-string → 400."""
+    product = create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product["id"])
+
+    ok = client.post(
+        EVENTS,
+        headers=moderation_headers,
+        json=_event_body(
+            product["id"],
+            event_type="BLOCKED",
+            hard_block=False,
+            field_reports=[{"field_name": "", "comment": "empty path ok"}],
+        ),
+    )
+    assert ok.status_code == 204, ok.text
+    data = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()
+    assert data["status"] == "BLOCKED"
+    assert data["field_reports"][0]["field_name"] == ""
+    assert data["field_reports"][0]["comment"] == "empty path ok"
+
+    product2 = create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product2["id"])
+    for bad in (
+        [{"comment": "no name"}],
+        [{"field_name": None, "comment": "null"}],
+        [{"field_name": 5, "comment": "int"}],
+    ):
+        body = _event_body(product2["id"], event_type="BLOCKED", hard_block=False, field_reports=bad)
+        response = client.post(EVENTS, headers=moderation_headers, json=body)
+        assert response.status_code == 400, bad
+
+
+@pytest.mark.parametrize(
+    "occurred_at",
+    [
+        "2024-01-01T12:00Z",  # no seconds
+        "2024-01-01T12:00+00:00",
+        "2024-01-01 12:00:00Z",
+        "2024-01-01T12:00:00",  # no tz
+        "2024-01-01",
+        1700000000,
+    ],
+)
+def test_occurred_at_without_seconds_returns_400(
+    client, auth_headers, category_id, moderation_headers, occurred_at
+):
+    product = create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product["id"])
+    body = _event_body(product["id"])
+    body["occurred_at"] = occurred_at
+    response = client.post(EVENTS, headers=moderation_headers, json=body)
+    assert response.status_code == 400
+    assert response.json()["code"] == "VALIDATION_ERROR"
+    after = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()
+    # SKU create already moved CREATED → ON_MODERATION; bad event must not moderate.
+    assert after["status"] == "ON_MODERATION"
+
+
+def test_moderation_event_idempotency_ttl_window(
+    client, auth_headers, category_id, moderation_headers, db_session, monkeypatch
+):
+    """Same key within TTL replays; after TTL the key can apply again."""
+    from datetime import timedelta
+
+    from app.models import IdempotencyRecord
+
+    monkeypatch.setattr(settings, "moderation_event_idempotency_ttl_seconds", 3600)
+    product = create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product["id"])
+    body = _event_body(product["id"], event_type="MODERATED")
+    key = body["idempotency_key"]
+    assert client.post(EVENTS, headers=moderation_headers, json=body).status_code == 204
+    assert client.post(EVENTS, headers=moderation_headers, json=body).status_code == 204
+    data = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()
+    assert data["status"] == "MODERATED"
+
+    row = db_session.scalar(
+        select(IdempotencyRecord).where(
+            IdempotencyRecord.scope == "moderation_event",
+            IdempotencyRecord.key == str(key),
+        )
+    )
+    assert row is not None
+    row.created_at = datetime.now(timezone.utc) - timedelta(seconds=7200)
+    db_session.commit()
+
+    # Soft-block after TTL with same key must apply (new window).
+    body2 = _event_body(product["id"], event_type="BLOCKED", hard_block=False)
+    body2["idempotency_key"] = key
+    assert client.post(EVENTS, headers=moderation_headers, json=body2).status_code == 204
+    after = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()
+    assert after["status"] == "BLOCKED"
+
+
+def test_seller_delete_cas_keeps_hard_blocked(
+    client, auth_headers, category_id, moderation_headers, db_session
+):
+    """Atomic DELETE WHERE status != HARD_BLOCKED: race with hard block → 403, not deleted."""
+    from app import services
+    from app.models import Product
+
+    product = create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product["id"])
+    moderate_product(client, moderation_headers, product["id"], "BLOCKED", hard_block=True)
+
+    row = db_session.get(Product, product["id"])
+    assert row.status == "HARD_BLOCKED"
+    seller_id = row.seller_id
+    # Stale view as MODERATED before delete CAS.
+    row.status = "MODERATED"
+
+    with pytest.raises(Exception) as excinfo:
+        services.delete_product_for_seller(db_session, seller_id, product["id"])
+    assert excinfo.value.status_code == 403
+
+    db_session.expire_all()
+    fresh = db_session.get(Product, product["id"])
+    assert fresh.status == "HARD_BLOCKED"
+    assert fresh.deleted is False
