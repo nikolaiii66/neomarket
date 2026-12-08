@@ -302,18 +302,31 @@ def _wait_for_decision_slot(
     """Wait until no delivery lease is held, then return any remaining undelivered event."""
     import time
 
-    for _ in range(80):
+    for _ in range(200):
         db.expire_all()
-        db.refresh(card)
+        fresh = db.get(ModerationCard, card.id)
+        if fresh is None:
+            raise _http_error(404, _decision_codes(via_ticket=via_ticket)["not_found"], "Product not found")
+        card = fresh
         _assert_decision_preconditions(card, moderator_id, approve=approve, via_ticket=via_ticket)
         if card.decision_lease is None:
             return _find_undelivered_event(db, card)
+        lease_event = db.get(OutgoingModerationEvent, card.decision_lease)
+        # Stale lease only when the bound outbound row finished (not mid-bind token UUID).
+        if lease_event is not None and (lease_event.delivered or not lease_event.inflight):
+            _release_decision_lease(db, card, card.decision_lease)
+            db.commit()
+            continue
         time.sleep(0.05)
+    # Last chance: surface final card state rather than a naked 503.
+    db.expire_all()
+    card = db.get(ModerationCard, card.id)  # type: ignore[assignment]
+    _assert_decision_preconditions(card, moderator_id, approve=approve, via_ticket=via_ticket)
     raise _http_error(503, "B2B_EVENT_FAILED", "Another moderation decision is still in flight")
 
 
 def _acquire_decision_lease(db: Session, card: ModerationCard, event_id: str) -> bool:
-    """CAS: only one in-flight delivery per IN_REVIEW card (status unchanged)."""
+    """CAS: only one in-flight delivery per IN_REVIEW card (status unchanged). Commits so waiters see it."""
     claimed = db.execute(
         update(ModerationCard)
         .where(
@@ -324,8 +337,12 @@ def _acquire_decision_lease(db: Session, card: ModerationCard, event_id: str) ->
         .values(decision_lease=event_id, updated_at=_now())
         .execution_options(synchronize_session=False)
     )
-    return claimed.rowcount == 1
-
+    if claimed.rowcount != 1:
+        db.rollback()
+        return False
+    db.commit()
+    db.refresh(card)
+    return True
 def _finalize_card_after_delivery(
     db: Session,
     card: ModerationCard,
@@ -424,55 +441,14 @@ def _deliver_and_finalize(
     )
 
 
-def _arm_and_deliver(
-    db: Session,
-    card: ModerationCard,
-    event: OutgoingModerationEvent,
-    *,
-    target_status: str,
-    decision_comment: str,
-    blocking_reason_id: str | None,
-    field_reports: list,
-    moderator_id: str,
-    approve: bool,
-    via_ticket: bool,
-) -> None:
-    """Take delivery lease (status stays IN_REVIEW), mark inflight, then HTTP + finalize."""
-    if not _acquire_decision_lease(db, card, event.id):
-        # Lost the lease race — wait and re-enter via caller.
-        try:
-            db.refresh(event)
-            if event in db:
-                event.inflight = False
-                db.commit()
-        except Exception:
-            db.rollback()
-        raise _http_error(409, _decision_codes(via_ticket=via_ticket)["wrong_status"], "Product is not in review status")
-    db.refresh(card)
-    if card.status != ModerationCard.Status.IN_REVIEW or card.assigned_moderator_id != moderator_id:
-        _clear_inflight(db, card, event)
-        _assert_decision_preconditions(card, moderator_id, approve=approve, via_ticket=via_ticket)
-        raise _http_error(
-            409,
-            _decision_codes(via_ticket=via_ticket)["wrong_status"],
-            "Product is not in review status",
-        )
-    event.inflight = True
-    db.commit()
-    db.refresh(event)
-    db.refresh(card)
-    _deliver_and_finalize(
-        db,
-        card,
-        event,
-        target_status=target_status,
-        decision_comment=decision_comment,
-        blocking_reason_id=blocking_reason_id,
-        field_reports=field_reports,
-        moderator_id=moderator_id,
-        approve=approve,
-        via_ticket=via_ticket,
+def _bind_lease_to_event(db: Session, card: ModerationCard, lease_token: str, event_id: str) -> None:
+    db.execute(
+        update(ModerationCard)
+        .where(ModerationCard.id == card.id, ModerationCard.decision_lease == lease_token)
+        .values(decision_lease=event_id, updated_at=_now())
+        .execution_options(synchronize_session=False)
     )
+
 
 def _persist_outbound_event(
     db: Session,
@@ -482,9 +458,16 @@ def _persist_outbound_event(
     payload: dict,
     target_status: str,
 ) -> OutgoingModerationEvent:
-    """Txn1: only OutgoingModerationEvent (full body, delivered=false). Card stays IN_REVIEW."""
+    """Create outbound row while caller holds decision_lease. Card stays IN_REVIEW."""
+    from uuid import uuid4 as _uuid4
+
     event = OutgoingModerationEvent(
-        card_id=card.id, event_type=event_type, payload={}, delivered=False, inflight=False
+        card_id=card.id,
+        event_type=event_type,
+        payload={},
+        delivered=False,
+        inflight=True,
+        idempotency_key=str(_uuid4()),
     )
     db.add(event)
     db.flush()
@@ -500,9 +483,6 @@ def _persist_outbound_event(
         if isinstance(reviewed, str) and reviewed.strip():
             request_payload["expected_updated_at"] = reviewed
     event.payload = request_payload
-    db.commit()
-    db.refresh(event)
-    db.refresh(card)
     return event
 
 
@@ -520,56 +500,44 @@ def _execute_decision(
     approve: bool,
     via_ticket: bool,
 ) -> None:
-    """IN_REVIEW until B2B 2xx. Same undelivered decision → resend; different → supersede."""
+    """IN_REVIEW until B2B 2xx. Acquire lease before outbound insert so only one peer can HTTP."""
+    from uuid import uuid4 as _uuid4
+
     for _attempt in range(8):
         db.refresh(card)
         _assert_decision_preconditions(card, moderator_id, approve=approve, via_ticket=via_ticket)
-        existing = _find_undelivered_event(db, card)
-        if card.decision_lease is not None or (existing is not None and existing.inflight):
-            existing = _wait_for_decision_slot(
+        if card.decision_lease is not None:
+            _wait_for_decision_slot(
                 db, card, moderator_id=moderator_id, approve=approve, via_ticket=via_ticket
             )
             _assert_decision_preconditions(card, moderator_id, approve=approve, via_ticket=via_ticket)
 
-        if existing is not None and _same_decision(existing, event_type, payload):
-            try:
-                _arm_and_deliver(
-                    db,
-                    card,
-                    existing,
-                    target_status=target_status,
-                    decision_comment=decision_comment,
-                    blocking_reason_id=blocking_reason_id,
-                    field_reports=field_reports,
-                    moderator_id=moderator_id,
-                    approve=approve,
-                    via_ticket=via_ticket,
-                )
-                return
-            except HTTPException as exc:
-                detail = exc.detail if isinstance(exc.detail, dict) else {}
-                # Only lease/state races retry; PRODUCT_CHANGED / HARD_BLOCKED propagate.
-                if exc.status_code == 409 and detail.get("code") in {
-                    "TICKET_WRONG_STATUS",
-                    "PRODUCT_WRONG_STATUS",
-                }:
-                    db.expire_all()
-                    db.refresh(card)
-                    _assert_decision_preconditions(
-                        card, moderator_id, approve=approve, via_ticket=via_ticket
-                    )
-                    continue
-                raise
+        existing = _find_undelivered_event(db, card)
+        lease_token = str(_uuid4())
+        if not _acquire_decision_lease(db, card, lease_token):
+            continue
 
-        if existing is not None:
-            _supersede_undelivered(db, card)
-            db.commit()
-
-        event = _persist_outbound_event(
-            db, card, event_type=event_type, payload=payload, target_status=target_status
-        )
+        event: OutgoingModerationEvent | None = None
         try:
-            _arm_and_deliver(
+            if existing is not None and _same_decision(existing, event_type, payload):
+                event = existing
+                event.inflight = True
+                _bind_lease_to_event(db, card, lease_token, event.id)
+                db.commit()
+                db.refresh(event)
+                db.refresh(card)
+            else:
+                if existing is not None:
+                    _supersede_undelivered(db, card)
+                event = _persist_outbound_event(
+                    db, card, event_type=event_type, payload=payload, target_status=target_status
+                )
+                _bind_lease_to_event(db, card, lease_token, event.id)
+                db.commit()
+                db.refresh(event)
+                db.refresh(card)
+
+            _deliver_and_finalize(
                 db,
                 card,
                 event,
@@ -588,11 +556,13 @@ def _execute_decision(
                 "TICKET_WRONG_STATUS",
                 "PRODUCT_WRONG_STATUS",
             }:
-                # Peer won the lease; drop our unused undelivered and retry/observe final state.
-                db.refresh(event)
-                if not event.delivered:
-                    db.delete(event)
+                try:
+                    _release_decision_lease(db, card, lease_token)
+                    if event is not None:
+                        _release_decision_lease(db, card, event.id)
                     db.commit()
+                except Exception:
+                    db.rollback()
                 db.expire_all()
                 db.refresh(card)
                 _assert_decision_preconditions(
@@ -600,12 +570,23 @@ def _execute_decision(
                 )
                 continue
             raise
+        except Exception:
+            try:
+                _release_decision_lease(db, card, lease_token)
+                if event is not None:
+                    _release_decision_lease(db, card, event.id)
+                db.commit()
+            except Exception:
+                db.rollback()
+            raise
+
     _assert_decision_preconditions(card, moderator_id, approve=approve, via_ticket=via_ticket)
     raise _http_error(
         409,
         _decision_codes(via_ticket=via_ticket)["wrong_status"],
         "Product is not in review status",
     )
+
 
 def approve_card(
     db: Session,
