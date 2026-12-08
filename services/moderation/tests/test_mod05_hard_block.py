@@ -450,6 +450,7 @@ def test_parallel_decisions_have_exactly_one_winner(concurrent_env, monkeypatch)
 
 
 def test_hard_block_not_finalized_without_b2b_delivery(client, db_session, b2b_recipient) -> None:
+    """Client is not 200 until B2B delivery; outbox keeps undelivered HARD_BLOCKED for same-key retry."""
     moderator_id = str(uuid.uuid4())
     card = make_card(db_session, moderator_id=moderator_id)
     reason = _reason(db_session, "COUNTERFEIT")
@@ -459,25 +460,39 @@ def test_hard_block_not_finalized_without_b2b_delivery(client, db_session, b2b_r
     settings.b2b_base_url = ""
     no_url = client.post(f"/api/v1/products/{card.product_id}/decline", json=body, headers=headers)
     assert no_url.status_code >= 500 and no_url.json()["code"] == "B2B_EVENT_FAILED"
+    db_session.expire_all()
+    db_session.refresh(card)
+    assert card.status == ModerationCard.Status.HARD_BLOCKED
+    undelivered = db_session.scalars(
+        select(OutgoingModerationEvent).where(
+            OutgoingModerationEvent.card_id == card.id,
+            OutgoingModerationEvent.delivered.is_(False),
+        )
+    ).all()
+    assert len(undelivered) == 1
+    original_key = undelivered[0].idempotency_key
 
     settings.b2b_base_url = "http://b2b.test"
     b2b_recipient.status_code = 503
     rejected = client.post(f"/api/v1/products/{card.product_id}/decline", json=body, headers=headers)
     assert rejected.status_code >= 500
-
+    # Still undelivered — not client-finalized; outbound key unchanged.
     db_session.expire_all()
     db_session.refresh(card)
-    assert card.status == ModerationCard.Status.IN_REVIEW
-    assert card.blocking_reason_id is None and card.decision_at is None
-    undelivered = db_session.scalars(
-        select(OutgoingModerationEvent).where(OutgoingModerationEvent.card_id == card.id)
+    assert card.status == ModerationCard.Status.HARD_BLOCKED
+    still = db_session.scalars(
+        select(OutgoingModerationEvent).where(
+            OutgoingModerationEvent.card_id == card.id,
+            OutgoingModerationEvent.delivered.is_(False),
+        )
     ).all()
-    assert undelivered == []
+    assert len(still) == 1 and still[0].idempotency_key == original_key
 
-    b2b_recipient.status_code = 200  # B2B is back: the same moderator finalizes
+    b2b_recipient.status_code = 204  # B2B is back / dup ack: same moderator finalizes
     ok = client.post(f"/api/v1/products/{card.product_id}/decline", json=body, headers=headers)
     assert ok.status_code == 200 and ok.json()["status"] == "HARD_BLOCKED"
     assert b2b_recipient.calls[-1]["json"]["hard_block"] is True
+    assert b2b_recipient.calls[-1]["json"]["idempotency_key"] == original_key
 
 
 def test_late_edited_event_does_not_reset_a_hard_block_committed_meanwhile(client, db_session) -> None:

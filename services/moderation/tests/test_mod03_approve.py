@@ -184,6 +184,7 @@ def test_approve_refused_when_b2b_edit_pending_delivery(client, db_session, b2b_
 
 @pytest.mark.parametrize("route", ["product", "ticket"])
 def test_approve_without_configured_b2b_keeps_ticket_in_review(client, db_session, b2b_recipient, route) -> None:
+    """Outbox-before-HTTP: decision+undelivered persist; client still gets 500 until B2B is reachable."""
     settings.b2b_base_url = ""
     moderator_id = str(uuid.uuid4())
     card = make_card(db_session, moderator_id=moderator_id)
@@ -194,13 +195,21 @@ def test_approve_without_configured_b2b_keeps_ticket_in_review(client, db_sessio
     assert response.status_code >= 500
     assert response.json()["code"] == "B2B_EVENT_FAILED"
     status, delivered = _decision_state(db_session, card)
-    assert status == ModerationCard.Status.IN_REVIEW
+    assert status == ModerationCard.Status.MODERATED
     assert delivered == []
+    undelivered = db_session.scalars(
+        select(OutgoingModerationEvent).where(
+            OutgoingModerationEvent.card_id == card.id,
+            OutgoingModerationEvent.delivered.is_(False),
+        )
+    ).all()
+    assert len(undelivered) == 1
     assert b2b_recipient.calls == []
 
 
 @pytest.mark.parametrize("failure", ["connect_error", "timeout", "server_error", "rejected"])
 def test_failed_delivery_keeps_ticket_in_review_and_retry_succeeds(client, db_session, b2b_recipient, failure) -> None:
+    """Ambiguous delivery failure keeps undelivered outbox; retry reuses exact body/key/occurred_at."""
     moderator_id = str(uuid.uuid4())
     card = make_card(db_session, moderator_id=moderator_id)
     if failure == "connect_error":
@@ -215,17 +224,19 @@ def test_failed_delivery_keeps_ticket_in_review_and_retry_succeeds(client, db_se
     )
     assert response.status_code >= 500
     status, delivered = _decision_state(db_session, card)
-    assert status == ModerationCard.Status.IN_REVIEW and delivered == []
-    assert card.decision_at is None and card.assigned_moderator_id == moderator_id
+    assert status == ModerationCard.Status.MODERATED and delivered == []
+    assert card.decision_at is not None and card.assigned_moderator_id == moderator_id
+    first_body = b2b_recipient.calls[0]["json"]
 
     b2b_recipient.error = None
-    b2b_recipient.status_code = 200
+    b2b_recipient.status_code = 204
     retry = client.post(
         f"/api/v1/products/{card.product_id}/approve", json={}, headers=moderator_headers(moderator_id)
     )
     assert retry.status_code == 200 and retry.json()["status"] == "MODERATED"
     status, delivered = _decision_state(db_session, card)
     assert status == ModerationCard.Status.MODERATED and len(delivered) == 1
+    assert b2b_recipient.calls[1]["json"] == first_body
 
 
 def test_failed_block_delivery_keeps_ticket_in_review(client, db_session, b2b_recipient) -> None:
@@ -243,8 +254,115 @@ def test_failed_block_delivery_keeps_ticket_in_review(client, db_session, b2b_re
     )
 
     assert response.status_code >= 500
-    assert _decision_state(db_session, card) == (ModerationCard.Status.IN_REVIEW, [])
+    status, delivered = _decision_state(db_session, card)
+    assert status == ModerationCard.Status.BLOCKED and delivered == []
 
+
+def test_approve_retry_after_lost_response_completes_without_reapply(client, db_session, b2b_recipient) -> None:
+    """B2B applied but response lost → retry posts the exact same body/key/occurred_at; 204 completes."""
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    b2b_recipient.error = httpx.ReadTimeout("response lost after B2B applied")
+
+    first = client.post(
+        f"/api/v1/products/{card.product_id}/approve",
+        json={},
+        headers=moderator_headers(moderator_id),
+    )
+    assert first.status_code >= 500
+    assert first.json()["code"] == "B2B_EVENT_FAILED"
+    assert len(b2b_recipient.calls) == 1
+    original = dict(b2b_recipient.calls[0]["json"])
+    status, delivered = _decision_state(db_session, card)
+    assert status == ModerationCard.Status.MODERATED and delivered == []
+
+    b2b_recipient.error = None
+    b2b_recipient.status_code = 204
+    retry = client.post(
+        f"/api/v1/products/{card.product_id}/approve",
+        json={},
+        headers=moderator_headers(moderator_id),
+    )
+    assert retry.status_code == 200
+    assert retry.json()["status"] == "MODERATED"
+    assert len(b2b_recipient.calls) == 2
+    assert b2b_recipient.calls[1]["json"] == original
+    assert b2b_recipient.calls[1]["json"]["idempotency_key"] == original["idempotency_key"]
+    assert b2b_recipient.calls[1]["json"]["occurred_at"] == original["occurred_at"]
+    status, delivered = _decision_state(db_session, card)
+    assert status == ModerationCard.Status.MODERATED and len(delivered) == 1
+    assert delivered[0].idempotency_key == original["idempotency_key"]
+
+
+def test_approve_retry_after_real_edit_still_rejected(client, db_session, b2b_recipient) -> None:
+    """After lost response, a real seller edit on B2B → retry 409 PRODUCT_CHANGED and reopen IN_REVIEW."""
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    b2b_recipient.error = httpx.ReadTimeout("lost")
+
+    first = client.post(
+        f"/api/v1/tickets/{card.id}/approve",
+        json={},
+        headers=moderator_headers(moderator_id),
+    )
+    assert first.status_code >= 500
+    status, delivered = _decision_state(db_session, card)
+    assert status == ModerationCard.Status.MODERATED and delivered == []
+
+    b2b_recipient.error = None
+    b2b_recipient.status_code = 409
+    b2b_recipient.response_json = {
+        "code": "product_edited_pending",
+        "message": "Product changed after the moderation decision",
+    }
+    retry = client.post(
+        f"/api/v1/tickets/{card.id}/approve",
+        json={},
+        headers=moderator_headers(moderator_id),
+    )
+    assert retry.status_code == 409
+    assert retry.json()["code"] == "PRODUCT_CHANGED"
+    status, delivered = _decision_state(db_session, card)
+    assert status == ModerationCard.Status.IN_REVIEW and delivered == []
+    assert card.decision_at is None
+    leftover = db_session.scalars(
+        select(OutgoingModerationEvent).where(OutgoingModerationEvent.card_id == card.id)
+    ).all()
+    assert leftover == []
+
+
+def test_block_retry_after_lost_response_completes_without_reapply(client, db_session, b2b_recipient) -> None:
+    """Block lost-response analog: same BLOCKED body/key on retry; 204 finalizes."""
+    from app.models import BlockingReason
+
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    reason = db_session.scalar(select(BlockingReason).where(BlockingReason.hard_block.is_(False)))
+    assert reason is not None
+    b2b_recipient.error = httpx.ReadTimeout("lost block ack")
+
+    first = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        json={"blocking_reason_ids": [reason.id], "field_reports": []},
+        headers=moderator_headers(moderator_id),
+    )
+    assert first.status_code >= 500
+    original = dict(b2b_recipient.calls[0]["json"])
+    status, delivered = _decision_state(db_session, card)
+    assert status == ModerationCard.Status.BLOCKED and delivered == []
+
+    b2b_recipient.error = None
+    b2b_recipient.status_code = 204
+    retry = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        json={"blocking_reason_ids": [reason.id], "field_reports": []},
+        headers=moderator_headers(moderator_id),
+    )
+    assert retry.status_code == 200
+    assert retry.json()["status"] == "BLOCKED"
+    assert b2b_recipient.calls[1]["json"] == original
+    status, delivered = _decision_state(db_session, card)
+    assert status == ModerationCard.Status.BLOCKED and len(delivered) == 1
 
 @pytest.mark.parametrize("route", ["product", "ticket"])
 @pytest.mark.parametrize(

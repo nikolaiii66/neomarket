@@ -189,7 +189,10 @@ def b2b_field_reports(field_reports: list[dict]) -> list[dict]:
 
 
 def deliver_moderation_event(event: OutgoingModerationEvent, payload: dict) -> None:
-    """POST decision to B2B; used by tests via monkeypatch. Raises when B2B is not configured."""
+    """POST decision to B2B; used by tests via monkeypatch. Raises when B2B is not configured.
+
+    B2B OpenAPI: 204 = accepted or duplicate idempotency replay (not 409 DUPLICATE_EVENT).
+    """
     if not settings.b2b_base_url:
         raise RuntimeError("B2B_BASE_URL is not configured")
     url = f"{settings.b2b_base_url.rstrip('/')}/api/v1/moderation/events"
@@ -199,6 +202,7 @@ def deliver_moderation_event(event: OutgoingModerationEvent, payload: dict) -> N
         headers={"X-Service-Key": settings.b2b_service_key},
         timeout=settings.b2b_timeout_seconds,
     )
+    # 2xx including 204 complete delivery; 4xx/5xx raise for the caller.
     if response.status_code >= 400:
         raise httpx.HTTPStatusError(
             f"B2B moderation event failed: {response.status_code}",
@@ -207,8 +211,91 @@ def deliver_moderation_event(event: OutgoingModerationEvent, payload: dict) -> N
         )
 
 
+def _find_undelivered_event(
+    db: Session, card: ModerationCard, event_type: str
+) -> OutgoingModerationEvent | None:
+    return db.scalar(
+        select(OutgoingModerationEvent)
+        .where(
+            OutgoingModerationEvent.card_id == card.id,
+            OutgoingModerationEvent.event_type == event_type,
+            OutgoingModerationEvent.delivered.is_(False),
+        )
+        .order_by(OutgoingModerationEvent.created_at.desc())
+    )
+
+
+def _revert_undelivered_decision(
+    db: Session, card: ModerationCard, event: OutgoingModerationEvent
+) -> None:
+    """Seller edit refused the outbound decision: drop undelivered event and reopen IN_REVIEW."""
+    db.delete(event)
+    card.status = ModerationCard.Status.IN_REVIEW
+    card.decision_at = None
+    card.decision_comment = ""
+    card.blocking_reason_id = None
+    card.field_reports = []
+    card.updated_at = _now()
+    db.commit()
+    db.refresh(card)
+
+
+def _mark_event_delivered(db: Session, event: OutgoingModerationEvent, card: ModerationCard) -> None:
+    event.delivered = True
+    event.delivered_at = _now()
+    db.commit()
+    db.refresh(event)
+    db.refresh(card)
+
+
+def _product_edited_http_error(exc: httpx.HTTPStatusError) -> HTTPException | None:
+    if exc.response is None or exc.response.status_code != 409:
+        return None
+    detail: dict = {}
+    try:
+        detail = exc.response.json() if exc.response.content else {}
+    except Exception:
+        detail = {}
+    code = str(detail.get("code") or "")
+    if code not in {"product_edited_pending", "PRODUCT_EDITED_PENDING"}:
+        return None
+    return _http_error(
+        409,
+        "PRODUCT_CHANGED",
+        "Product was edited; wait for re-review before approving",
+        details=detail.get("details") or {"b2b_code": code},
+    )
+
+
+def _deliver_persisted_event(
+    db: Session, card: ModerationCard, event: OutgoingModerationEvent
+) -> OutgoingModerationEvent:
+    """HTTP after outbound row is already committed (key+exact body+delivered=false).
+
+    Ambiguous failure keeps the undelivered row for same-body retry. Definitive
+    product_edited_pending reverts the local decision. B2B 204 completes the ticket.
+    Dead branch: 409 DUPLICATE_EVENT — B2B moderation events ack duplicates as 204.
+    """
+    request_payload = event.payload
+    try:
+        deliver_moderation_event(event, request_payload)
+    except httpx.HTTPStatusError as exc:
+        edited = _product_edited_http_error(exc)
+        if edited is not None:
+            _revert_undelivered_decision(db, card, event)
+            raise edited from None
+        # Keep undelivered for lost-response / 5xx / other 409 — retry same body/key/occurred_at.
+        raise _http_error(500, "B2B_EVENT_FAILED", "Could not deliver moderation decision to B2B") from None
+    except Exception:
+        raise _http_error(500, "B2B_EVENT_FAILED", "Could not deliver moderation decision to B2B") from None
+
+    _mark_event_delivered(db, event, card)
+    return event
+
+
 def send_moderation_event(db: Session, card: ModerationCard, payload: dict, event_type: str) -> OutgoingModerationEvent:
-    event = OutgoingModerationEvent(card_id=card.id, event_type=event_type, payload={})
+    """Persist outbound event in its own txn before HTTP so lost responses can retry the same key."""
+    event = OutgoingModerationEvent(card_id=card.id, event_type=event_type, payload={}, delivered=False)
     db.add(event)
     db.flush()
 
@@ -224,46 +311,42 @@ def send_moderation_event(db: Session, card: ModerationCard, payload: dict, even
         if isinstance(reviewed, str) and reviewed.strip():
             request_payload["expected_updated_at"] = reviewed
     event.payload = request_payload
-    db.flush()
-
-    try:
-        deliver_moderation_event(event, request_payload)
-    except httpx.HTTPStatusError as exc:
-        db.rollback()
-        # B2B refused because a seller edit is saved but PRODUCT_EDITED is not delivered yet.
-        if exc.response is not None and exc.response.status_code == 409:
-            detail = {}
-            try:
-                detail = exc.response.json() if exc.response.content else {}
-            except Exception:
-                detail = {}
-            code = str(detail.get("code") or "")
-            if code in {"product_edited_pending", "PRODUCT_EDITED_PENDING"}:
-                raise _http_error(
-                    409,
-                    "PRODUCT_CHANGED",
-                    "Product was edited; wait for re-review before approving",
-                    details=detail.get("details") or {"b2b_code": code},
-                ) from None
-            # B2B already applied this idempotency_key — treat as successful delivery.
-            if code in {"DUPLICATE_EVENT", "duplicate_event"}:
-                event.delivered = True
-                event.delivered_at = _now()
-                db.commit()
-                db.refresh(event)
-                db.refresh(card)
-                return event
-        raise _http_error(500, "B2B_EVENT_FAILED", "Could not deliver moderation decision to B2B") from None
-    except Exception:
-        db.rollback()
-        raise _http_error(500, "B2B_EVENT_FAILED", "Could not deliver moderation decision to B2B") from None
-
-    event.delivered = True
-    event.delivered_at = _now()
+    # Separate txn: decision + exact outbound body survive a lost HTTP response.
     db.commit()
     db.refresh(event)
     db.refresh(card)
-    return event
+
+    return _deliver_persisted_event(db, card, event)
+
+
+def _complete_undelivered_or_none(
+    db: Session,
+    card: ModerationCard,
+    *,
+    moderator_id: str,
+    event_type: str,
+    expected_status: str,
+    via_ticket: bool,
+    protocol_response: bool,
+    approve: bool = False,
+) -> dict | None:
+    """Retry path: same decision already persisted with delivered=false — reuse exact body/key/occurred_at."""
+    if card.status != expected_status:
+        return None
+    if card.assigned_moderator_id != moderator_id:
+        codes = _decision_codes(via_ticket=via_ticket)
+        raise _http_error(
+            409 if via_ticket else 403,
+            codes["not_assigned"],
+            "This moderation card is not assigned to you",
+        )
+    event = _find_undelivered_event(db, card, event_type)
+    if event is None:
+        return None
+    _deliver_persisted_event(db, card, event)
+    if protocol_response:
+        return serialize_ticket(card, protocol=True)
+    return serialize_product_decision(card)
 
 
 def approve_card(
@@ -280,6 +363,20 @@ def approve_card(
         get_card_by_id(db, ticket_id) if ticket_id else get_card_by_product(db, product_id or ""),
         via_ticket=via_ticket,
     )
+    # Lost-response retry: card already MODERATED with undelivered MODERATED event.
+    completed = _complete_undelivered_or_none(
+        db,
+        card,
+        moderator_id=moderator_id,
+        event_type="MODERATED",
+        expected_status=ModerationCard.Status.MODERATED,
+        via_ticket=via_ticket,
+        protocol_response=protocol_response,
+        approve=True,
+    )
+    if completed is not None:
+        return completed
+
     _assert_decision_preconditions(card, moderator_id, approve=True, via_ticket=via_ticket)
     if not has_skus(card.json_after or {}):
         raise _http_error(409, "NO_SKUS", "Product has no SKUs, cannot approve")
@@ -344,6 +441,20 @@ def decline_card(
         get_card_by_id(db, ticket_id) if ticket_id else get_card_by_product(db, product_id or ""),
         via_ticket=via_ticket,
     )
+    # Lost-response retry for soft or hard block (both emit BLOCKED outbound).
+    for expected in (ModerationCard.Status.HARD_BLOCKED, ModerationCard.Status.BLOCKED):
+        completed = _complete_undelivered_or_none(
+            db,
+            card,
+            moderator_id=moderator_id,
+            event_type="BLOCKED",
+            expected_status=expected,
+            via_ticket=via_ticket,
+            protocol_response=protocol_response,
+        )
+        if completed is not None:
+            return completed
+
     _assert_decision_preconditions(card, moderator_id, via_ticket=via_ticket)
 
     reason = resolve_blocking_reason(db, payload)

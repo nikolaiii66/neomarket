@@ -37,8 +37,9 @@ class ErrorBody(BaseModel):
 
 
 class ApproveRequest(BaseModel):
-    moderator_comment: str | None = None
-    comment: str | None = None
+    # OpenAPI / arbiter: approve comment maxLength 2000 → 400 VALIDATION_ERROR.
+    moderator_comment: str | None = Field(default=None, max_length=2000)
+    comment: str | None = Field(default=None, max_length=2000)
 
 
 class FieldReportIn(BaseModel):
