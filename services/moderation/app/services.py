@@ -211,41 +211,47 @@ def deliver_moderation_event(event: OutgoingModerationEvent, payload: dict) -> N
         )
 
 
-def _find_undelivered_event(
-    db: Session, card: ModerationCard, event_type: str
-) -> OutgoingModerationEvent | None:
+def _find_undelivered_event(db: Session, card: ModerationCard) -> OutgoingModerationEvent | None:
     return db.scalar(
         select(OutgoingModerationEvent)
         .where(
             OutgoingModerationEvent.card_id == card.id,
-            OutgoingModerationEvent.event_type == event_type,
             OutgoingModerationEvent.delivered.is_(False),
         )
         .order_by(OutgoingModerationEvent.created_at.desc())
     )
 
 
-def _revert_undelivered_decision(
-    db: Session, card: ModerationCard, event: OutgoingModerationEvent
-) -> None:
-    """Seller edit refused the outbound decision: drop undelivered event and reopen IN_REVIEW."""
-    db.delete(event)
-    card.status = ModerationCard.Status.IN_REVIEW
-    card.decision_at = None
-    card.decision_comment = ""
-    card.blocking_reason_id = None
-    card.field_reports = []
-    card.updated_at = _now()
-    db.commit()
-    db.refresh(card)
+def _supersede_undelivered(db: Session, card: ModerationCard) -> None:
+    """Drop all undelivered outbound rows for this card (decision changed or PRODUCT_EDITED)."""
+    rows = list(
+        db.scalars(
+            select(OutgoingModerationEvent).where(
+                OutgoingModerationEvent.card_id == card.id,
+                OutgoingModerationEvent.delivered.is_(False),
+            )
+        ).all()
+    )
+    for row in rows:
+        db.delete(row)
+    db.flush()
 
 
-def _mark_event_delivered(db: Session, event: OutgoingModerationEvent, card: ModerationCard) -> None:
-    event.delivered = True
-    event.delivered_at = _now()
-    db.commit()
-    db.refresh(event)
-    db.refresh(card)
+def _decision_fingerprint(event_type: str, payload: dict) -> dict:
+    """Comparable decision identity (excludes idempotency_key / occurred_at / expected_updated_at)."""
+    keys = ("event_type", "moderator_id", "moderator_comment", "blocking_reason_id", "hard_block", "field_reports")
+    fp = {"event_type": event_type}
+    for key in keys:
+        if key == "event_type":
+            continue
+        if key in payload:
+            fp[key] = payload[key]
+    return fp
+
+
+def _same_decision(event: OutgoingModerationEvent, event_type: str, payload: dict) -> bool:
+    saved = event.payload or {}
+    return _decision_fingerprint(event.event_type, saved) == _decision_fingerprint(event_type, payload)
 
 
 def _product_edited_http_error(exc: httpx.HTTPStatusError) -> HTTPException | None:
@@ -267,86 +273,319 @@ def _product_edited_http_error(exc: httpx.HTTPStatusError) -> HTTPException | No
     )
 
 
-def _deliver_persisted_event(
-    db: Session, card: ModerationCard, event: OutgoingModerationEvent
-) -> OutgoingModerationEvent:
-    """HTTP after outbound row is already committed (key+exact body+delivered=false).
+def _release_decision_lease(db: Session, card: ModerationCard, event_id: str) -> None:
+    db.execute(
+        update(ModerationCard)
+        .where(ModerationCard.id == card.id, ModerationCard.decision_lease == event_id)
+        .values(decision_lease=None, updated_at=_now())
+        .execution_options(synchronize_session=False)
+    )
 
-    Ambiguous failure keeps the undelivered row for same-body retry. Definitive
-    product_edited_pending reverts the local decision. B2B 204 completes the ticket.
-    Dead branch: 409 DUPLICATE_EVENT — B2B moderation events ack duplicates as 204.
-    """
-    request_payload = event.payload
+
+def _clear_inflight(db: Session, card: ModerationCard, event: OutgoingModerationEvent) -> None:
+    event.inflight = False
+    _release_decision_lease(db, card, event.id)
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+
+
+def _wait_for_decision_slot(
+    db: Session,
+    card: ModerationCard,
+    *,
+    moderator_id: str,
+    approve: bool,
+    via_ticket: bool,
+) -> OutgoingModerationEvent | None:
+    """Wait until no delivery lease is held, then return any remaining undelivered event."""
+    import time
+
+    for _ in range(200):
+        db.expire_all()
+        fresh = db.get(ModerationCard, card.id)
+        if fresh is None:
+            raise _http_error(404, _decision_codes(via_ticket=via_ticket)["not_found"], "Product not found")
+        card = fresh
+        _assert_decision_preconditions(card, moderator_id, approve=approve, via_ticket=via_ticket)
+        if card.decision_lease is None:
+            return _find_undelivered_event(db, card)
+        lease_event = db.get(OutgoingModerationEvent, card.decision_lease)
+        # Stale lease only when the bound outbound row finished (not mid-bind token UUID).
+        if lease_event is not None and (lease_event.delivered or not lease_event.inflight):
+            _release_decision_lease(db, card, card.decision_lease)
+            db.commit()
+            continue
+        time.sleep(0.05)
+    # Last chance: surface final card state rather than a naked 503.
+    db.expire_all()
+    card = db.get(ModerationCard, card.id)  # type: ignore[assignment]
+    _assert_decision_preconditions(card, moderator_id, approve=approve, via_ticket=via_ticket)
+    raise _http_error(503, "B2B_EVENT_FAILED", "Another moderation decision is still in flight")
+
+
+def _acquire_decision_lease(db: Session, card: ModerationCard, event_id: str) -> bool:
+    """CAS: only one in-flight delivery per IN_REVIEW card (status unchanged). Commits so waiters see it."""
+    claimed = db.execute(
+        update(ModerationCard)
+        .where(
+            ModerationCard.id == card.id,
+            ModerationCard.status == ModerationCard.Status.IN_REVIEW,
+            ModerationCard.decision_lease.is_(None),
+        )
+        .values(decision_lease=event_id, updated_at=_now())
+        .execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
+        db.rollback()
+        return False
+    db.commit()
+    db.refresh(card)
+    return True
+def _finalize_card_after_delivery(
+    db: Session,
+    card: ModerationCard,
+    event: OutgoingModerationEvent,
+    *,
+    target_status: str,
+    decision_comment: str,
+    blocking_reason_id: str | None,
+    field_reports: list,
+    moderator_id: str,
+    approve: bool,
+    via_ticket: bool,
+) -> None:
+    """Txn2 after B2B 2xx: CAS IN_REVIEW → final status + mark delivered. Card was never finalized early."""
+    claimed = db.execute(
+        update(ModerationCard)
+        .where(
+            ModerationCard.id == card.id,
+            ModerationCard.status == ModerationCard.Status.IN_REVIEW,
+            ModerationCard.assigned_moderator_id == moderator_id,
+            ModerationCard.decision_lease == event.id,
+        )
+        .values(
+            status=target_status,
+            decision_at=_now(),
+            decision_comment=decision_comment,
+            blocking_reason_id=blocking_reason_id,
+            decision_lease=None,
+            updated_at=_now(),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
+        event.inflight = False
+        _release_decision_lease(db, card, event.id)
+        db.commit()
+        db.refresh(card)
+        _assert_decision_preconditions(card, moderator_id, approve=approve, via_ticket=via_ticket)
+        raise _http_error(
+            409,
+            _decision_codes(via_ticket=via_ticket)["wrong_status"],
+            "Product is not in review status",
+        )
+    db.refresh(card)
+    card.field_reports = field_reports
+    event.delivered = True
+    event.delivered_at = _now()
+    event.inflight = False
+    db.commit()
+    db.refresh(event)
+    db.refresh(card)
+
+
+def _deliver_and_finalize(
+    db: Session,
+    card: ModerationCard,
+    event: OutgoingModerationEvent,
+    *,
+    target_status: str,
+    decision_comment: str,
+    blocking_reason_id: str | None,
+    field_reports: list,
+    moderator_id: str,
+    approve: bool,
+    via_ticket: bool,
+) -> None:
+    """HTTP after outbound row is committed (card still IN_REVIEW). Finalize only on 2xx/204."""
+    request_payload = {k: v for k, v in (event.payload or {}).items() if not str(k).startswith("_")}
     try:
         deliver_moderation_event(event, request_payload)
     except httpx.HTTPStatusError as exc:
         edited = _product_edited_http_error(exc)
         if edited is not None:
-            _revert_undelivered_decision(db, card, event)
+            event_id = event.id
+            _release_decision_lease(db, card, event_id)
+            _supersede_undelivered(db, card)
+            db.commit()
             raise edited from None
-        # Keep undelivered for lost-response / 5xx / other 409 — retry same body/key/occurred_at.
+        _clear_inflight(db, card, event)
         raise _http_error(500, "B2B_EVENT_FAILED", "Could not deliver moderation decision to B2B") from None
     except Exception:
+        _clear_inflight(db, card, event)
         raise _http_error(500, "B2B_EVENT_FAILED", "Could not deliver moderation decision to B2B") from None
 
-    _mark_event_delivered(db, event, card)
-    return event
+    _finalize_card_after_delivery(
+        db,
+        card,
+        event,
+        target_status=target_status,
+        decision_comment=decision_comment,
+        blocking_reason_id=blocking_reason_id,
+        field_reports=field_reports,
+        moderator_id=moderator_id,
+        approve=approve,
+        via_ticket=via_ticket,
+    )
 
 
-def send_moderation_event(db: Session, card: ModerationCard, payload: dict, event_type: str) -> OutgoingModerationEvent:
-    """Persist outbound event in its own txn before HTTP so lost responses can retry the same key."""
-    event = OutgoingModerationEvent(card_id=card.id, event_type=event_type, payload={}, delivered=False)
+def _bind_lease_to_event(db: Session, card: ModerationCard, lease_token: str, event_id: str) -> None:
+    db.execute(
+        update(ModerationCard)
+        .where(ModerationCard.id == card.id, ModerationCard.decision_lease == lease_token)
+        .values(decision_lease=event_id, updated_at=_now())
+        .execution_options(synchronize_session=False)
+    )
+
+
+def _persist_outbound_event(
+    db: Session,
+    card: ModerationCard,
+    *,
+    event_type: str,
+    payload: dict,
+    target_status: str,
+) -> OutgoingModerationEvent:
+    """Create outbound row while caller holds decision_lease. Card stays IN_REVIEW."""
+    from uuid import uuid4 as _uuid4
+
+    event = OutgoingModerationEvent(
+        card_id=card.id,
+        event_type=event_type,
+        payload={},
+        delivered=False,
+        inflight=True,
+        idempotency_key=str(_uuid4()),
+    )
     db.add(event)
     db.flush()
-
     request_payload = {
         **payload,
         "idempotency_key": event.idempotency_key,
         "occurred_at": _now().isoformat(),
+        "_target_status": target_status,
     }
-    # Echo B2B product.updated_at from the reviewed snapshot (same clock domain) for CAS — not Moderation wall clock.
     if event_type == "MODERATED":
         snap = card.json_after or {}
         reviewed = snap.get("updated_at")
         if isinstance(reviewed, str) and reviewed.strip():
             request_payload["expected_updated_at"] = reviewed
     event.payload = request_payload
-    # Separate txn: decision + exact outbound body survive a lost HTTP response.
-    db.commit()
-    db.refresh(event)
-    db.refresh(card)
-
-    return _deliver_persisted_event(db, card, event)
+    return event
 
 
-def _complete_undelivered_or_none(
+def _execute_decision(
     db: Session,
     card: ModerationCard,
     *,
     moderator_id: str,
     event_type: str,
-    expected_status: str,
+    payload: dict,
+    target_status: str,
+    decision_comment: str,
+    blocking_reason_id: str | None,
+    field_reports: list,
+    approve: bool,
     via_ticket: bool,
-    protocol_response: bool,
-    approve: bool = False,
-) -> dict | None:
-    """Retry path: same decision already persisted with delivered=false — reuse exact body/key/occurred_at."""
-    if card.status != expected_status:
-        return None
-    if card.assigned_moderator_id != moderator_id:
-        codes = _decision_codes(via_ticket=via_ticket)
-        raise _http_error(
-            409 if via_ticket else 403,
-            codes["not_assigned"],
-            "This moderation card is not assigned to you",
-        )
-    event = _find_undelivered_event(db, card, event_type)
-    if event is None:
-        return None
-    _deliver_persisted_event(db, card, event)
-    if protocol_response:
-        return serialize_ticket(card, protocol=True)
-    return serialize_product_decision(card)
+) -> None:
+    """IN_REVIEW until B2B 2xx. Acquire lease before outbound insert so only one peer can HTTP."""
+    from uuid import uuid4 as _uuid4
+
+    for _attempt in range(8):
+        db.refresh(card)
+        _assert_decision_preconditions(card, moderator_id, approve=approve, via_ticket=via_ticket)
+        if card.decision_lease is not None:
+            _wait_for_decision_slot(
+                db, card, moderator_id=moderator_id, approve=approve, via_ticket=via_ticket
+            )
+            _assert_decision_preconditions(card, moderator_id, approve=approve, via_ticket=via_ticket)
+
+        existing = _find_undelivered_event(db, card)
+        lease_token = str(_uuid4())
+        if not _acquire_decision_lease(db, card, lease_token):
+            continue
+
+        event: OutgoingModerationEvent | None = None
+        try:
+            if existing is not None and _same_decision(existing, event_type, payload):
+                event = existing
+                event.inflight = True
+                _bind_lease_to_event(db, card, lease_token, event.id)
+                db.commit()
+                db.refresh(event)
+                db.refresh(card)
+            else:
+                if existing is not None:
+                    _supersede_undelivered(db, card)
+                event = _persist_outbound_event(
+                    db, card, event_type=event_type, payload=payload, target_status=target_status
+                )
+                _bind_lease_to_event(db, card, lease_token, event.id)
+                db.commit()
+                db.refresh(event)
+                db.refresh(card)
+
+            _deliver_and_finalize(
+                db,
+                card,
+                event,
+                target_status=target_status,
+                decision_comment=decision_comment,
+                blocking_reason_id=blocking_reason_id,
+                field_reports=field_reports,
+                moderator_id=moderator_id,
+                approve=approve,
+                via_ticket=via_ticket,
+            )
+            return
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            if exc.status_code == 409 and detail.get("code") in {
+                "TICKET_WRONG_STATUS",
+                "PRODUCT_WRONG_STATUS",
+            }:
+                try:
+                    _release_decision_lease(db, card, lease_token)
+                    if event is not None:
+                        _release_decision_lease(db, card, event.id)
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                db.expire_all()
+                db.refresh(card)
+                _assert_decision_preconditions(
+                    card, moderator_id, approve=approve, via_ticket=via_ticket
+                )
+                continue
+            raise
+        except Exception:
+            try:
+                _release_decision_lease(db, card, lease_token)
+                if event is not None:
+                    _release_decision_lease(db, card, event.id)
+                db.commit()
+            except Exception:
+                db.rollback()
+            raise
+
+    _assert_decision_preconditions(card, moderator_id, approve=approve, via_ticket=via_ticket)
+    raise _http_error(
+        409,
+        _decision_codes(via_ticket=via_ticket)["wrong_status"],
+        "Product is not in review status",
+    )
 
 
 def approve_card(
@@ -363,43 +602,31 @@ def approve_card(
         get_card_by_id(db, ticket_id) if ticket_id else get_card_by_product(db, product_id or ""),
         via_ticket=via_ticket,
     )
-    # Lost-response retry: card already MODERATED with undelivered MODERATED event.
-    completed = _complete_undelivered_or_none(
-        db,
-        card,
-        moderator_id=moderator_id,
-        event_type="MODERATED",
-        expected_status=ModerationCard.Status.MODERATED,
-        via_ticket=via_ticket,
-        protocol_response=protocol_response,
-        approve=True,
-    )
-    if completed is not None:
-        return completed
-
     _assert_decision_preconditions(card, moderator_id, approve=True, via_ticket=via_ticket)
     if not has_skus(card.json_after or {}):
         raise _http_error(409, "NO_SKUS", "Product has no SKUs, cannot approve")
 
-    _claim_decision(
-        db, card, moderator_id, ModerationCard.Status.MODERATED, approve=True, via_ticket=via_ticket
-    )
-    card.decision_at = _now()
-    # Absent → DB "" (column NOT NULL) but B2B gets null; explicit "" stays "" end-to-end.
-    # Never strip / or-None for this field.
-    card.decision_comment = "" if comment is None else comment
-    card.blocking_reason_id = None
-    card.field_reports = []
-    card.updated_at = _now()
-    db.flush()
-
+    # Absent → B2B null; explicit "" stays "". Never strip. Card decision_* applied only after 2xx.
+    decision_comment = "" if comment is None else comment
     event_payload = {
         "product_id": card.product_id,
         "event_type": "MODERATED",
         "moderator_id": card.assigned_moderator_id,
         "moderator_comment": comment,
     }
-    send_moderation_event(db, card, event_payload, "MODERATED")
+    _execute_decision(
+        db,
+        card,
+        moderator_id=moderator_id,
+        event_type="MODERATED",
+        payload=event_payload,
+        target_status=ModerationCard.Status.MODERATED,
+        decision_comment=decision_comment,
+        blocking_reason_id=None,
+        field_reports=[],
+        approve=True,
+        via_ticket=via_ticket,
+    )
 
     if protocol_response:
         return serialize_ticket(card, protocol=True)
@@ -441,34 +668,14 @@ def decline_card(
         get_card_by_id(db, ticket_id) if ticket_id else get_card_by_product(db, product_id or ""),
         via_ticket=via_ticket,
     )
-    # Lost-response retry for soft or hard block (both emit BLOCKED outbound).
-    for expected in (ModerationCard.Status.HARD_BLOCKED, ModerationCard.Status.BLOCKED):
-        completed = _complete_undelivered_or_none(
-            db,
-            card,
-            moderator_id=moderator_id,
-            event_type="BLOCKED",
-            expected_status=expected,
-            via_ticket=via_ticket,
-            protocol_response=protocol_response,
-        )
-        if completed is not None:
-            return completed
-
     _assert_decision_preconditions(card, moderator_id, via_ticket=via_ticket)
 
     reason = resolve_blocking_reason(db, payload)
     field_reports = normalize_field_reports(payload.get("field_reports"))
-
-    _claim_decision(
-        db,
-        card,
-        moderator_id,
-        ModerationCard.Status.HARD_BLOCKED if reason.hard_block else ModerationCard.Status.BLOCKED,
-        via_ticket=via_ticket,
+    target_status = (
+        ModerationCard.Status.HARD_BLOCKED if reason.hard_block else ModerationCard.Status.BLOCKED
     )
-    card.decision_at = _now()
-    # Absent → B2B null (DB ""); explicit "" stays "". Never strip / or-None.
+
     if "moderator_comment" in payload:
         raw = payload["moderator_comment"]
         b2b_comment = None if raw is None else str(raw)
@@ -477,11 +684,7 @@ def decline_card(
         b2b_comment = None if raw is None else str(raw)
     else:
         b2b_comment = None
-    card.decision_comment = "" if b2b_comment is None else b2b_comment
-    card.blocking_reason_id = reason.id
-    card.field_reports = field_reports
-    card.updated_at = _now()
-    db.flush()
+    decision_comment = "" if b2b_comment is None else b2b_comment
 
     event_payload = {
         "product_id": card.product_id,
@@ -492,7 +695,19 @@ def decline_card(
         "hard_block": reason.hard_block,
         "field_reports": b2b_field_reports(field_reports),
     }
-    send_moderation_event(db, card, event_payload, "BLOCKED")
+    _execute_decision(
+        db,
+        card,
+        moderator_id=moderator_id,
+        event_type="BLOCKED",
+        payload=event_payload,
+        target_status=target_status,
+        decision_comment=decision_comment,
+        blocking_reason_id=reason.id,
+        field_reports=field_reports,
+        approve=False,
+        via_ticket=via_ticket,
+    )
 
     if protocol_response:
         return serialize_ticket(card, protocol=True)
@@ -631,6 +846,7 @@ def handle_product_event(db: Session, payload: dict) -> dict:
 
     if event_type == "EDITED" and card is not None:
         # Conditional write: a hard block committed in the meantime is never reset by a late EDITED.
+        # IN_REVIEW + undelivered: reset to PENDING and supersede the outbound decision.
         reset = db.execute(
             update(ModerationCard)
             .where(
@@ -642,6 +858,10 @@ def handle_product_event(db: Session, payload: dict) -> dict:
                 assigned_moderator_id=None,
                 claimed_at=None,
                 claim_expires_at=None,
+                decision_at=None,
+                decision_lease=None,
+                decision_comment="",
+                blocking_reason_id=None,
                 updated_at=_now(),
             )
             .execution_options(synchronize_session=False)
@@ -650,9 +870,11 @@ def handle_product_event(db: Session, payload: dict) -> dict:
             db.commit()
             return {"status": "ignored_hard_blocked"}
         db.refresh(card)
+        _supersede_undelivered(db, card)
         card.json_before = card.json_after
         card.json_after = event_payload.get("json_after") or event_payload.get("product") or card.json_after
         card.kind = ModerationCard.Kind.EDIT
+        card.field_reports = []
         db.commit()
         return {"status": "accepted"}
 

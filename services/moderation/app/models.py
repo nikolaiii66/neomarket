@@ -73,6 +73,8 @@ class ModerationCard(Base):
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     claim_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     decision_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Outbound delivery lease (event id) — held while HTTP is in flight; status stays IN_REVIEW.
+    decision_lease: Mapped[str | None] = mapped_column(String(36), nullable=True)
     decision_comment: Mapped[str] = mapped_column(Text, default="", nullable=False)
     json_before_text: Mapped[str | None] = mapped_column("json_before", Text, nullable=True)
     json_after_text: Mapped[str] = mapped_column("json_after", Text, default="{}", nullable=False)
@@ -124,6 +126,8 @@ class OutgoingModerationEvent(Base):
     event_type: Mapped[str] = mapped_column(String(32), nullable=False)
     payload_text: Mapped[str] = mapped_column("payload", Text, default="{}", nullable=False)
     delivered: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # True while HTTP to B2B is in progress — concurrent different decisions wait (card stays IN_REVIEW).
+    inflight: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
