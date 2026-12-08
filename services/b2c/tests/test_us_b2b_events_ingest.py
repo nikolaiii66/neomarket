@@ -173,3 +173,26 @@ def test_concurrent_duplicate_event_returns_409_not_integrity_error(
     assert again.status_code == 409, again.text
     assert again.json()["code"] == "DUPLICATE_EVENT"
     assert "IntegrityError" not in again.text
+
+@pytest.mark.parametrize(
+    "occurred_at",
+    [
+        "2024-01-01T12:00Z",  # no seconds
+        "2024-01-01T12:00:00",  # no tz
+        "2024-13-01T12:00:00Z",  # month 13
+        "2024-01-01T25:00:00Z",  # hour 25
+        "2024-01-01",
+        1700000000,
+    ],
+)
+def test_occurred_at_invalid_rfc3339_returns_400(client, seeded_catalog, occurred_at):
+    """Regex + fromisoformat + tz: month 13 / hour 25 / no seconds → 400."""
+    sku = seeded_catalog["skus"][0]
+    body = _event(
+        "SKU_OUT_OF_STOCK",
+        {"sku_id": sku.id, "product_id": sku.product_id, "available_quantity": 0},
+    )
+    body["occurred_at"] = occurred_at
+    response = client.post("/api/v1/b2b/events", headers=SERVICE_HEADERS, json=body)
+    assert response.status_code == 400
+    assert response.json()["code"] == "INVALID_REQUEST"

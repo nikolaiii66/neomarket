@@ -683,16 +683,18 @@ def create_order(
     except HTTPException as exc:
         detail = exc.detail if isinstance(exc.detail, dict) else {}
         if exc.status_code == 409 and detail.get("code") == "RESERVE_FAILED":
-            # Definite refusal — no live hold.
-            _clear_pending_reserve(db, order_id)
+            if record_status != "IN_FLIGHT":
+                _clear_pending_reserve(db, order_id)
             raise
-        # Uncertain (503 / transport): B2B may have reserved — leave ledger, due immediately.
         _mark_pending_reserve_due(db, order_id)
+        if record_status == "IN_FLIGHT":
+            return _wait_for_same_key_order(db, idempotency_key, buyer_id, req_hash)
         raise
     except Exception:
         _mark_pending_reserve_due(db, order_id)
         raise
 
+    remembered_epoch = _reserve_epoch(db, order_id)
     claim_retries = 0
     while True:
         now = datetime.now(timezone.utc)
@@ -700,6 +702,7 @@ def create_order(
         if pending is not None and pending.state == PendingReserveRelease.STATE_RELEASING:
             db.rollback()
             return _wait_for_same_key_order(db, idempotency_key, buyer_id, req_hash)
+        # Prefer saved pending snapshot (winner may have written it); never invent from a post-reserve cart.
         lines = json.loads((pending.items_json if pending is not None else None) or json.dumps(line_snapshot))
         order = Order(
             id=order_id,
@@ -737,7 +740,6 @@ def create_order(
                     image_url=line.get("image_url"),
                 )
             )
-        # Clear cart by snapshot SKUs — do not re-read cart for pricing/quantities after reserve.
         snap_skus = {str(line["sku_id"]) for line in lines}
         for cart_line in list(db.scalars(_cart_query(buyer_id, None)).all()):
             if cart_line.sku_id in snap_skus:
@@ -745,7 +747,6 @@ def create_order(
         order.subtotal = subtotal
         order.total = subtotal
         db.add(order)
-        # Same transaction: claim HELD pending only (worker owns RELEASING).
         claimed = db.execute(
             delete(PendingReserveRelease)
             .where(
@@ -756,25 +757,32 @@ def create_order(
         )
         if claimed.rowcount != 1:
             db.rollback()
+            # Mid-flight loser: winner may already have committed — never bump epoch / re-reserve blindly.
+            replay = _replay_if_created(db, idempotency_key, buyer_id, req_hash)
+            if replay is not None:
+                return replay
             pending_now = db.get(PendingReserveRelease, order_id)
             if pending_now is not None and pending_now.state == PendingReserveRelease.STATE_RELEASING:
                 return _wait_for_same_key_order(db, idempotency_key, buyer_id, req_hash)
-            # Worker already released the hold — never commit an order without a live reserve.
-            if claim_retries >= 1:
-                raise _err(409, "RESERVE_FAILED", "Could not reserve stock for the order")
-            claim_retries += 1
-            _bump_reserve_epoch(db, order_id, sync_pending=True)
-            _record_pending_reserve(db, order_id, line_snapshot)
-            try:
-                _perform_reserve(db, b2b, idempotency_key, order_id, reserve_items)
-            except HTTPException as exc:
-                detail = exc.detail if isinstance(exc.detail, dict) else {}
-                if exc.status_code == 409 and detail.get("code") == "RESERVE_FAILED":
-                    _clear_pending_reserve(db, order_id)
+            current_epoch = _reserve_epoch(db, order_id)
+            if current_epoch > remembered_epoch:
+                # Epoch grew (confirmed release elsewhere) — safe to reserve once under the new epoch.
+                if claim_retries >= 1:
+                    raise _err(409, "RESERVE_FAILED", "Could not reserve stock for the order")
+                claim_retries += 1
+                remembered_epoch = current_epoch
+                _record_pending_reserve(db, order_id, line_snapshot)
+                try:
+                    _perform_reserve(db, b2b, idempotency_key, order_id, reserve_items)
+                except HTTPException as exc:
+                    detail = exc.detail if isinstance(exc.detail, dict) else {}
+                    if exc.status_code == 409 and detail.get("code") == "RESERVE_FAILED":
+                        _clear_pending_reserve(db, order_id)
+                        raise
+                    _mark_pending_reserve_due(db, order_id)
                     raise
-                _mark_pending_reserve_due(db, order_id)
-                raise
-            continue
+                continue
+            return _wait_for_same_key_order(db, idempotency_key, buyer_id, req_hash)
         try:
             db.commit()
         except IntegrityError:
@@ -783,16 +791,18 @@ def create_order(
             if winner is None:
                 _release_reservation(db, b2b, order_id, reserve_items)
                 raise
-            # Winner owns the order_id hold; drop our pending if still present.
-            _clear_pending_reserve(db, order_id)
+            # Delete pending only if same epoch as our attempt; other epoch → overdue for worker.
+            pending_left = db.get(PendingReserveRelease, order_id)
+            if pending_left is not None and int(pending_left.epoch or 0) == remembered_epoch:
+                _clear_pending_reserve(db, order_id)
+            elif pending_left is not None:
+                _mark_pending_reserve_due(db, order_id)
             return _replay_existing(db, winner, buyer_id, req_hash)
         except Exception:
             db.rollback()
-            # Failed order write: keep pending overdue for worker (do not drop the outbox).
             _release_reservation(db, b2b, order_id, reserve_items)
             raise
         return serialize_order(_load_order(db, order_id)), 201  # type: ignore[arg-type]
-
 
 def _perform_reserve(
     db: Session, b2b: B2BClient, idempotency_key: str, order_id: str, reserve_items: list[dict]
@@ -859,24 +869,27 @@ def _reserve_items_from_snapshot(lines: list[dict]) -> list[dict]:
 
 
 def _wait_for_same_key_order(
-    db: Session, idempotency_key: str, buyer_id: str, req_hash: str, *, attempts: int = 8
+    db: Session, idempotency_key: str, buyer_id: str, req_hash: str
 ) -> tuple[dict, int]:
-    """Concurrent same-key: wait for winner's order; never invent a cart error."""
+    """Concurrent same-key: wait ≥ 2×B2B timeout for winner's order; never invent a cart error."""
     import time
 
-    for _ in range(attempts):
+    from app.config import settings
+
+    deadline = time.monotonic() + max(2.0 * float(settings.b2b_timeout_seconds), 1.0)
+    while time.monotonic() < deadline:
         replay = _replay_if_created(db, idempotency_key, buyer_id, req_hash)
         if replay is not None:
             return replay
         time.sleep(0.05)
-    raise _err(503, "B2B_UNAVAILABLE", "Checkout in progress for this idempotency key; retry")
+    raise _err(503, "SERVICE_UNAVAILABLE", "Checkout in progress for this idempotency key; retry")
 
 
 def _record_pending_reserve(db: Session, order_id: str, items: list[dict]) -> str:
     """Commit pending-reserve outbox in the request session before reserve.
 
-    Returns ``OK`` | ``NEWER`` | ``RELEASING`` | ``CONFLICT``.
-    ON CONFLICT DO NOTHING: concurrent first insert for the same order_id does not IntegrityError.
+    Returns ``OK`` | ``NEWER`` | ``RELEASING`` | ``CONFLICT`` | ``IN_FLIGHT``.
+    Do not overwrite an existing HELD row for the same epoch (mid-flight peer owns the snapshot).
     """
     from app.config import settings
 
@@ -889,9 +902,16 @@ def _record_pending_reserve(db: Session, order_id: str, items: list[dict]) -> st
             db.commit()
             return "RELEASING"
         if int(row.epoch or 0) > epoch:
-            # Worker (or another attempt) already tracks a newer epoch — do not clobber.
             db.commit()
             return "NEWER"
+        if (
+            row.state == PendingReserveRelease.STATE_HELD
+            and int(row.epoch or 0) == epoch
+            and (row.items_json or "[]") not in {"", "[]"}
+        ):
+            # Peer already recorded this epoch's snapshot — do not clobber; build order from saved.
+            db.commit()
+            return "IN_FLIGHT"
         row.items_json = json.dumps(items)
         row.epoch = epoch
         row.state = PendingReserveRelease.STATE_HELD
@@ -900,7 +920,6 @@ def _record_pending_reserve(db: Session, order_id: str, items: list[dict]) -> st
         row.created_at = now
         db.commit()
         return "OK"
-
     row = PendingReserveRelease(
         order_id=order_id,
         items_json=json.dumps(items),
@@ -1146,11 +1165,22 @@ def retry_cancel_unreserve(db: Session, b2b: B2BClient, order_id: str, *, claim:
         )
         db.commit()
         return serialize_order(_load_order_for_cancel(db, order_id))  # type: ignore[arg-type]
-    order.status = "CANCELLED"
-    order.updated_at = datetime.now(timezone.utc)
-    order.cancel_next_retry_at = None
-    append_status_history(order, "CANCELLED", reason=order.cancel_reason)
-    db.commit()
+    finalized = db.execute(
+        update(Order)
+        .where(Order.id == order_id, Order.status == "CANCEL_PENDING")
+        .values(
+            status="CANCELLED",
+            updated_at=datetime.now(timezone.utc),
+            cancel_next_retry_at=None,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if finalized.rowcount == 1:
+        db.refresh(order)
+        append_status_history(order, "CANCELLED", reason=order.cancel_reason)
+        db.commit()
+    else:
+        db.rollback()
     return serialize_order(_load_order_for_cancel(db, order_id))  # type: ignore[arg-type]
 
 
@@ -1207,9 +1237,12 @@ def cancel_order(
             details={"current_status": order.status},
         )
 
+    from app.config import settings
+
     items = [{"sku_id": i.sku_id, "quantity": i.quantity} for i in order.items]
     now = datetime.now(timezone.utc)
-    # Atomic claim: only one concurrent cancel wins CANCEL_PENDING (+ history for winner only).
+    # Cover the in-flight buyer unreserve so the worker does not double-unreserve.
+    lease_until = now + timedelta(seconds=float(settings.b2b_timeout_seconds) + 1.0)
     claimed = db.execute(
         update(Order)
         .where(
@@ -1222,9 +1255,7 @@ def cancel_order(
             cancel_reason=reason,
             updated_at=now,
             cancel_attempts=0,
-            # Due immediately so worker can retry after a failed first unreserve.
-            # Worker claim then pushes cancel_next_retry_at into the future (backoff).
-            cancel_next_retry_at=None,
+            cancel_next_retry_at=lease_until,
         )
         .execution_options(synchronize_session=False)
     )
@@ -1246,22 +1277,32 @@ def cancel_order(
         b2b.unreserve(order_id=order.id, items=items)
         outcome = "CANCELLED"
     except HTTPException as exc:
-        # Reserve still in B2B (including partial MISMATCH): stay CANCEL_PENDING.
-        # Already-gone (all RESERVATION_NOT_FOUND) is treated as success inside B2BClient.unreserve.
         logger.error(
             "unreserve failed for order %s → CANCEL_PENDING: %s",
             order.id,
             getattr(exc, "detail", exc),
         )
         outcome = "CANCEL_PENDING"
+        # Allow worker to pick up immediately after buyer-side failure.
+        order.cancel_next_retry_at = datetime.now(timezone.utc)
+        db.commit()
     if outcome == "CANCELLED":
-        order.status = "CANCELLED"
-        order.updated_at = datetime.now(timezone.utc)
-        order.cancel_next_retry_at = None
-        if reason is not None:
-            order.cancel_reason = reason
-        append_status_history(order, "CANCELLED", reason=order.cancel_reason)
-
+        finalized = db.execute(
+            update(Order)
+            .where(Order.id == order_id, Order.status == "CANCEL_PENDING")
+            .values(
+                status="CANCELLED",
+                updated_at=datetime.now(timezone.utc),
+                cancel_next_retry_at=None,
+                cancel_reason=reason if reason is not None else order.cancel_reason,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if finalized.rowcount == 1:
+            db.refresh(order)
+            append_status_history(order, "CANCELLED", reason=order.cancel_reason)
+        else:
+            db.refresh(order)
     if restore_cart and order.status == "CANCELLED":
         for item in order.items:
             existing = db.scalar(
@@ -1363,8 +1404,9 @@ def handle_b2b_event(db: Session, payload: dict[str, Any]) -> dict:
     occurred_raw = payload.get("occurred_at")
     if not occurred_raw:
         raise _err(400, "INVALID_REQUEST", "occurred_at is required")
-    # Same strict RFC3339 (with seconds) as B2B/Moderation.
+    # Same strict RFC3339 (with seconds) as B2B/Moderation: regex then fromisoformat + tz.
     import re
+    from datetime import datetime as _dt
 
     if not isinstance(occurred_raw, str) or not re.match(
         r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$",
@@ -1374,6 +1416,20 @@ def handle_b2b_event(db: Session, payload: dict[str, Any]) -> dict:
             400,
             "INVALID_REQUEST",
             "occurred_at must be RFC 3339 date-time with seconds and timezone",
+        )
+    try:
+        parsed_occurred = _dt.fromisoformat(occurred_raw.replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError as exc:
+        raise _err(
+            400,
+            "INVALID_REQUEST",
+            "occurred_at must be a valid RFC 3339 date-time",
+        ) from exc
+    if parsed_occurred.tzinfo is None:
+        raise _err(
+            400,
+            "INVALID_REQUEST",
+            "occurred_at must include a timezone offset",
         )
 
     product_id = event_payload.get("product_id")

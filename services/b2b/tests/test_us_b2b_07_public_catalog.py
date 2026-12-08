@@ -513,3 +513,37 @@ def test_characteristic_alias_pairs_match_b2c():
         assert _norm_key(english) == _norm_key(cyrillic) == (
             "brand" if english == "brand" else "memory" if english == "memory" else "color" if english == "color" else "original"
         )
+
+
+def test_catalog_get_ids_returns_visible_subset(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """GET /public/products?ids=… returns only the publishable subset (same visibility as list)."""
+    first, _ = _publish(client, auth_headers, moderation_headers, category_id, title="IdsFirst")
+    second, _ = _publish(client, auth_headers, moderation_headers, category_id, title="IdsSecond")
+    hidden, _ = _publish(
+        client, auth_headers, moderation_headers, category_id, title="IdsHidden", moderate=False
+    )
+    missing = str(uuid4())
+    response = client.get(
+        CATALOG,
+        headers=b2c_headers,
+        params={"ids": ",".join([second["id"], hidden["id"], missing, first["id"], second["id"]])},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert set(_ids(response)) == {second["id"], first["id"]}
+    assert hidden["id"] not in _ids(response)
+    assert missing not in _ids(response)
+    assert body["total_count"] == 2
+
+
+def test_catalog_seller_jwt_without_service_key_returns_401(
+    client, auth_headers, category_id, moderation_headers
+):
+    """Seller JWT alone must not access the public catalog — service key required."""
+    product, _ = _publish(client, auth_headers, moderation_headers, category_id, title="SellerOnly")
+    assert client.get(CATALOG, headers=auth_headers).status_code == 401
+    assert client.post(BATCH, headers=auth_headers, json={"product_ids": [product["id"]]}).status_code == 401
+    assert client.post(CART_BATCH, headers=auth_headers, json={"product_ids": [product["id"]]}).status_code == 401
+    assert client.get(f"{CATALOG}/{product['id']}", headers=auth_headers).status_code == 401

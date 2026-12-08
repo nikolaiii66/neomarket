@@ -41,8 +41,8 @@ def _public_image_url(raw: Any) -> str | None:
     parts = urlsplit(url)
     if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
         return None
-    # Reject bare % that is not a hex escape.
-    if re.search(r"%(?![0-9A-Fa-f]{2})", parts.path + (parts.query or "") + (parts.fragment or "")):
+    # Reject bare % that is not a hex escape anywhere in the URL (incl. hostname).
+    if re.search(r"%(?![0-9A-Fa-f]{2})", url):
         return None
     return urlunsplit(parts)
 

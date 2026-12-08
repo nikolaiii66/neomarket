@@ -42,28 +42,30 @@ def serialize_payment_method(method: PaymentMethod) -> dict:
 
 
 def serialize_order(order: Order) -> dict:
+    """OrderResponse: omit optional fields when unset (do not emit JSON nulls)."""
     history = json.loads(order.status_history_json or "[]")
-    return {
+    items = []
+    for item in order.items:
+        line = {
+            "sku_id": item.sku_id,
+            "product_id": item.product_id,
+            "name": item.name,
+            "product_title": item.product_title or item.name,
+            "sku_name": item.sku_name or "",
+            "sku_code": item.sku_code,
+            "quantity": item.quantity,
+            "unit_price": item.unit_price,
+            "line_total": item.line_total,
+            "image_url": item.image_url,
+        }
+        items.append({k: v for k, v in line.items() if v is not None})
+    data = {
         "id": order.id,
         "number": order.number or None,
         "buyer_id": order.buyer_id,
         "status": order.status,
         "status_history": history,
-        "items": [
-            {
-                "sku_id": item.sku_id,
-                "product_id": item.product_id,
-                "name": item.name,
-                "product_title": item.product_title or item.name,
-                "sku_name": item.sku_name or "",
-                "sku_code": item.sku_code,
-                "quantity": item.quantity,
-                "unit_price": item.unit_price,
-                "line_total": item.line_total,
-                "image_url": item.image_url,
-            }
-            for item in order.items
-        ],
+        "items": items,
         "subtotal": order.subtotal,
         "delivery_cost": order.delivery_cost,
         "total": order.total,
@@ -81,6 +83,7 @@ def serialize_order(order: Order) -> dict:
         "paid_at": order.paid_at,
         "delivered_at": order.delivered_at,
     }
+    return {key: value for key, value in data.items() if value is not None}
 
 
 def append_status_history(order: Order, status: str, reason: str | None = None) -> None:
