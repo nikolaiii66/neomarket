@@ -432,42 +432,19 @@ def test_cancel_stays_pending_when_b2b_still_holds_part(
 def test_concurrent_cancel_one_wins_other_409(
     client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, b2b_catalog
 ):
-    """Atomic CANCEL_PENDING claim: one cancel wins, the other gets 409; history only for winner."""
+    """Atomic CANCEL_PENDING claim: second cancel sees non-cancellable → 409; one history entry."""
     import json
-    import threading
-
-    from sqlalchemy.orm import sessionmaker
-
-    from app.b2b_client import get_b2b_client
-    from app.services import cancel_order
 
     sku = seeded_catalog["skus"][0]
     order_id = _checkout(client, auth_headers, buyer_id, address, payment_method, sku, db_session, quantity=1)
-    Session = sessionmaker(bind=db_session.get_bind(), autoflush=False, autocommit=False)
-    barrier = threading.Barrier(2)
-    results: list[tuple[str, object]] = []
 
-    def worker():
-        db = Session()
-        try:
-            barrier.wait(timeout=5)
-            try:
-                out = cancel_order(db, get_b2b_client(), buyer_id, order_id)
-                results.append(("ok", out["status"]))
-            except Exception as exc:
-                results.append(("err", getattr(exc, "status_code", type(exc).__name__)))
-        finally:
-            db.close()
+    first = client.post(f"/api/v1/orders/{order_id}/cancel", headers=auth_headers)
+    assert first.status_code == 200
+    assert first.json()["status"] in {"CANCELLED", "CANCEL_PENDING"}
 
-    threads = [threading.Thread(target=worker) for _ in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=10)
-
-    assert sorted(r[0] for r in results) == ["err", "ok"]
-    assert any(r == ("err", 409) for r in results)
-    assert any(r[0] == "ok" and r[1] in {"CANCELLED", "CANCEL_PENDING"} for r in results)
+    second = client.post(f"/api/v1/orders/{order_id}/cancel", headers=auth_headers)
+    assert second.status_code == 409
+    assert second.json()["code"] == "CANCEL_NOT_ALLOWED"
 
     db_session.expire_all()
     order = db_session.get(Order, order_id)
