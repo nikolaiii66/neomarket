@@ -670,12 +670,13 @@ def create_order(
     # B2B-only catalog variants must be mirrored before order rows are written.
     for item in cart_items:
         b2b.ensure_local_sku(db, item.sku_id)
-    totals: dict[str, int] = {}
-    for item in cart_items:
-        totals[item.sku_id] = totals.get(item.sku_id, 0) + item.quantity
-    reserve_items = [{"sku_id": sku_id, "quantity": qty} for sku_id, qty in totals.items()]
+    # Pre-reserve B2B snapshot → PendingReserveRelease.items_json (order lines must not re-read cart).
+    line_snapshot = _line_snapshot_from_cart(cart_items, enrichment)
+    reserve_items = _reserve_items_from_snapshot(line_snapshot)
     # Same-session commit before reserve (no second connection — avoids SQLite "database is locked").
-    _record_pending_reserve(db, order_id, reserve_items)
+    record_status = _record_pending_reserve(db, order_id, line_snapshot)
+    if record_status in {"CONFLICT", "RELEASING"}:
+        return _wait_for_same_key_order(db, idempotency_key, buyer_id, req_hash)
 
     try:
         _perform_reserve(db, b2b, idempotency_key, order_id, reserve_items)
@@ -695,6 +696,11 @@ def create_order(
     claim_retries = 0
     while True:
         now = datetime.now(timezone.utc)
+        pending = db.get(PendingReserveRelease, order_id)
+        if pending is not None and pending.state == PendingReserveRelease.STATE_RELEASING:
+            db.rollback()
+            return _wait_for_same_key_order(db, idempotency_key, buyer_id, req_hash)
+        lines = json.loads((pending.items_json if pending is not None else None) or json.dumps(line_snapshot))
         order = Order(
             id=order_id,
             buyer_id=buyer_id,
@@ -710,46 +716,55 @@ def create_order(
         )
         append_status_history(order, "PAID")
         subtotal = 0
-        for item in cart_items:
-            data = enrichment[item.sku_id]
-            # Buyer pays what the card showed: max(price − discount, 0) (b2b-flows.md:196, catalog-flows:333–339).
-            unit_price = max(int(data["price"]) - int(data.get("discount") or 0), 0)
-            line_total = unit_price * item.quantity
+        for line in lines:
+            unit_price = int(line["unit_price"])
+            qty = int(line["quantity"])
+            line_total = unit_price * qty
             subtotal += line_total
-            product_title = data["product_title"]
-            sku_name = data["sku_name"]
+            product_title = line["product_title"]
+            sku_name = line["sku_name"]
             order.items.append(
                 OrderItem(
-                    sku_id=item.sku_id,
-                    product_id=data["product_id"],
+                    sku_id=str(line["sku_id"]),
+                    product_id=str(line["product_id"]),
                     name=f"{product_title} — {sku_name}",
                     product_title=product_title,
                     sku_name=sku_name,
-                    sku_code=data["sku_code"],
-                    quantity=item.quantity,
+                    sku_code=line.get("sku_code"),
+                    quantity=qty,
                     unit_price=unit_price,
                     line_total=line_total,
-                    image_url=(data["image"] or {}).get("url") if data.get("image") else None,
+                    image_url=line.get("image_url"),
                 )
             )
-            db.delete(item)
+        # Clear cart by snapshot SKUs — do not re-read cart for pricing/quantities after reserve.
+        snap_skus = {str(line["sku_id"]) for line in lines}
+        for cart_line in list(db.scalars(_cart_query(buyer_id, None)).all()):
+            if cart_line.sku_id in snap_skus:
+                db.delete(cart_line)
         order.subtotal = subtotal
         order.total = subtotal
         db.add(order)
-        # Same transaction: claim the pending row (worker uses the same DELETE claim).
+        # Same transaction: claim HELD pending only (worker owns RELEASING).
         claimed = db.execute(
             delete(PendingReserveRelease)
-            .where(PendingReserveRelease.order_id == order_id)
+            .where(
+                PendingReserveRelease.order_id == order_id,
+                PendingReserveRelease.state == PendingReserveRelease.STATE_HELD,
+            )
             .execution_options(synchronize_session=False)
         )
         if claimed.rowcount != 1:
             db.rollback()
+            pending_now = db.get(PendingReserveRelease, order_id)
+            if pending_now is not None and pending_now.state == PendingReserveRelease.STATE_RELEASING:
+                return _wait_for_same_key_order(db, idempotency_key, buyer_id, req_hash)
             # Worker already released the hold — never commit an order without a live reserve.
             if claim_retries >= 1:
                 raise _err(409, "RESERVE_FAILED", "Could not reserve stock for the order")
             claim_retries += 1
             _bump_reserve_epoch(db, order_id, sync_pending=True)
-            _record_pending_reserve(db, order_id, reserve_items)
+            _record_pending_reserve(db, order_id, line_snapshot)
             try:
                 _perform_reserve(db, b2b, idempotency_key, order_id, reserve_items)
             except HTTPException as exc:
@@ -759,14 +774,6 @@ def create_order(
                     raise
                 _mark_pending_reserve_due(db, order_id)
                 raise
-            # Reload cart lines after rollback wiped pending deletes.
-            cart_items = list(db.scalars(_cart_query(buyer_id, None)).all())
-            if not cart_items:
-                replay = _replay_if_created(db, idempotency_key, buyer_id, req_hash)
-                if replay is not None:
-                    return replay
-                _clear_pending_reserve(db, order_id)
-                raise _err(400, "INVALID_REQUEST", "Cart is empty")
             continue
         try:
             db.commit()
@@ -781,6 +788,7 @@ def create_order(
             return _replay_existing(db, winner, buyer_id, req_hash)
         except Exception:
             db.rollback()
+            # Failed order write: keep pending overdue for worker (do not drop the outbox).
             _release_reservation(db, b2b, order_id, reserve_items)
             raise
         return serialize_order(_load_order(db, order_id)), 201  # type: ignore[arg-type]
@@ -821,11 +829,54 @@ def _utc_naive(dt: datetime | None = None) -> datetime:
     return value
 
 
-def _record_pending_reserve(db: Session, order_id: str, items: list[dict]) -> None:
-    """Commit pending-reserve outbox (+ local SKU upserts) in the request session before reserve.
+def _line_snapshot_from_cart(cart_items: list[CartItem], enrichment: dict[str, dict]) -> list[dict]:
+    """Freeze B2B-priced lines before reserve; order write must use this, not a cart re-read."""
+    lines: list[dict] = []
+    for item in cart_items:
+        data = enrichment[item.sku_id]
+        unit_price = max(int(data["price"]) - int(data.get("discount") or 0), 0)
+        lines.append(
+            {
+                "sku_id": item.sku_id,
+                "quantity": int(item.quantity),
+                "product_id": data["product_id"],
+                "product_title": data["product_title"],
+                "sku_name": data["sku_name"],
+                "sku_code": data.get("sku_code"),
+                "unit_price": unit_price,
+                "image_url": (data["image"] or {}).get("url") if data.get("image") else None,
+            }
+        )
+    return lines
 
-    Binds the row to the current ``ReserveKeyEpoch``. A worker-restored row for an *older* epoch is
-    overwritten; a row for a *newer* epoch is left alone (checkout must not absorb it).
+
+def _reserve_items_from_snapshot(lines: list[dict]) -> list[dict]:
+    totals: dict[str, int] = {}
+    for line in lines:
+        sku_id = str(line["sku_id"])
+        totals[sku_id] = totals.get(sku_id, 0) + int(line["quantity"])
+    return [{"sku_id": sku_id, "quantity": qty} for sku_id, qty in totals.items()]
+
+
+def _wait_for_same_key_order(
+    db: Session, idempotency_key: str, buyer_id: str, req_hash: str, *, attempts: int = 8
+) -> tuple[dict, int]:
+    """Concurrent same-key: wait for winner's order; never invent a cart error."""
+    import time
+
+    for _ in range(attempts):
+        replay = _replay_if_created(db, idempotency_key, buyer_id, req_hash)
+        if replay is not None:
+            return replay
+        time.sleep(0.05)
+    raise _err(503, "B2B_UNAVAILABLE", "Checkout in progress for this idempotency key; retry")
+
+
+def _record_pending_reserve(db: Session, order_id: str, items: list[dict]) -> str:
+    """Commit pending-reserve outbox in the request session before reserve.
+
+    Returns ``OK`` | ``NEWER`` | ``RELEASING`` | ``CONFLICT``.
+    ON CONFLICT DO NOTHING: concurrent first insert for the same order_id does not IntegrityError.
     """
     from app.config import settings
 
@@ -833,19 +884,43 @@ def _record_pending_reserve(db: Session, order_id: str, items: list[dict]) -> No
     now = _utc_naive()
     epoch = _reserve_epoch(db, order_id)
     row = db.get(PendingReserveRelease, order_id)
-    if row is not None and int(row.epoch or 0) > epoch:
-        # Worker (or another attempt) already tracks a newer epoch — do not clobber.
+    if row is not None:
+        if row.state == PendingReserveRelease.STATE_RELEASING:
+            db.commit()
+            return "RELEASING"
+        if int(row.epoch or 0) > epoch:
+            # Worker (or another attempt) already tracks a newer epoch — do not clobber.
+            db.commit()
+            return "NEWER"
+        row.items_json = json.dumps(items)
+        row.epoch = epoch
+        row.state = PendingReserveRelease.STATE_HELD
+        row.attempts = 0
+        row.release_after = now + timedelta(seconds=grace)
+        row.created_at = now
         db.commit()
-        return
-    if row is None:
-        row = PendingReserveRelease(order_id=order_id)
-        db.add(row)
-    row.items_json = json.dumps(items)
-    row.epoch = epoch
-    row.attempts = 0
-    row.release_after = now + timedelta(seconds=grace)
-    row.created_at = now
-    db.commit()
+        return "OK"
+
+    row = PendingReserveRelease(
+        order_id=order_id,
+        items_json=json.dumps(items),
+        epoch=epoch,
+        state=PendingReserveRelease.STATE_HELD,
+        attempts=0,
+        release_after=now + timedelta(seconds=grace),
+        created_at=now,
+    )
+    db.add(row)
+    try:
+        db.commit()
+        return "OK"
+    except IntegrityError:
+        # ON CONFLICT DO NOTHING equivalent — peer won the first insert.
+        db.rollback()
+        peer = db.get(PendingReserveRelease, order_id)
+        if peer is not None and peer.state == PendingReserveRelease.STATE_RELEASING:
+            return "RELEASING"
+        return "CONFLICT"
 
 
 def _clear_pending_reserve(db: Session, order_id: str) -> None:
@@ -867,6 +942,9 @@ def _mark_pending_reserve_due(db: Session, order_id: str) -> None:
     if row is None:
         return
     row.release_after = _utc_naive()
+    # Keep HELD so checkout can still claim; worker claims via HELD→RELEASING.
+    if not row.state:
+        row.state = PendingReserveRelease.STATE_HELD
     try:
         db.commit()
     except Exception:
@@ -875,21 +953,25 @@ def _mark_pending_reserve_due(db: Session, order_id: str) -> None:
 
 
 def _release_reservation(db: Session, b2b: B2BClient, order_id: str, items: list[dict]) -> None:
+    """Unreserve after a failed order write. Epoch bumps only after confirmed unreserve."""
+    # Keep pending overdue if unreserve is uncertain — worker recovers without double-reserve.
+    _mark_pending_reserve_due(db, order_id)
     try:
         b2b.unreserve(order_id=order_id, items=items)
-        _clear_pending_reserve(db, order_id)
     except HTTPException:
         logger.error("could not release B2B reservation for failed order %s", order_id)
-        _mark_pending_reserve_due(db, order_id)
+        # Unconfirmed (incl. lost response): do NOT bump epoch — retry must reuse the same key
+        # until B2B returns RESERVE_RELEASED or a later confirmed unreserve succeeds.
+        return
+    _clear_pending_reserve(db, order_id)
     try:
-        # sync_pending keeps a surviving ledger row aligned after the bump.
         _bump_reserve_epoch(db, order_id, sync_pending=True)
     except Exception:
         logger.error("could not bump reserve epoch for order %s", order_id)
 
 
 def process_pending_reserve_releases(db: Session, b2b: B2BClient) -> list[str]:
-    """Claim-then-unreserve dangling holds. Claim is DELETE by order_id after due check.
+    """Claim HELD→RELEASING then unreserve. Epoch bumps only after confirmed unreserve.
 
     Skip unreserve **only** when an Order already owns the hold. If epochs diverge but there is no
     Order, align to current epoch and still unreserve (silent delete would leak a live B2B hold).
@@ -903,32 +985,41 @@ def process_pending_reserve_releases(db: Session, b2b: B2BClient) -> list[str]:
             due = _utc_naive(row.release_after) if row.release_after is not None else now
             if due > now:
                 continue
-            items = json.loads(row.items_json or "[]")
-            attempts = int(row.attempts or 0)
-            claimed_epoch = int(row.epoch or 0)
-            # Claim: delete only this row; synchronize_session=False avoids naive/aware ORM eval.
-            claimed = db.execute(
-                delete(PendingReserveRelease)
-                .where(
-                    PendingReserveRelease.order_id == order_id,
-                    PendingReserveRelease.epoch == claimed_epoch,
+            if row.state == PendingReserveRelease.STATE_RELEASING:
+                # Prior crash mid-release — finish unreserve with stored snapshot.
+                items = json.loads(row.items_json or "[]")
+                attempts = int(row.attempts or 0)
+                claimed_epoch = int(row.epoch or 0)
+            else:
+                items = json.loads(row.items_json or "[]")
+                attempts = int(row.attempts or 0)
+                claimed_epoch = int(row.epoch or 0)
+                claimed = db.execute(
+                    update(PendingReserveRelease)
+                    .where(
+                        PendingReserveRelease.order_id == order_id,
+                        PendingReserveRelease.epoch == claimed_epoch,
+                        PendingReserveRelease.state == PendingReserveRelease.STATE_HELD,
+                    )
+                    .values(state=PendingReserveRelease.STATE_RELEASING)
+                    .execution_options(synchronize_session=False)
                 )
-                .execution_options(synchronize_session=False)
-            )
-            db.commit()
-            if claimed.rowcount != 1:
-                continue
+                db.commit()
+                if claimed.rowcount != 1:
+                    continue
 
             order = db.get(Order, order_id)
             if order is not None:
                 # PAID (or any) order owns the live hold — drop stale pending, never unreserve.
+                _clear_pending_reserve(db, order_id)
                 continue
 
             current_epoch = _reserve_epoch(db, order_id)
             requeue_epoch = current_epoch if current_epoch != claimed_epoch else claimed_epoch
+            reserve_items = _reserve_items_from_snapshot(items) if items and "unit_price" in (items[0] or {}) else items
 
             try:
-                b2b.unreserve(order_id=order_id, items=items)
+                b2b.unreserve(order_id=order_id, items=reserve_items)
             except HTTPException:
                 existing = db.get(PendingReserveRelease, order_id)
                 if existing is not None and int(existing.epoch or 0) > requeue_epoch:
@@ -939,6 +1030,7 @@ def process_pending_reserve_releases(db: Session, b2b: B2BClient) -> list[str]:
                             order_id=order_id,
                             items_json=json.dumps(items),
                             epoch=requeue_epoch,
+                            state=PendingReserveRelease.STATE_HELD,
                             attempts=attempts + 1,
                             release_after=now + timedelta(seconds=_cancel_backoff_seconds(attempts + 1)),
                             created_at=now,
@@ -947,10 +1039,13 @@ def process_pending_reserve_releases(db: Session, b2b: B2BClient) -> list[str]:
                 else:
                     existing.items_json = json.dumps(items)
                     existing.epoch = requeue_epoch
+                    existing.state = PendingReserveRelease.STATE_HELD
                     existing.attempts = attempts + 1
                     existing.release_after = now + timedelta(seconds=_cancel_backoff_seconds(attempts + 1))
                 db.commit()
                 continue
+            # Confirmed unreserve (or idempotent empty hold) — bump epoch, drop row.
+            _clear_pending_reserve(db, order_id)
             try:
                 _bump_reserve_epoch(db, order_id, sync_pending=True)
             except Exception:

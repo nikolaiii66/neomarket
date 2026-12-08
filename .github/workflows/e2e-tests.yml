@@ -32,3 +32,4 @@ jobs:
         run: python -m pytest -q e2e/test_moderation_to_storefront.py -k "second_sku_during_review_keeps_on_moderation_and_approve_succeeds"
       - name: Run full e2e suite
         run: python -m pytest -q e2e
+

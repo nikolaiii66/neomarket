@@ -294,13 +294,20 @@ class PendingReserveRelease(Base):
     The cancel/reserve worker releases rows with no Order (immediate after a known write failure,
     or after ``release_after`` for crashed processes). ``epoch`` matches ``ReserveKeyEpoch`` at
     record time so a late unreserve cannot free a newer PAID hold for the same order_id.
+
+    ``state``: ``HELD`` (checkout may claim) | ``RELEASING`` (worker owns the row; checkout waits).
+    ``items_json`` is the pre-reserve B2B line snapshot used for order rows (not a post-reserve cart re-read).
     """
 
     __tablename__ = "pending_reserve_releases"
 
+    STATE_HELD = "HELD"
+    STATE_RELEASING = "RELEASING"
+
     order_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     items_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     epoch: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    state: Mapped[str] = mapped_column(String(16), default=STATE_HELD, nullable=False)
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     release_after: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
