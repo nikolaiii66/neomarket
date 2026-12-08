@@ -560,6 +560,64 @@ def _inventory_problem(sku_id: str, reason: str, requested: int, available: int)
     return {"sku_id": sku_id, "reason": reason, "requested": requested, "available": available}
 
 
+def _order_inv_seq(db: Session, order_id: str) -> int:
+    row = _find_idempotency(db, "order_inv_seq", order_id)
+    if row is None:
+        return 0
+    try:
+        return int(json.loads(row.response_json).get("seq", 0))
+    except (TypeError, ValueError, AttributeError):
+        return 0
+
+
+def _bump_order_inv_seq(db: Session, order_id: str) -> int:
+    """Bump per-order inventory generation so a new reserve invalidates prior unreserve acks."""
+    current = _order_inv_seq(db, order_id)
+    nxt = current + 1
+    existing = _find_idempotency(db, "order_inv_seq", order_id)
+    if existing is not None:
+        db.delete(existing)
+        db.flush()
+    db.add(
+        IdempotencyRecord(
+            scope="order_inv_seq",
+            key=order_id,
+            request_hash="seq",
+            response_json=json.dumps({"seq": nxt}),
+            status_code=200,
+        )
+    )
+    db.flush()
+    return nxt
+
+
+def _unreserve_ack_seq(db: Session, order_id: str) -> int | None:
+    row = _find_idempotency(db, "unreserve_ack_seq", order_id)
+    if row is None:
+        return None
+    try:
+        return int(json.loads(row.response_json).get("seq"))
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _store_unreserve_ack_seq(db: Session, order_id: str, seq: int) -> None:
+    existing = _find_idempotency(db, "unreserve_ack_seq", order_id)
+    if existing is not None:
+        db.delete(existing)
+        db.flush()
+    db.add(
+        IdempotencyRecord(
+            scope="unreserve_ack_seq",
+            key=order_id,
+            request_hash="seq",
+            response_json=json.dumps({"seq": seq}),
+            status_code=200,
+        )
+    )
+    db.flush()
+
+
 def _stock_shortfall_reason(available: int) -> str:
     """Canon: zero balance is OUT_OF_STOCK; a positive but too-small balance is INSUFFICIENT_STOCK."""
     return "OUT_OF_STOCK" if available <= 0 else "INSUFFICIENT_STOCK"
@@ -643,11 +701,14 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
             db.refresh(sku)
             if sku.stock_quantity - sku.reserved_quantity <= 0:
                 enqueue_sku_out_of_stock(db, sku)
-        # A later reserve for the same order_id invalidates any prior unreserve ack so cancel
-        # releases the *live* hold instead of replaying a stale UNRESERVED response.
+        # New reserve generation: bump seq and drop prior unreserve ack so cancel releases live hold.
+        _bump_order_inv_seq(db, order_id)
         stale_unreserve = _find_idempotency(db, "unreserve", order_id)
         if stale_unreserve is not None:
             db.delete(stale_unreserve)
+        stale_seq = _find_idempotency(db, "unreserve_ack_seq", order_id)
+        if stale_seq is not None:
+            db.delete(stale_seq)
         # Track reserve idempotency keys per order so unreserve can tombstone them.
         meta = _find_idempotency(db, "reserve_order", order_id)
         keys: list[str] = []
@@ -708,8 +769,8 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
 def unreserve(db: Session, payload: UnreserveRequest) -> dict:
     """Releases reserved quantities; idempotent per order_id. Quantities are summed per SKU.
 
-    If a newer reserve re-armed holds after a prior unreserve, the stale ack is ignored and the
-    live reservation is released (see reserve clearing of scope=unreserve records).
+    Per-order ``seq`` (bumped on reserve): same-seq replay returns the saved 200 without releasing
+    again (partial unreserve safe). If seq grew, the stale ack is cleared and live holds are released.
     """
     req_hash = _hash_payload(payload.model_dump(mode="json"))
     requested = _aggregate_items(payload.items)
@@ -719,6 +780,7 @@ def unreserve(db: Session, payload: UnreserveRequest) -> dict:
         skus = _lock_skus(db, sorted(requested))
         problems = []
         reservations: dict[str, Reservation] = {}
+        held_by_sku: dict[str, int] = {}
         for sku_id, quantity in requested.items():
             reservation = db.scalar(
                 select(Reservation).where(
@@ -728,10 +790,23 @@ def unreserve(db: Session, payload: UnreserveRequest) -> dict:
                 )
             )
             held = reservation.quantity if reservation else 0
-            if sku_id not in skus or reservation is None or held < quantity:
+            held_by_sku[sku_id] = held
+            if held == 0:
                 problems.append(_inventory_problem(sku_id, "RESERVATION_NOT_FOUND", quantity, held))
+            elif held < quantity:
+                problems.append(_inventory_problem(sku_id, "RESERVATION_MISMATCH", quantity, held))
             else:
                 reservations[sku_id] = reservation
+        # Already fully released for every line → idempotent 200 (nothing to free).
+        if held_by_sku and all(h == 0 for h in held_by_sku.values()):
+            seq = _order_inv_seq(db, order_id)
+            body = {
+                "order_id": order_id,
+                "status": "UNRESERVED",
+                "processed_at": datetime.now(timezone.utc).isoformat(),
+            }
+            _store_unreserve_ack_seq(db, order_id, seq)
+            return body, 200
         if problems:
             raise HTTPException(
                 status_code=409,
@@ -773,6 +848,8 @@ def unreserve(db: Session, payload: UnreserveRequest) -> dict:
                     )
                     rec.status_code = 409
             db.delete(meta)
+        seq = _order_inv_seq(db, order_id)
+        _store_unreserve_ack_seq(db, order_id, seq)
         db.flush()
         return {
             "order_id": order_id,
@@ -781,19 +858,18 @@ def unreserve(db: Session, payload: UnreserveRequest) -> dict:
         }, 200
 
     with _INVENTORY_LOCK:
-        # Prefer live release when an active reservation exists even if a stale unreserve ack remains
-        # (e.g. reserve path could not clear it). Otherwise replay the stored success.
+        current_seq = _order_inv_seq(db, order_id)
         existing = _find_idempotency(db, "unreserve", order_id)
         if existing is not None:
-            live = db.scalar(
-                select(Reservation).where(
-                    Reservation.order_id == order_id,
-                    Reservation.active.is_(True),
-                )
-            )
-            if live is None:
+            ack_seq = _unreserve_ack_seq(db, order_id)
+            # Exact same request on same generation → replay (no second release).
+            if ack_seq is not None and ack_seq == current_seq and existing.request_hash == req_hash:
                 return _replay(existing, req_hash)[0]
+            # Seq grew, legacy ack, or different payload on same seq → drop ack and apply live.
             db.delete(existing)
+            stale_seq = _find_idempotency(db, "unreserve_ack_seq", order_id)
+            if stale_seq is not None:
+                db.delete(stale_seq)
             db.flush()
         body, _ = _idempotent(db, "unreserve", order_id, req_hash, compute)
     return body

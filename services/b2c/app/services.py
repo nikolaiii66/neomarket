@@ -1113,16 +1113,46 @@ def cancel_order(
         )
 
     items = [{"sku_id": i.sku_id, "quantity": i.quantity} for i in order.items]
-    order.status = "CANCEL_PENDING"
-    order.cancel_reason = reason
-    order.updated_at = datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)
+    # Atomic claim: only one concurrent cancel wins CANCEL_PENDING (+ history for winner only).
+    claimed = db.execute(
+        update(Order)
+        .where(
+            Order.id == order_id,
+            Order.buyer_id == buyer_id,
+            Order.status.in_(tuple(BUYER_CANCELLABLE)),
+        )
+        .values(
+            status="CANCEL_PENDING",
+            cancel_reason=reason,
+            updated_at=now,
+            cancel_attempts=0,
+            # Due immediately so worker can retry after a failed first unreserve.
+            # Worker claim then pushes cancel_next_retry_at into the future (backoff).
+            cancel_next_retry_at=None,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
+        db.rollback()
+        fresh = _load_order_for_cancel(db, order_id)
+        if fresh is None or fresh.buyer_id != buyer_id:
+            raise _err(404, "NOT_FOUND", "Order not found")
+        raise _err(
+            409,
+            "CANCEL_NOT_ALLOWED",
+            "Can't cancel order in this state",
+            details={"current_status": fresh.status},
+        )
+    db.refresh(order)
     append_status_history(order, "CANCEL_PENDING", reason=reason)
     db.commit()
     try:
         b2b.unreserve(order_id=order.id, items=items)
         outcome = "CANCELLED"
     except HTTPException as exc:
-        # Reserve still in B2B: stay CANCEL_PENDING. Buyer must not retry; worker calls retry_cancel_unreserve.
+        # Reserve still in B2B (including partial MISMATCH): stay CANCEL_PENDING.
+        # Already-gone (all RESERVATION_NOT_FOUND) is treated as success inside B2BClient.unreserve.
         logger.error(
             "unreserve failed for order %s → CANCEL_PENDING: %s",
             order.id,
@@ -1132,6 +1162,7 @@ def cancel_order(
     if outcome == "CANCELLED":
         order.status = "CANCELLED"
         order.updated_at = datetime.now(timezone.utc)
+        order.cancel_next_retry_at = None
         if reason is not None:
             order.cancel_reason = reason
         append_status_history(order, "CANCELLED", reason=order.cancel_reason)
