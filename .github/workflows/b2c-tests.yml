@@ -55,3 +55,4 @@ jobs:
             -k "sku_out_of_stock_zeros_local_quantity_and_keeps_cart or soft_and_hard_block_remove_in_stock_cart_lines or product_hard_blocked_and_deleted or duplicate_idempotency_key_returns_409 or missing_service_key_returns_401 or unknown_sku_still_accepted_for_delivery"
       - name: Run full B2C suite
         run: python -m pytest -q
+
