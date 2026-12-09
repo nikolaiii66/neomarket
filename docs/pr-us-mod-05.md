@@ -11,3 +11,8 @@
 - **Orphan recovery.** While a hard block is undelivered, **any** hard block by the assigned moderator resends the **saved** body unchanged, then finalizes the card from it (comment, reason, remarks).
   - Approve and soft block get 409 `HARD_BLOCK_DELIVERY_PENDING` with `details.pending_decision`.
 - **Lease lost before binding.** If the lease is lost between acquire and bind and the card is still IN_REVIEW, the response is 409 `*_WRONG_STATUS` with `details.reason = DECISION_IN_PROGRESS`. Nothing is persisted, and no call goes to B2B.
+
+## Pass 15 — RFC 3339 datetimes in `/block` and ticket responses
+
+Moderation columns use `UTCDateTime`; values read back from the DB are timezone-aware, so every `*_at` carries `Z`/offset.
+Test: `test_block_and_ticket_responses_return_rfc3339_datetimes_with_offset`.

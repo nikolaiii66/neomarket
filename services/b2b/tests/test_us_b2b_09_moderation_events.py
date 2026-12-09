@@ -631,3 +631,54 @@ def test_seller_delete_cas_keeps_hard_blocked(
     fresh = db_session.get(Product, product["id"])
     assert fresh.status == "HARD_BLOCKED"
     assert fresh.deleted is False
+
+
+import pytest as _pytest
+
+
+@_pytest.mark.parametrize(
+    "occurred_at",
+    [
+        "2024-01-01T12:00:60Z",  # leap second only exists at 23:59:60 UTC
+        "2024-06-30T23:59:60+03:00",  # 20:59:60 UTC — not a leap-second instant
+        "2024-01-01T12:00:61Z",
+        "2024-01-01T24:00:00Z",
+        "2024-01-01T12:00:00+24:00",
+        "2024-01-01T12:00:00+05:60",
+        "٢٠٢٤-01-01T12:00:00Z",  # non-ASCII (Arabic-Indic) digits
+        "2024-01-01T12:00:00.５Z",  # fullwidth digit in the fraction
+        "2024-01-01 12:00:00Z",  # space instead of T
+    ],
+)
+def test_occurred_at_outside_rfc3339_returns_400_and_product_unchanged(
+    client, auth_headers, category_id, moderation_headers, occurred_at
+):
+    product = create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product["id"])
+    before = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()
+    body = _event_body(product["id"], event_type="MODERATED", moderator_comment="ok")
+    body["occurred_at"] = occurred_at
+    response = client.post(EVENTS, headers=moderation_headers, json=body)
+    assert response.status_code == 400, (occurred_at, response.text)
+    assert response.json()["code"] == "VALIDATION_ERROR"
+    assert client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()["status"] == before["status"]
+
+
+@_pytest.mark.parametrize(
+    "occurred_at",
+    [
+        "2016-12-31T23:59:60Z",  # real leap second
+        "2017-01-01T02:59:60+03:00",  # same instant written with an offset
+        "2024-01-01t12:00:00.123456789z",  # lowercase t/z and >6 fraction digits are valid RFC 3339
+    ],
+)
+def test_valid_rfc3339_occurred_at_including_leap_second_is_accepted(
+    client, auth_headers, category_id, moderation_headers, occurred_at
+):
+    product = create_product(client, auth_headers, category_id)
+    create_sku(client, auth_headers, product["id"])
+    body = _event_body(product["id"])  # soft BLOCKED: not subject to the approve freshness check
+    body["occurred_at"] = occurred_at
+    response = client.post(EVENTS, headers=moderation_headers, json=body)
+    assert response.status_code == 204, (occurred_at, response.text)
+    assert client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()["status"] == "BLOCKED"

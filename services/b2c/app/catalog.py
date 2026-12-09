@@ -501,15 +501,40 @@ def _is_storefront_visible(card: dict[str, Any]) -> bool:
     return any(int(s.get("active_quantity") or 0) > 0 for s in card.get("skus", []))
 
 
-def _card_matches_attributes(card: dict[str, Any], attributes: dict[str, list[str]]) -> bool:
+def _attribute_synonyms(db: Session, category_id: str | None) -> dict[str, set[str]]:
+    """Facet key → every characteristic key it stands for (CategoryFilter ``slug`` and ``name``).
+
+    A directory facet may be keyed by a slug that differs from the characteristic name products
+    carry (``storage`` vs «Встроенная память»). Counting, the listing and cross-facet counts all
+    resolve a selected key through this map, so a counted product is also a shown product.
+    """
+    if not category_id:
+        return {}
+    synonyms: dict[str, set[str]] = {}
+    for filt in db.scalars(select(CategoryFilter).where(CategoryFilter.category_id == category_id)).all():
+        keys = {_norm_key(filt.slug or ""), _norm_key(filt.name or "")} - {""}
+        merged = set(keys)
+        for key in keys:
+            merged |= synonyms.get(key, set())
+        for key in merged:
+            synonyms[key] = merged
+    return synonyms
+
+
+def _card_matches_attributes(
+    card: dict[str, Any],
+    attributes: dict[str, list[str]],
+    synonyms: dict[str, set[str]] | None = None,
+) -> bool:
     """Honor selected characteristics (OpenAPI ``filter[attributes][name]=value`` deepObject form)."""
     if not attributes:
         return True
     pairs = _card_pairs(card)
     for name, values in attributes.items():
         key = _norm_key(name)
+        keys = (synonyms or {}).get(key, {key})
         wanted = {_norm_value(v) for v in values if v.strip()}
-        if wanted and not any((key, val) in pairs for val in wanted):
+        if wanted and not any((k, val) in pairs for k in keys for val in wanted):
             return False
     return True
 
@@ -531,12 +556,30 @@ def list_catalog_products(
         _require_category(db, b2b, catalog_filter.category_id)
     catalog_filter = materialize_flat_attributes(db, b2b, catalog_filter, search=search)
     sort = sort or DEFAULT_SORT
+    synonyms = _attribute_synonyms(db, catalog_filter.category_id)
+    selected = catalog_filter.attributes
 
-    params = catalog_filter.to_b2b_params()
+    # Characteristic filters are matched here (facet key → slug/name synonyms), never by B2B alone:
+    # B2B compares one name, so a product counted by the facet could be dropped before pagination.
+    params = CatalogFilter(
+        category_id=catalog_filter.category_id,
+        price_min=catalog_filter.price_min,
+        price_max=catalog_filter.price_max,
+        seller_id=catalog_filter.seller_id,
+    ).to_b2b_params()
     if search:
         params.append(("search", search))
 
-    if sort in B2B_SORTS:
+    def _shown(card: dict[str, Any] | None) -> bool:
+        return card is not None and _is_storefront_visible(card) and _card_matches_attributes(card, selected, synonyms)
+
+    if sort in B2B_SORTS and selected:
+        all_ids = b2b.list_all_public_product_ids([*params, ("sort", B2B_SORTS[sort])])
+        all_cards = b2b.batch_public_products(all_ids)
+        visible = [all_cards[pid] for pid in all_ids if _shown(all_cards.get(pid))]
+        total = len(visible)
+        ordered_cards = visible[offset : offset + limit]
+    elif sort in B2B_SORTS:
         # Fast path: one B2B page. If any id disappears in batch (status/stock race), fall back to a
         # full list→batch→filter→paginate pass so pages never overlap and total_count matches visible.
         page = b2b.list_public_products(
@@ -554,24 +597,14 @@ def list_catalog_products(
         dropped = False
         for pid in page_ids:
             card = cards.get(pid)
-            if (
-                card is not None
-                and _is_storefront_visible(card)
-                and _card_matches_attributes(card, catalog_filter.attributes)
-            ):
+            if _shown(card):
                 ordered_cards.append(card)
             else:
                 dropped = True
         if dropped:
             all_ids = b2b.list_all_public_product_ids([*params, ("sort", B2B_SORTS[sort])])
             all_cards = b2b.batch_public_products(all_ids)
-            visible = [
-                all_cards[pid]
-                for pid in all_ids
-                if pid in all_cards
-                and _is_storefront_visible(all_cards[pid])
-                and _card_matches_attributes(all_cards[pid], catalog_filter.attributes)
-            ]
+            visible = [all_cards[pid] for pid in all_ids if _shown(all_cards.get(pid))]
             total = len(visible)
             ordered_cards = visible[offset : offset + limit]
     else:
@@ -579,13 +612,7 @@ def list_catalog_products(
         all_ids = b2b.list_all_public_product_ids(params)
         cards = b2b.batch_public_products(all_ids)
         ratings = _ratings(db, list(cards))
-        ranked = [
-            cards[pid]
-            for pid in all_ids
-            if pid in cards
-            and _is_storefront_visible(cards[pid])
-            and _card_matches_attributes(cards[pid], catalog_filter.attributes)
-        ]
+        ranked = [cards[pid] for pid in all_ids if _shown(cards.get(pid))]
         key = (
             (lambda c: ratings.get(c["id"], 0.0))
             if sort == "rating"
@@ -677,8 +704,10 @@ def get_facets(
         db, b2b, catalog_filter, search=search, known_keys=known
     )
 
+    synonyms = _attribute_synonyms(db, category_id)
+
     def _pairs_for(attrs: dict[str, list[str]]) -> list[set[tuple[str, str]]]:
-        matched = [c for c in pool if _card_matches_attributes(c, attrs)]
+        matched = [c for c in pool if _card_matches_attributes(c, attrs, synonyms)]
         return [_card_pairs(card) for card in matched]
 
     filter_meta: list[dict[str, Any]] = []

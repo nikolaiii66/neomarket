@@ -22,3 +22,8 @@
 Дополнительно (фидбек ментора): доставка в B2C (soft/hard, со стоком), отсутствие повторной доставки, soft-после-hard, апгрейд soft→hard, `sku_id` замечания, изоляция причины между карточками, 400 на невалидные тела, empty remark `""`, incomplete decision на HARD_BLOCKED → 400, concurrent hard wins (`test_us_b2b_09_moderation_concurrency.py`). B2C: `soft_and_hard_block_remove_in_stock_cart_lines`.
 
 GHA: `b2b-tests`, `b2c-tests`.
+
+## Pass 15 — strict RFC 3339 `occurred_at`
+
+One parser (`app/timeutil.parse_rfc3339`) in B2B, B2C and Moderation: ASCII digits only, offset hour ≤ 23 / minute ≤ 59, `T`/`Z` in any case, any fraction length, and second `60` only at 23:59:60 UTC (a real leap second). Everything else → 400 `VALIDATION_ERROR`, product unchanged.
+Tests: `test_occurred_at_outside_rfc3339_returns_400_and_product_unchanged`, `test_valid_rfc3339_occurred_at_including_leap_second_is_accepted`.

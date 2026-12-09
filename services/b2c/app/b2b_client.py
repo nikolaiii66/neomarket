@@ -4,7 +4,7 @@ import logging
 import re
 from dataclasses import dataclass
 from typing import Any, Protocol
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urljoin
 from uuid import NAMESPACE_URL, uuid5
 
 import httpx
@@ -17,15 +17,42 @@ from app.models import Category, Product, ProductImage, SKU, SKUImage
 
 logger = logging.getLogger(__name__)
 
-# Absolute http(s) URL with host; optional %HH escapes (RFC3986).
+# RFC 3986 absolute http(s) URI, ASCII only (``re.ASCII`` + explicit [0-9]: Python ``\d`` would
+# also match non-ASCII digits such as "٨٠"). Host = reg-name / IPv4 / IP-literal; port = *DIGIT.
+# userinfo is not accepted: a public storefront image must not carry credentials.
+_UNRESERVED_SUB = r"A-Za-z0-9\-._~!$&'()*+,;="
+_PCT = r"%[0-9A-Fa-f]{2}"
+_PCHAR = rf"(?:[{_UNRESERVED_SUB}:@]|{_PCT})"
 _ABS_HTTP_URL_RE = re.compile(
-    r"^https?://[A-Za-z0-9._~%-]+(?::\d+)?(?:/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)?(?:\?[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*)?(?:#[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*)?$",
-    re.IGNORECASE,
+    rf"^(?P<scheme>[Hh][Tt][Tt][Pp][Ss]?)://"
+    rf"(?P<host>\[[0-9A-Fa-f:.]+\]|(?:[{_UNRESERVED_SUB}]|{_PCT})+)"
+    rf"(?::(?P<port>[0-9]*))?"
+    rf"(?P<path>(?:/{_PCHAR}*)*)"
+    rf"(?:\?(?:{_PCHAR}|[/?])*)?"
+    rf"(?:#(?:{_PCHAR}|[/?])*)?$",
+    re.ASCII,
 )
 
 
+def _is_rfc3986_http_url(url: str) -> bool:
+    if not url.isascii():
+        return False
+    m = _ABS_HTTP_URL_RE.match(url)
+    if not m:
+        return False
+    host = m["host"]
+    if host.startswith("["):
+        import ipaddress
+
+        try:
+            ipaddress.IPv6Address(host[1:-1])
+        except ValueError:
+            return False
+    return True
+
+
 def _public_image_url(raw: Any) -> str | None:
-    """Normalize a B2B image URL for the storefront; invalid → None (caller skips + logs)."""
+    """Normalize a B2B image URL for the storefront; anything that is not an RFC 3986 http(s) URI → None."""
     if raw is None:
         return None
     url = str(raw).strip()
@@ -36,15 +63,9 @@ def _public_image_url(raw: Any) -> str | None:
         if not base:
             return None
         url = urljoin(base + "/", url.lstrip("/"))
-    if not _ABS_HTTP_URL_RE.match(url):
+    if not _is_rfc3986_http_url(url):
         return None
-    parts = urlsplit(url)
-    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
-        return None
-    # Reject bare % that is not a hex escape anywhere in the URL (incl. hostname).
-    if re.search(r"%(?![0-9A-Fa-f]{2})", url):
-        return None
-    return urlunsplit(parts)
+    return url
 
 
 class B2BCatalogApi(Protocol):
@@ -205,29 +226,54 @@ class HttpB2BCatalogApi:
             return {"reserved": False, "failed_items": _failed_items(response, items)}
         raise _b2b_unavailable()
     def unreserve(self, *, order_id: str, items: list[dict[str, Any]]) -> None:
-        response = self._post_inventory("/api/v1/inventory/unreserve", {"order_id": order_id, "items": items})
-        if response.status_code == 200:
-            return
-        # No live hold for this order_id — treat as already released (worker must not retry forever).
-        if response.status_code == 409 and _unreserve_already_gone(response):
-            return
+        """Release the order's hold in B2B; returns only when NO line of the order is still held.
+
+        B2B 409 lists only the problem lines. ``RESERVATION_NOT_FOUND`` for every requested line means
+        the hold is already gone (idempotent success). If only some lines are NOT_FOUND, the others are
+        still held: re-send just those lines (a different, normalized request for B2B) and require 200.
+        Any other reason (e.g. ``RESERVATION_MISMATCH``) means stock is still held → 503, caller retries.
+        """
+        pending: dict[str, int] = {}
+        for item in items:
+            sku_id = str(item["sku_id"])
+            pending[sku_id] = pending.get(sku_id, 0) + int(item["quantity"])
+        for _ in range(2):
+            body = {"order_id": order_id, "items": [{"sku_id": k, "quantity": v} for k, v in pending.items()]}
+            response = self._post_inventory("/api/v1/inventory/unreserve", body)
+            if response.status_code == 200:
+                return
+            if response.status_code != 409:
+                raise _b2b_unavailable()
+            problems = _unreserve_problems(response)
+            if problems is None or any(r != "RESERVATION_NOT_FOUND" for r in problems.values()):
+                raise _b2b_unavailable()
+            still_held = {k: v for k, v in pending.items() if k not in problems}
+            if not still_held:
+                return
+            pending = still_held
         raise _b2b_unavailable()
 
 
-def _unreserve_already_gone(response: httpx.Response) -> bool:
+def _unreserve_problems(response: httpx.Response) -> dict[str, str] | None:
+    """``{sku_id: reason}`` from a B2B unreserve 409 (``details.skus``); None if the body is unusable."""
     try:
         body = response.json()
     except ValueError:
-        return False
+        return None
     if not isinstance(body, dict):
-        return False
+        return None
     details = body.get("details")
     if not isinstance(details, dict):
-        return False
+        return None
     skus = details.get("skus")
     if not isinstance(skus, list) or not skus:
-        return False
-    return all(isinstance(p, dict) and p.get("reason") == "RESERVATION_NOT_FOUND" for p in skus)
+        return None
+    out: dict[str, str] = {}
+    for p in skus:
+        if not isinstance(p, dict) or not p.get("sku_id"):
+            return None
+        out[str(p["sku_id"])] = str(p.get("reason") or "")
+    return out
 
 
 def _failed_items(response: httpx.Response, items: list[dict[str, Any]]) -> list[dict[str, Any]]:

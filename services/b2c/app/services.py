@@ -677,6 +677,11 @@ def create_order(
     record_status = _record_pending_reserve(db, order_id, line_snapshot)
     if record_status in {"CONFLICT", "RELEASING"}:
         return _wait_for_same_key_order(db, idempotency_key, buyer_id, req_hash)
+    # One line set for the warehouse AND the order: if an earlier attempt with this key already
+    # recorded its snapshot (IN_FLIGHT — e.g. retry after a failure while that hold is still tracked),
+    # reserve exactly those lines, not the buyer's possibly changed cart, and build the order from them.
+    line_snapshot = _saved_line_snapshot(db, order_id, line_snapshot)
+    reserve_items = _reserve_items_from_snapshot(line_snapshot)
 
     try:
         _perform_reserve(db, b2b, idempotency_key, order_id, reserve_items)
@@ -772,6 +777,8 @@ def create_order(
                 claim_retries += 1
                 remembered_epoch = current_epoch
                 _record_pending_reserve(db, order_id, line_snapshot)
+                line_snapshot = _saved_line_snapshot(db, order_id, line_snapshot)
+                reserve_items = _reserve_items_from_snapshot(line_snapshot)
                 try:
                     _perform_reserve(db, b2b, idempotency_key, order_id, reserve_items)
                 except HTTPException as exc:
@@ -857,6 +864,20 @@ def _line_snapshot_from_cart(cart_items: list[CartItem], enrichment: dict[str, d
                 "image_url": (data["image"] or {}).get("url") if data.get("image") else None,
             }
         )
+    return lines
+
+
+def _saved_line_snapshot(db: Session, order_id: str, fallback: list[dict]) -> list[dict]:
+    """Lines recorded for this order's current hold (PendingReserveRelease), else ``fallback``."""
+    row = db.get(PendingReserveRelease, order_id)
+    if row is None or not row.items_json:
+        return fallback
+    try:
+        lines = json.loads(row.items_json)
+    except (TypeError, ValueError):
+        return fallback
+    if not lines or not isinstance(lines, list) or "unit_price" not in (lines[0] or {}):
+        return fallback
     return lines
 
 
@@ -972,20 +993,56 @@ def _mark_pending_reserve_due(db: Session, order_id: str) -> None:
 
 
 def _release_reservation(db: Session, b2b: B2BClient, order_id: str, items: list[dict]) -> None:
-    """Unreserve after a failed order write. Epoch bumps only after confirmed unreserve."""
-    # Keep pending overdue if unreserve is uncertain — worker recovers without double-reserve.
-    _mark_pending_reserve_due(db, order_id)
+    """Unreserve after a failed order write — same claim protocol as the background worker.
+
+    The order write consumes the pending row (DELETE … WHERE state=HELD) in its own transaction, so
+    claiming HELD→RELEASING first serializes this compensation with a parallel same-key attempt:
+    * the peer already wrote the PAID order → our claim finds nothing (or the order exists) → no unreserve;
+    * we claimed first → the peer's order write cannot consume the row and does not create an order.
+    Epoch bumps only after a confirmed unreserve; an uncertain one goes back to HELD for the worker.
+    """
+    db.rollback()
+    claimed = db.execute(
+        update(PendingReserveRelease)
+        .where(
+            PendingReserveRelease.order_id == order_id,
+            PendingReserveRelease.state == PendingReserveRelease.STATE_HELD,
+        )
+        .values(state=PendingReserveRelease.STATE_RELEASING)
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    if claimed.rowcount != 1:
+        return
+    if db.get(Order, order_id) is not None:
+        # A paid order owns this hold — never release it.
+        _clear_pending_reserve(db, order_id)
+        return
+    row = db.get(PendingReserveRelease, order_id)
+    saved = json.loads(row.items_json or "[]") if row is not None else []
+    release_items = _reserve_items_from_snapshot(saved) if saved and "unit_price" in (saved[0] or {}) else items
     try:
-        b2b.unreserve(order_id=order_id, items=items)
+        b2b.unreserve(order_id=order_id, items=release_items)
     except HTTPException:
         logger.error("could not release B2B reservation for failed order %s", order_id)
-        # Unconfirmed (incl. lost response): do NOT bump epoch — retry must reuse the same key
-        # until B2B returns RESERVE_RELEASED or a later confirmed unreserve succeeds.
+        # Unconfirmed: hand the row back to the worker (HELD, due now); same key until confirmed.
+        db.execute(
+            update(PendingReserveRelease)
+            .where(
+                PendingReserveRelease.order_id == order_id,
+                PendingReserveRelease.state == PendingReserveRelease.STATE_RELEASING,
+            )
+            .values(state=PendingReserveRelease.STATE_HELD, release_after=_utc_naive())
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
         return
     _clear_pending_reserve(db, order_id)
     try:
         _bump_reserve_epoch(db, order_id, sync_pending=True)
+        db.commit()
     except Exception:
+        db.rollback()
         logger.error("could not bump reserve epoch for order %s", order_id)
 
 
@@ -1404,33 +1461,13 @@ def handle_b2b_event(db: Session, payload: dict[str, Any]) -> dict:
     occurred_raw = payload.get("occurred_at")
     if not occurred_raw:
         raise _err(400, "INVALID_REQUEST", "occurred_at is required")
-    # Same strict RFC3339 (with seconds) as B2B/Moderation: regex then fromisoformat + tz.
-    import re
-    from datetime import datetime as _dt
+    # Same full RFC 3339 grammar as B2B/Moderation (app.timeutil): ASCII digits, leap second.
+    from app.timeutil import parse_rfc3339
 
-    if not isinstance(occurred_raw, str) or not re.match(
-        r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$",
-        occurred_raw,
-    ):
-        raise _err(
-            400,
-            "INVALID_REQUEST",
-            "occurred_at must be RFC 3339 date-time with seconds and timezone",
-        )
     try:
-        parsed_occurred = _dt.fromisoformat(occurred_raw.replace("Z", "+00:00").replace("z", "+00:00"))
+        parse_rfc3339(occurred_raw, field_name="occurred_at")
     except ValueError as exc:
-        raise _err(
-            400,
-            "INVALID_REQUEST",
-            "occurred_at must be a valid RFC 3339 date-time",
-        ) from exc
-    if parsed_occurred.tzinfo is None:
-        raise _err(
-            400,
-            "INVALID_REQUEST",
-            "occurred_at must include a timezone offset",
-        )
+        raise _err(400, "INVALID_REQUEST", str(exc)) from exc
 
     product_id = event_payload.get("product_id")
     sku_id = event_payload.get("sku_id")

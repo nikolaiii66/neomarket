@@ -7,3 +7,9 @@
 5. **Invalid body vs cart.** Malformed `OrderCreateRequest` bodies are 400 `INVALID_REQUEST` (OpenAPI BadRequest); cart/snapshot problems stay 422.
 6. **B2B-only SKU.** Checkout `ensure_local_sku`s every line so a catalog SKU with no preloaded B2C rows can be added and ordered.
 7. **Empty cart + snapshot.** Non-empty client snapshot against an empty cart is `CART_SNAPSHOT_MISMATCH` (cart changed), not “Cart is empty”.
+
+## Pass 15 — reserve and order use one snapshot; compensation never releases a paid order
+
+1. On a same-key retry the saved line snapshot of the current hold (`PendingReserveRelease.items_json`) is used both for `reserve` and for the order lines, so a changed cart cannot make the hold differ from the order.
+2. Compensation after a failed order write follows the worker protocol: CAS `HELD → RELEASING` first (the order write consumes the `HELD` row in its own transaction), checks that no order exists, then unreserves; an unconfirmed unreserve goes back to `HELD` for the worker. If the commit actually succeeded, nothing is released.
+Tests: `test_retry_after_failure_with_changed_cart_reserves_and_orders_the_same_lines`, `test_compensation_after_uncertain_commit_never_releases_paid_order_hold`.

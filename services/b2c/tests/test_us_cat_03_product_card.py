@@ -318,3 +318,31 @@ def test_relative_image_url_resolved_with_media_base(client, product_card_data, 
 
     body = client.get(f"/api/v1/products/{product.id}").json()
     assert body["images"][0]["url"] == "https://media.example/s3/phone.jpg"
+
+
+def test_image_urls_outside_ascii_rfc3986_are_dropped(client, product_card_data, db_session):
+    """RFC 3986 URI is ASCII-only: Unicode digits in the port, non-ASCII host/path, bad IPv6 → not exposed."""
+    from app.models import ProductImage
+
+    product = product_card_data["base_product"]
+    product.images.clear()
+    bad = [
+        "https://cdn.example:٨٠/a.jpg",  # Arabic-Indic digits in the port
+        "https://cdn.example:８０/a.jpg",  # fullwidth digits in the port
+        "https://cdn.example/фото.jpg",  # raw non-ASCII path
+        "https://кдн.example/a.jpg",  # raw IDN host (must be punycode)
+        "https://[zz::1]/a.jpg",  # not an IPv6 literal
+        "https://user:pw@cdn.example/a.jpg",  # credentials never go to the storefront
+        "https://cdn.example/a b.jpg",
+    ]
+    good = [
+        "https://cdn.example:8443/a.jpg",
+        "https://[::1]/a.jpg",
+        "https://xn--d1acufc.example/a.jpg?x=1&y=%20#f",
+    ]
+    for i, url in enumerate(bad + good):
+        product.images.append(ProductImage(url=url, ordering=i, is_main=i == 0))
+    db_session.commit()
+
+    body = client.get(f"/api/v1/products/{product.id}").json()
+    assert [img["url"] for img in body["images"]] == good

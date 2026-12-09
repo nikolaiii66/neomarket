@@ -5,7 +5,6 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     Boolean,
-    DateTime,
     Float,
     ForeignKey,
     Integer,
@@ -16,6 +15,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
+from app.timeutil import UTCDateTime
 
 
 def _uuid() -> str:
@@ -74,8 +74,8 @@ class Product(Base):
     rating: Mapped[float] = mapped_column(Float, default=0.0)
     popularity: Mapped[int] = mapped_column(Integer, default=0)
     discount: Mapped[int] = mapped_column(Integer, default=0)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, onupdate=_now)
 
     category: Mapped[Category] = relationship()
     images: Mapped[list[ProductImage]] = relationship(back_populates="product", cascade="all, delete-orphan")
@@ -135,7 +135,7 @@ class SKU(Base):
     active_quantity: Mapped[int] = mapped_column(Integer, default=0)
     reserved_quantity: Mapped[int] = mapped_column(Integer, default=0)
     deleted: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
 
     product: Mapped[Product] = relationship(back_populates="skus")
     images: Mapped[list[SKUImage]] = relationship(back_populates="sku", cascade="all, delete-orphan")
@@ -176,7 +176,7 @@ class Buyer(Base):
     first_name: Mapped[str] = mapped_column(String(100), default="Buyer")
     last_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
 
 
 class Address(Base):
@@ -195,7 +195,7 @@ class Address(Base):
     recipient_phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
     is_default: Mapped[bool] = mapped_column(Boolean, default=False)
     comment: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
 
 
 class PaymentMethod(Base):
@@ -207,7 +207,7 @@ class PaymentMethod(Base):
     card_last4: Mapped[str | None] = mapped_column(String(4), nullable=True)
     card_brand: Mapped[str | None] = mapped_column(String(32), nullable=True)
     is_default: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
 
 
 class CartItem(Base):
@@ -223,8 +223,8 @@ class CartItem(Base):
     sku_id: Mapped[str] = mapped_column(String(36), ForeignKey("skus.id"), nullable=False)
     quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     unit_price_at_add: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, onupdate=_now)
 
     sku: Mapped[SKU] = relationship()
 
@@ -244,14 +244,14 @@ class Order(Base):
     comment: Mapped[str | None] = mapped_column(Text, nullable=True)
     cancel_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     cancel_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    cancel_next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancel_next_retry_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     idempotency_key: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True)
     idempotency_request_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
     status_history_json: Mapped[str] = mapped_column(Text, default="[]")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
-    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, onupdate=_now)
+    paid_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
     items: Mapped[list[OrderItem]] = relationship(back_populates="order", cascade="all, delete-orphan")
     address: Mapped[Address | None] = relationship()
@@ -309,8 +309,8 @@ class PendingReserveRelease(Base):
     epoch: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     state: Mapped[str] = mapped_column(String(16), default=STATE_HELD, nullable=False)
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    release_after: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    release_after: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
 
 
 class IncomingB2BEvent(Base):
@@ -324,4 +324,4 @@ class IncomingB2BEvent(Base):
     product_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     sku_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     payload_text: Mapped[str] = mapped_column("payload", Text, default="{}", nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)

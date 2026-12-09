@@ -602,3 +602,65 @@ def test_partial_unreserve_replay_does_not_release_twice(
     )
     assert again.status_code == 200
     assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 0, 5)
+
+
+def test_partial_unreserve_replay_after_other_operation_does_not_release_twice(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """Repeat of partial unreserve A after another partial unreserve B of the same order is a replay."""
+    a = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    b = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    order_id = str(uuid4())
+    assert _reserve(client, b2c_headers, [(a["id"], 3), (b["id"], 3)], order_id=order_id).status_code == 200
+
+    req_a = {"order_id": order_id, "items": [{"sku_id": a["id"], "quantity": 1}]}
+    req_b = {"order_id": order_id, "items": [{"sku_id": b["id"], "quantity": 1}]}
+    first_a = client.post(UNRESERVE, headers=b2c_headers, json=req_a)
+    assert first_a.status_code == 200
+    assert client.post(UNRESERVE, headers=b2c_headers, json=req_b).status_code == 200
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 2, 3)
+    assert _sku_state(client, auth_headers, b["product_id"], b["id"]) == (5, 2, 3)
+
+    replay_a = client.post(UNRESERVE, headers=b2c_headers, json=req_a)
+    assert replay_a.status_code == 200
+    assert replay_a.json() == first_a.json()
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 2, 3)
+    assert _sku_state(client, auth_headers, b["product_id"], b["id"]) == (5, 2, 3)
+
+
+def test_partial_unreserve_replay_with_reordered_or_split_items_does_not_release_twice(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """Same request with items in another order (or one SKU split into lines) does not release again."""
+    a = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    b = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    order_id = str(uuid4())
+    assert _reserve(client, b2c_headers, [(a["id"], 3), (b["id"], 3)], order_id=order_id).status_code == 200
+
+    first = client.post(
+        UNRESERVE,
+        headers=b2c_headers,
+        json={"order_id": order_id, "items": [{"sku_id": a["id"], "quantity": 2}, {"sku_id": b["id"], "quantity": 1}]},
+    )
+    assert first.status_code == 200
+    reordered = client.post(
+        UNRESERVE,
+        headers=b2c_headers,
+        json={"order_id": order_id, "items": [{"sku_id": b["id"], "quantity": 1}, {"sku_id": a["id"], "quantity": 2}]},
+    )
+    split = client.post(
+        UNRESERVE,
+        headers=b2c_headers,
+        json={
+            "order_id": order_id,
+            "items": [
+                {"sku_id": b["id"], "quantity": 1},
+                {"sku_id": a["id"], "quantity": 1},
+                {"sku_id": a["id"], "quantity": 1},
+            ],
+        },
+    )
+    assert reordered.status_code == 200 and split.status_code == 200
+    assert reordered.json() == first.json() == split.json()
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 1, 4)
+    assert _sku_state(client, auth_headers, b["product_id"], b["id"]) == (5, 2, 3)

@@ -4,10 +4,11 @@ import json
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
+from app.timeutil import UTCDateTime
 
 
 def _uuid() -> str:
@@ -41,8 +42,8 @@ class BlockingReason(Base):
     description: Mapped[str] = mapped_column(Text, default="", nullable=False)
     hard_block: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, onupdate=_now)
 
     cards: Mapped[list[ModerationCard]] = relationship(back_populates="blocking_reason")
 
@@ -70,13 +71,13 @@ class ModerationCard(Base):
     status: Mapped[str] = mapped_column(String(32), default=Status.PENDING, nullable=False, index=True)
     queue_priority: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     assigned_moderator_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
-    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    claim_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    decision_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    claim_expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    decision_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     # Outbound delivery lease (event id) — held while HTTP is in flight; status stays IN_REVIEW.
     decision_lease: Mapped[str | None] = mapped_column(String(36), nullable=True)
     # Wall-clock expiry for decision_lease (now + b2b_timeout + 5s). Expired leases are takeable.
-    decision_lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decision_lease_expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     decision_comment: Mapped[str] = mapped_column(Text, default="", nullable=False)
     json_before_text: Mapped[str | None] = mapped_column("json_before", Text, nullable=True)
     json_after_text: Mapped[str] = mapped_column("json_after", Text, default="{}", nullable=False)
@@ -84,8 +85,8 @@ class ModerationCard(Base):
     blocking_reason_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("blocking_reasons.id"), nullable=True
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, onupdate=_now)
 
     blocking_reason: Mapped[BlockingReason | None] = relationship(back_populates="cards")
     outgoing_events: Mapped[list[OutgoingModerationEvent]] = relationship(
@@ -132,8 +133,8 @@ class OutgoingModerationEvent(Base):
     inflight: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # Denormalized from payload for atomic EDITED vs hard-pending CAS (I2).
     hard_block: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
-    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    delivered_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
     card: Mapped[ModerationCard] = relationship(back_populates="outgoing_events")
 
@@ -154,7 +155,7 @@ class IncomingProductEvent(Base):
     event_type: Mapped[str] = mapped_column(String(32), nullable=False)
     product_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
     payload_text: Mapped[str] = mapped_column("payload", Text, default="{}", nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
 
     @property
     def payload(self) -> dict:

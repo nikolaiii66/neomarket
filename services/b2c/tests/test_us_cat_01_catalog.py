@@ -634,9 +634,8 @@ def test_forwarded_cyrillic_attribute_filters_stay_distinct(client, db_session, 
     assert by_shade.status_code == 200
     assert [i["id"] for i in by_shade.json()["items"]] == [shade_prod.id]
 
-    # Exact forwarded query keys preserved for B2B
-    assert any(k == "filters[Бренд]" for k, _ in b2b_catalog.list_calls[-2])
-    assert any(k == "filters[Оттенок]" for k, _ in b2b_catalog.list_calls[-1])
+    # Characteristic filters are matched in B2C (facet synonyms), not narrowed by B2B name matching.
+    assert not any(k.startswith("filters[") for k, _ in b2b_catalog.list_calls[-1])
 
 
 def test_catalog_price_filter_uses_current_price_after_discount(
@@ -877,3 +876,49 @@ def test_status_race_pagination_pages_do_not_overlap(client, rich_catalog, b2b_c
     # 4 products − 1 blocked = 3 visible → pages of 2 cover them without duplicates.
     assert total == 3
     assert len(ids1) + len(ids2) == 3
+
+
+def test_directory_facet_key_differs_from_name_counts_equal_listing(client, rich_catalog, db_session):
+    """Facet key (slug ``storage``) ≠ characteristic name («Встроенная память»).
+
+    Every product the facet counts for a value is listed when that value is selected, and the other
+    facets are recounted over the same products (B2B-split catalog: matching happens in B2C).
+    """
+    from app.models import SKUCharacteristic
+
+    category = rich_catalog["category"]
+    storage = CategoryFilter(
+        id=str(uuid.uuid4()), category_id=category.id, name="Встроенная память", slug="storage"
+    )
+    storage.values.extend(FilterValue(id=str(uuid.uuid4()), value=v) for v in ("256", "128"))
+    db_session.add(storage)
+    products = rich_catalog["products"]
+    # A: product-level by display name; B: variant-level by display name; C: by slug; D: none.
+    db_session.add(ProductCharacteristic(product_id=products["A"].id, name="Встроенная память", value="256"))
+    sku_b = db_session.query(SKU).filter(SKU.product_id == products["B"].id).first()
+    db_session.add(SKUCharacteristic(sku_id=sku_b.id, name="Встроенная память", value="256"))
+    db_session.add(ProductCharacteristic(product_id=products["C"].id, name="storage", value="128"))
+    db_session.commit()
+
+    facets = client.get("/api/v1/catalog/facets", params={"category_id": category.id})
+    assert facets.status_code == 200
+    counts = _facet_counts(facets)
+    assert counts["storage"] == {"256": 2, "128": 1}
+
+    for value, expected in (("256", {"A", "B"}), ("128", {"C"})):
+        for form in (f"filters[storage]", "filter[attributes][storage]", "filters[Встроенная память]"):
+            listed = _list(client, rich_catalog, (form, value))
+            assert listed.status_code == 200, listed.text
+            assert set(_ids(listed, rich_catalog)) == expected, (form, value)
+            assert listed.json()["total_count"] == len(expected)
+        # Other facets are recounted over exactly the listed products.
+        selected = client.get(
+            "/api/v1/catalog/facets",
+            params=[("category_id", category.id), ("filters[storage]", value)],
+        )
+        color_counts = _facet_counts(selected)["color"]
+        expected_colors = {"Black": 0, "White": 0}
+        spec_colors = {"A": "Black", "B": "White", "C": "Black", "D": "Black"}
+        for key in expected:
+            expected_colors[spec_colors[key]] += 1
+        assert color_counts == expected_colors

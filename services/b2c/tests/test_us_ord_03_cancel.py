@@ -578,3 +578,109 @@ def test_order_response_omits_optional_null_fields(
     OrderResponse.model_validate(cancelled)
     assert cancelled["status"] == "CANCELLED"
     assert None not in cancelled.values()
+
+
+def _seed_two_line_order(db_session, buyer_id, address, payment_method, seeded_catalog):
+    sku_a, sku_b = seeded_catalog["skus"][0], seeded_catalog["skus"][1]
+    product_a = next(p for p in seeded_catalog["products"] if p.id == sku_a.product_id)
+    product_b = next(p for p in seeded_catalog["products"] if p.id == sku_b.product_id)
+    order = _seed_order(db_session, buyer_id, address, payment_method, sku_a, product_a, status="PAID")
+    order.items.append(
+        OrderItem(
+            sku_id=sku_b.id,
+            product_id=product_b.id,
+            name=f"{product_b.title} — {sku_b.name}",
+            product_title=product_b.title,
+            sku_name=sku_b.name,
+            sku_code=sku_b.sku_code,
+            quantity=2,
+            unit_price=sku_b.price,
+            line_total=sku_b.price * 2,
+        )
+    )
+    db_session.commit()
+    return order, sku_a, sku_b
+
+
+def _not_found_for(sku_id, quantity):
+    return httpx.Response(
+        409,
+        json={
+            "code": "unreserve_conflict",
+            "message": "Active reservation not found or smaller than requested",
+            "details": {
+                "skus": [
+                    {"sku_id": sku_id, "reason": "RESERVATION_NOT_FOUND", "requested": quantity, "available": 0}
+                ]
+            },
+        },
+    )
+
+
+def test_cancel_not_completed_while_b2b_409_lists_only_some_lines(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, monkeypatch
+):
+    """B2B 409 lists only the line without a hold; the other line is still held.
+
+    The order must not become CANCELLED on that 409: B2C re-sends the still-held line, and only its
+    200 completes the cancel. If that release fails, the order stays CANCEL_PENDING.
+    """
+    order, sku_a, sku_b = _seed_two_line_order(db_session, buyer_id, address, payment_method, seeded_catalog)
+    sent = []
+    second_answer = {"status": 503}
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        sent.append(json["items"])
+        skus = {i["sku_id"] for i in json["items"]}
+        if sku_a.id in skus:
+            return _not_found_for(sku_a.id, 1)  # line A: no live hold; line B still held
+        if second_answer["status"] == 200:
+            return httpx.Response(200, json={"order_id": json["order_id"], "status": "UNRESERVED"})
+        return httpx.Response(503, json={"code": "down"})
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
+    set_b2b_client(B2BClient())
+
+    body = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers).json()
+    assert body["status"] == "CANCEL_PENDING"
+    assert sent[-1] == [{"sku_id": sku_b.id, "quantity": 2}]
+
+    # B2B recovers: the background retry releases the held line and only then completes the cancel.
+    second_answer["status"] = 200
+    db_session.expire_all()
+    stored = db_session.get(Order, order.id)
+    stored.cancel_next_retry_at = None
+    db_session.commit()
+    retry_cancel_unreserve(db_session, B2BClient(), order.id)
+    db_session.expire_all()
+    assert db_session.get(Order, order.id).status == "CANCELLED"
+    assert sent[-1] == [{"sku_id": sku_b.id, "quantity": 2}]
+
+
+def test_cancel_completes_when_every_line_reports_reservation_not_found(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, monkeypatch
+):
+    """409 with RESERVATION_NOT_FOUND for every requested line = hold already released → CANCELLED."""
+    order, sku_a, sku_b = _seed_two_line_order(db_session, buyer_id, address, payment_method, seeded_catalog)
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        return httpx.Response(
+            409,
+            json={
+                "code": "unreserve_conflict",
+                "message": "gone",
+                "details": {
+                    "skus": [
+                        {"sku_id": i["sku_id"], "reason": "RESERVATION_NOT_FOUND", "requested": i["quantity"], "available": 0}
+                        for i in json["items"]
+                    ]
+                },
+            },
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
+    set_b2b_client(B2BClient())
+    body = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers).json()
+    assert body["status"] == "CANCELLED"
