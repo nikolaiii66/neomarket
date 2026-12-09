@@ -35,3 +35,8 @@ GHA: `b2b-tests`. Локально: `cd services/b2b && python3 -m pytest -q` �
 ### Mentor follow-up — Cyrillic brand filter
 
 `filters[brand]=…` matches products whose characteristic name is the canon Cyrillic **"Бренд"** (and similarly Память/memory, Цвет/color). Keys are casefolded and aliased; ASCII-only normalization that wiped Cyrillic is removed.
+
+## Pass 15 — RFC 3339 datetimes in every response
+
+All `DateTime(timezone=True)` columns use `UTCDateTime` (`app/timeutil.py`): stored as UTC, read back timezone-aware, so `created_at`/`updated_at` in the public list, `batch`, `cart-batch` and card responses always carry `Z`/offset (SQLite used to return naive values).
+Test: `test_catalog_list_and_batches_return_rfc3339_datetimes_with_offset`.

@@ -160,18 +160,23 @@ def test_pending_event_delivers_after_moderation_recovers_without_seller_action(
     assert moderation_calls[0]["json"]["payload"]["product_id"] == product["id"]
 
 
-def test_second_sku_no_state_change(client, auth_headers, category_id, db_session, moderation_calls):
+def test_second_sku_keeps_on_moderation_and_restarts_review(client, auth_headers, category_id, db_session, moderation_calls):
+    """2nd SKU while ON_MODERATION: status stays, but the reviewed card changed → PRODUCT_EDITED + new version."""
     product = _create_product(client, auth_headers, category_id)
     first = _add_sku(client, auth_headers, product["id"], title="128GB")
     assert first.status_code == 201
-    events_after_first = len(_outbox(db_session))
+    version_before = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()["updated_at"]
 
     second = _add_sku(client, auth_headers, product["id"], title="256GB")
     assert second.status_code == 201
 
-    assert _status(client, auth_headers, product["id"]) == "ON_MODERATION"
-    assert len(_outbox(db_session)) == events_after_first
-    assert len(moderation_calls) == 1
+    got = client.get(f"/api/v1/products/{product['id']}", headers=auth_headers).json()
+    assert got["status"] == "ON_MODERATION"
+    assert got["updated_at"] != version_before
+    assert [c["json"]["event_type"] for c in moderation_calls] == ["PRODUCT_CREATED", "PRODUCT_EDITED"]
+    edited = moderation_calls[1]["json"]["payload"]
+    assert len(edited["json_before"]["skus"]) == 1
+    assert len(edited["json_after"]["skus"]) == 2
 
 
 def test_sku_on_moderated_product_returns_to_moderation_and_emits_edited(
@@ -215,16 +220,31 @@ def test_sku_on_blocked_product_returns_to_moderation_and_emits_edited(
     assert [c["json"]["event_type"] for c in moderation_calls] == ["PRODUCT_CREATED", "PRODUCT_EDITED"]
 
 
-def test_sku_on_on_moderation_product_no_status_change_and_no_event(
-    client, auth_headers, category_id, moderation_calls
+def test_stale_approve_after_sku_added_during_review_is_refused(
+    client, auth_headers, category_id, moderation_headers, moderation_calls
 ):
+    """Approve carrying the version the moderator saw (1 SKU) must not publish the card with an unseen SKU."""
+    from datetime import datetime, timezone
+
     product = _create_product(client, auth_headers, category_id)
     create_sku(client, auth_headers, product["id"])
-    assert _status(client, auth_headers, product["id"]) == "ON_MODERATION"
+    reviewed = moderation_calls[0]["json"]["payload"]["json_after"]["updated_at"]
 
     assert _add_sku(client, auth_headers, product["id"], title="256GB").status_code == 201
+    stale = client.post(
+        "/api/v1/moderation/events",
+        headers=moderation_headers,
+        json={
+            "idempotency_key": str(uuid4()),
+            "product_id": product["id"],
+            "event_type": "MODERATED",
+            "occurred_at": datetime.now(timezone.utc).isoformat(),
+            "moderator_comment": "ok",
+            "expected_updated_at": reviewed,
+        },
+    )
+    assert stale.status_code == 409, stale.text
     assert _status(client, auth_headers, product["id"]) == "ON_MODERATION"
-    assert [c["json"]["event_type"] for c in moderation_calls] == ["PRODUCT_CREATED"]
 
 
 def test_add_sku_to_hard_blocked_returns_403(client, auth_headers, category_id, moderation_headers):

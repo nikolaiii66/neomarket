@@ -1462,3 +1462,94 @@ def test_cart_changed_between_attempts_order_matches_reserve(
     assert sku.reserved_quantity == qty
     assert sku.active_quantity == before_active - qty
 
+
+
+def test_retry_after_failure_with_changed_cart_reserves_and_orders_the_same_lines(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, monkeypatch
+):
+    """Write fails, B2B releases but the ack is lost, buyer changes the cart, same key is retried.
+
+    The retry must reserve exactly the lines it writes into the order (the recorded snapshot), so the
+    warehouse hold equals the order quantities — never the changed cart against an old order.
+    """
+    from fastapi import HTTPException
+    from sqlalchemy.orm import Session
+
+    key = str(uuid.uuid4())
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    before_active = sku.active_quantity
+    real_commit = Session.commit
+    blow_once = {"armed": True}
+
+    def flaky_commit(self):
+        if blow_once["armed"] and any(isinstance(obj, Order) for obj in self.new):
+            blow_once["armed"] = False
+            raise RuntimeError("order write failed")
+        return real_commit(self)
+
+    real_unreserve = b2b_catalog.unreserve
+
+    def apply_then_503(*, order_id, items):
+        real_unreserve(order_id=order_id, items=items)
+        raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "ack lost"})
+
+    monkeypatch.setattr(Session, "commit", flaky_commit)
+    b2b_catalog.unreserve = apply_then_503  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="order write failed"):
+        checkout(client, auth_headers, address, payment_method, key=key)
+    b2b_catalog.unreserve = real_unreserve  # type: ignore[method-assign]
+
+    # Buyer changes the cart before retrying with the same key.
+    db_session.expire_all()
+    line = db_session.scalar(select(CartItem).where(CartItem.sku_id == sku.id))
+    line.quantity = qty + 2
+    real_commit(db_session)
+
+    response = checkout(client, auth_headers, address, payment_method, key=key)
+    assert response.status_code == 201, response.text
+    ordered = sum(i["quantity"] for i in response.json()["items"] if i["sku_id"] == sku.id)
+    db_session.expire_all()
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == ordered
+    assert sku.active_quantity == before_active - ordered
+
+
+def test_compensation_after_uncertain_commit_never_releases_paid_order_hold(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, monkeypatch
+):
+    """The order write commits, but the attempt sees an error (e.g. connection dropped after COMMIT).
+
+    Compensation must see that a PAID order owns the hold and must not unreserve it.
+    """
+    from sqlalchemy.orm import Session
+
+    from app.services import _order_id_for
+
+    key = str(uuid.uuid4())
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+    real_commit = Session.commit
+    armed = {"on": True}
+
+    def commit_then_fail(self):
+        if armed["on"] and any(isinstance(obj, Order) for obj in self.new):
+            armed["on"] = False
+            real_commit(self)
+            raise RuntimeError("connection lost after commit")
+        return real_commit(self)
+
+    monkeypatch.setattr(Session, "commit", commit_then_fail)
+    with pytest.raises(RuntimeError, match="connection lost after commit"):
+        checkout(client, auth_headers, address, payment_method, key=key)
+    monkeypatch.setattr(Session, "commit", real_commit)
+
+    db_session.expire_all()
+    order = db_session.get(Order, order_id)
+    assert order is not None and order.status == "PAID"
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty, "compensation released the hold of a paid order"
+    assert b2b_catalog.unreserve_calls == []
+    replay = checkout(client, auth_headers, address, payment_method, key=key)
+    assert replay.status_code in (200, 201) and replay.json()["id"] == order_id

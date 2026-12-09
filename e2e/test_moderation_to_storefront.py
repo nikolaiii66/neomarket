@@ -178,8 +178,9 @@ def test_hard_block_is_visible_to_the_seller_in_b2b_and_cannot_be_approved(stack
     assert httpx.get(stack["b2b"] + f"/api/v1/products/{product_id}", headers=seller_headers).json()["status"] == "HARD_BLOCKED"
 
 
-def test_second_sku_during_review_keeps_on_moderation_and_approve_succeeds(stack):
-    """Canon US-B2B-02: claim → 2nd SKU (no events) → still ON_MODERATION → approve 200 → MODERATED."""
+def test_second_sku_during_review_restarts_review_and_old_approve_is_refused(stack):
+    """claim → 2nd SKU → still ON_MODERATION, PRODUCT_EDITED resets the ticket → the approve of the
+    version the moderator saw (1 SKU) is refused → re-claim of the new version → approve → MODERATED."""
     seller, moderator = str(uuid.uuid4()), str(uuid.uuid4())
     seller_headers = _seller_headers(seller)
     category_id = str(uuid.uuid4())
@@ -218,11 +219,6 @@ def test_second_sku_during_review_keeps_on_moderation_and_approve_succeeds(stack
             break
     assert ticket is not None and ticket["product_id"] == product_id
 
-    with sqlite3.connect(stack["b2b_db"]) as conn:
-        before_outbox = conn.execute(
-            "SELECT COUNT(*) FROM outbox_events WHERE delivered_at IS NULL"
-        ).fetchone()[0]
-
     second = httpx.post(
         stack["b2b"] + "/api/v1/skus",
         headers=seller_headers,
@@ -237,18 +233,29 @@ def test_second_sku_during_review_keeps_on_moderation_and_approve_succeeds(stack
     )
     assert second.status_code == 201, second.text
 
-    with sqlite3.connect(stack["b2b_db"]) as conn:
-        after_outbox = conn.execute(
-            "SELECT COUNT(*) FROM outbox_events WHERE delivered_at IS NULL"
-        ).fetchone()[0]
-    assert after_outbox == before_outbox
-
     b2b_view = httpx.get(stack["b2b"] + f"/api/v1/products/{product_id}", headers=seller_headers).json()
     assert b2b_view["status"] == "ON_MODERATION"
     assert len(b2b_view["skus"]) == 2
 
-    approved = httpx.post(
+    stale = httpx.post(
         stack["moderation"] + f"/api/v1/tickets/{ticket['id']}/approve",
+        headers={"X-Moderator-Id": moderator},
+        json={"comment": "saw one sku"},
+    )
+    assert stale.status_code == 409, stale.text
+    assert httpx.get(stack["b2b"] + f"/api/v1/products/{product_id}", headers=seller_headers).json()[
+        "status"
+    ] == "ON_MODERATION"
+    assert product_id not in _storefront_ids(stack)
+
+    fresh = None
+    for _ in range(20):
+        fresh = _claim(stack, moderator)
+        if fresh["product_id"] == product_id:
+            break
+    assert fresh is not None and fresh["product_id"] == product_id
+    approved = httpx.post(
+        stack["moderation"] + f"/api/v1/tickets/{fresh['id']}/approve",
         headers={"X-Moderator-Id": moderator},
         json={"comment": "ok with both skus"},
     )

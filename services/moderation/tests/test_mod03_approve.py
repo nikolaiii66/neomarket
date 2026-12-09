@@ -885,3 +885,44 @@ def test_original_request_after_takeover_returns_200_same_result(concurrent_env,
     with Session() as db:
         final = db.get(ModerationCard, card_id)
         assert final is not None and final.status == ModerationCard.Status.MODERATED
+
+
+def test_old_undelivered_approve_is_not_resent_for_reissued_card_with_new_version(
+    client, db_session, b2b_recipient
+) -> None:
+    """Edit + re-issue: an approve saved for the previous version/claim is never resent for the new one.
+
+    First approve of version v1 is not delivered (lost). The card is then issued again for version v2
+    (seller edit + new claim) while the old row is still there. The next approve must go to B2B with
+    v2 as ``expected_updated_at`` and a new idempotency key — never the stored v1 decision.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    b2b_recipient.error = httpx.ReadTimeout("lost")
+    first = client.post(f"/api/v1/tickets/{card.id}/approve", json={}, headers=moderator_headers(moderator_id))
+    assert first.status_code == 500
+    old = b2b_recipient.calls[0]["json"]
+
+    # Re-issue for the new version: new snapshot (v2, two SKUs) and a new claim by the same moderator.
+    db_session.refresh(card)
+    v2 = (datetime.now(timezone.utc) + timedelta(seconds=5)).isoformat().replace("+00:00", "Z")
+    card.json_after = {**(card.json_after or {}), "updated_at": v2, "skus": [{"id": "a"}, {"id": "b"}]}
+    card.claimed_at = datetime.now(timezone.utc) + timedelta(seconds=5)
+    db_session.commit()
+
+    b2b_recipient.error = None
+    b2b_recipient.status_code = 204
+    retry = client.post(f"/api/v1/tickets/{card.id}/approve", json={}, headers=moderator_headers(moderator_id))
+    assert retry.status_code == 200, retry.text
+    sent = b2b_recipient.calls[-1]["json"]
+    assert sent["expected_updated_at"] == v2
+    assert sent["idempotency_key"] != old["idempotency_key"]
+    leftover = db_session.scalars(
+        select(OutgoingModerationEvent).where(
+            OutgoingModerationEvent.card_id == card.id,
+            OutgoingModerationEvent.idempotency_key == old["idempotency_key"],
+        )
+    ).all()
+    assert leftover == []

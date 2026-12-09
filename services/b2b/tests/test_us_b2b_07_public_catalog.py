@@ -547,3 +547,40 @@ def test_catalog_seller_jwt_without_service_key_returns_401(
     assert client.post(BATCH, headers=auth_headers, json={"product_ids": [product["id"]]}).status_code == 401
     assert client.post(CART_BATCH, headers=auth_headers, json={"product_ids": [product["id"]]}).status_code == 401
     assert client.get(f"{CATALOG}/{product['id']}", headers=auth_headers).status_code == 401
+
+
+_RFC3339_WITH_OFFSET = __import__("re").compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+)
+
+
+def _datetime_fields(node, path="$"):
+    """Every string value under a *_at key (any depth)."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key.endswith("_at") and isinstance(value, str):
+                yield f"{path}.{key}", value
+            else:
+                yield from _datetime_fields(value, f"{path}.{key}")
+    elif isinstance(node, list):
+        for i, value in enumerate(node):
+            yield from _datetime_fields(value, f"{path}[{i}]")
+
+
+def test_catalog_list_and_batches_return_rfc3339_datetimes_with_offset(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """OpenAPI ``format: date-time`` = RFC 3339: every created_at/updated_at carries Z or ±hh:mm."""
+    product, _ = _publish(client, auth_headers, moderation_headers, category_id, title="Dated")
+    responses = {
+        "list": client.get(CATALOG, headers=b2c_headers),
+        "batch": client.post(BATCH, headers=b2c_headers, json={"product_ids": [product["id"]]}),
+        "cart-batch": client.post(CART_BATCH, headers=b2c_headers, json={"product_ids": [product["id"]]}),
+        "card": client.get(f"{CATALOG}/{product['id']}", headers=b2c_headers),
+    }
+    for name, response in responses.items():
+        assert response.status_code == 200, (name, response.text)
+        fields = list(_datetime_fields(response.json()))
+        assert fields, name
+        bad = [(path, value) for path, value in fields if not _RFC3339_WITH_OFFSET.match(value)]
+        assert bad == [], (name, bad)

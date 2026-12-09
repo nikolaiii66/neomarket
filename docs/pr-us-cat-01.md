@@ -7,3 +7,8 @@
 5. **Price from available variants only.** `min_price`, the price filter and price sorts use only SKUs with `active_quantity > 0` (B2B does the same in its list; the card serializer was fixed too).
 6. **Category semantics (split DBs).** Existence is decided by **B2B** (`category_exists` / public list 404). A category that exists only in B2B (not in the B2C `Category` table) is still `200` with an empty page; unknown in B2B is `404 NOT_FOUND`. Local Category rows remain optional for display names and facet definitions.
 7. **Characteristic names.** Filter keys keep Unicode letters (Cyrillic). Forwarding uses the original attribute name (`filters[Бренд]=…`). Matching is by `(name, value)` with shared aliases only for OpenAPI English keys (`brand`↔`Бренд`); distinct Cyrillic names never collapse to one empty key.
+
+## Pass 15 — facet key ≠ characteristic name
+
+A directory facet is keyed by `slug` (e.g. `storage`) while products may carry the display `name` («Встроенная память»). One synonym map (slug ↔ name per category) is used for facet counts, cross-facet counts and the product list; characteristic filters are matched in B2C on the whole B2B selection (not narrowed by B2B name matching), so every counted product is listed and `total_count` equals the facet count.
+Test: `test_directory_facet_key_differs_from_name_counts_equal_listing`.

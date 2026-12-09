@@ -30,7 +30,7 @@ jobs:
       - name: Run MOD-03 concurrent edit/approve e2e
         run: python -m pytest -q e2e/test_moderation_to_storefront.py -k "concurrent_seller_edit_and_approve_never_publishes_unseen_title"
       - name: Run US-B2B-02 second SKU during review e2e
-        run: python -m pytest -q e2e/test_moderation_to_storefront.py -k "second_sku_during_review_keeps_on_moderation_and_approve_succeeds"
+        run: python -m pytest -q e2e/test_moderation_to_storefront.py -k "second_sku_during_review_restarts_review_and_old_approve_is_refused"
       - name: Run full e2e suite
         run: python -m pytest -q e2e
 

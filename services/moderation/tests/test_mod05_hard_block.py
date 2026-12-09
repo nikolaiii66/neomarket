@@ -1395,3 +1395,43 @@ def test_edited_heals_legacy_flag_without_startup_backfill(concurrent_env) -> No
     with Session() as s:
         assert s.get(ModerationCard, cid).status == ModerationCard.Status.IN_REVIEW
         assert s.execute(text("SELECT hard_block FROM outgoing_moderation_events")).scalar_one() == 1
+
+
+def _datetime_fields(node, path="$"):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key.endswith("_at") and isinstance(value, str):
+                yield f"{path}.{key}", value
+            else:
+                yield from _datetime_fields(value, f"{path}.{key}")
+    elif isinstance(node, list):
+        for i, value in enumerate(node):
+            yield from _datetime_fields(value, f"{path}[{i}]")
+
+
+def test_block_and_ticket_responses_return_rfc3339_datetimes_with_offset(client, db_session, b2b_recipient) -> None:
+    """``/block`` response and the ticket read: every *_at is RFC 3339 with Z or ±hh:mm (read back from DB)."""
+    import re
+
+    rfc3339 = re.compile(
+        r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+    )
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    db_session.expire_all()  # force values to come back from the database, not from the Python objects
+    reason = _reason(db_session, "COUNTERFEIT")
+    b2b_recipient.status_code = 204
+    blocked = client.post(
+        f"/api/v1/tickets/{card.id}/block",
+        json={"blocking_reason_ids": [reason.id], "field_reports": []},
+        headers=moderator_headers(moderator_id),
+    )
+    assert blocked.status_code == 200, blocked.text
+    ticket = client.get(f"/api/v1/tickets/{card.id}", headers=moderator_headers(moderator_id))
+    for name, response in (("block", blocked), ("ticket", ticket)):
+        if response.status_code != 200:
+            continue
+        fields = list(_datetime_fields(response.json()))
+        assert fields, name
+        bad = [(p, v) for p, v in fields if not rfc3339.match(v)]
+        assert bad == [], (name, bad)

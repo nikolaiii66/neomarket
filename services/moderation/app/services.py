@@ -240,8 +240,21 @@ def _supersede_undelivered(db: Session, card: ModerationCard) -> None:
 
 
 def _decision_fingerprint(event_type: str, payload: dict, *, ignore_moderator: bool = False) -> dict:
-    """Comparable decision identity (excludes idempotency_key / occurred_at / expected_updated_at)."""
-    keys = ("event_type", "moderator_id", "moderator_comment", "blocking_reason_id", "hard_block", "field_reports")
+    """Comparable decision identity (excludes idempotency_key / occurred_at).
+
+    ``_review`` = the review the decision was made in (reviewed product version + the claim). A saved
+    undelivered decision is reused (same key, lost-ack retry) only inside the same review; after an
+    edit or a re-issue of the card it is never resent for the new version.
+    """
+    keys = (
+        "event_type",
+        "moderator_id",
+        "moderator_comment",
+        "blocking_reason_id",
+        "hard_block",
+        "field_reports",
+        "_review",
+    )
     fp = {"event_type": event_type}
     for key in keys:
         if key == "event_type":
@@ -649,6 +662,17 @@ def _persist_outbound_event(
     return event
 
 
+def _review_identity(card: ModerationCard) -> dict:
+    """Which review a decision belongs to: reviewed B2B version + the moderator's claim."""
+    snap = card.json_after or {}
+    claimed = card.claimed_at
+    return {
+        "version": snap.get("updated_at") if isinstance(snap, dict) else None,
+        "claimed_at": claimed.isoformat() if claimed is not None else None,
+        "moderator_id": card.assigned_moderator_id,
+    }
+
+
 def _execute_decision(
     db: Session,
     card: ModerationCard,
@@ -670,6 +694,7 @@ def _execute_decision(
     for _attempt in range(2):
         db.refresh(card)
         _assert_decision_preconditions(card, moderator_id, approve=approve, via_ticket=via_ticket)
+        payload = {**payload, "_review": _review_identity(card)}
 
         existing = _find_undelivered_event(db, card)
         if (

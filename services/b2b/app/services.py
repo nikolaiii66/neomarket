@@ -109,6 +109,22 @@ def create_product(db: Session, seller_id: str, payload: ProductCreate) -> Produ
     return _load_product(db, product.id)  # type: ignore[return-value]
 
 
+def _next_version(product: Product) -> datetime:
+    """New ``updated_at`` for a seller change: strictly after the current one.
+
+    ``updated_at`` is the version Moderation echoes as ``expected_updated_at``; two edits within one
+    clock tick (or a clock step back) must still produce different versions.
+    """
+    now = datetime.now(timezone.utc)
+    current = product.updated_at
+    if current is not None:
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        if now <= current:
+            now = current + timedelta(microseconds=1)
+    return now
+
+
 def create_sku(db: Session, seller_id: str, payload: SKUCreate) -> tuple[SKU, Product]:
     product = _load_product(db, str(payload.product_id))
     if not product or product.deleted:
@@ -121,10 +137,15 @@ def create_sku(db: Session, seller_id: str, payload: SKUCreate) -> tuple[SKU, Pr
     # US-B2B-02 state machine:
     #   CREATED (first SKU)    -> ON_MODERATION + PRODUCT_CREATED
     #   MODERATED / BLOCKED    -> ON_MODERATION + PRODUCT_EDITED (re-moderation)
-    #   ON_MODERATION          -> no status change, no event
+    #   ON_MODERATION          -> stays ON_MODERATION + PRODUCT_EDITED: the card under review changed,
+    #       so the review restarts on the new version (flows/b2b-flows.md:262 — a new SKU must not
+    #       reach the storefront without moderation; MOD-03 — an approve applies only to the
+    #       version the moderator reviewed). Version (updated_at) is bumped for the MODERATED CAS.
     was_first = not any(not s.deleted for s in product.skus)
     previous_status = product.status
-    json_before = moderation_snapshot(product) if previous_status in {"MODERATED", "BLOCKED"} else None
+    json_before = (
+        moderation_snapshot(product) if previous_status in {"MODERATED", "BLOCKED", "ON_MODERATION"} else None
+    )
 
     sku = SKU(
         name=payload.name,
@@ -144,7 +165,7 @@ def create_sku(db: Session, seller_id: str, payload: SKUCreate) -> tuple[SKU, Pr
     event_type: str | None = None
     if previous_status == "CREATED" and was_first:
         event_type = "PRODUCT_CREATED"
-    elif previous_status in {"MODERATED", "BLOCKED"}:
+    elif previous_status in {"MODERATED", "BLOCKED", "ON_MODERATION"}:
         event_type = "PRODUCT_EDITED"
 
     if event_type:
@@ -156,7 +177,7 @@ def create_sku(db: Session, seller_id: str, payload: SKUCreate) -> tuple[SKU, Pr
                 status="ON_MODERATION",
                 blocking_reason_id=None,
                 moderator_comment=None,
-                updated_at=datetime.now(timezone.utc),
+                updated_at=_next_version(product),
             )
             .execution_options(synchronize_session=False)
         )
@@ -231,7 +252,7 @@ def update_product_for_seller(
             blocking_reason_id=None,
             moderator_comment=None,
             # Explicit version bump for MODERATED expected_updated_at CAS.
-            updated_at=datetime.now(timezone.utc),
+            updated_at=_next_version(product),
         )
     if values:
         # CAS: concurrent HARD_BLOCKED must win — do not clear status / rewrite card fields.
@@ -591,33 +612,6 @@ def _bump_order_inv_seq(db: Session, order_id: str) -> int:
     return nxt
 
 
-def _unreserve_ack_seq(db: Session, order_id: str) -> int | None:
-    row = _find_idempotency(db, "unreserve_ack_seq", order_id)
-    if row is None:
-        return None
-    try:
-        return int(json.loads(row.response_json).get("seq"))
-    except (TypeError, ValueError, AttributeError):
-        return None
-
-
-def _store_unreserve_ack_seq(db: Session, order_id: str, seq: int) -> None:
-    existing = _find_idempotency(db, "unreserve_ack_seq", order_id)
-    if existing is not None:
-        db.delete(existing)
-        db.flush()
-    db.add(
-        IdempotencyRecord(
-            scope="unreserve_ack_seq",
-            key=order_id,
-            request_hash="seq",
-            response_json=json.dumps({"seq": seq}),
-            status_code=200,
-        )
-    )
-    db.flush()
-
-
 def _stock_shortfall_reason(available: int) -> str:
     """Canon: zero balance is OUT_OF_STOCK; a positive but too-small balance is INSUFFICIENT_STOCK."""
     return "OUT_OF_STOCK" if available <= 0 else "INSUFFICIENT_STOCK"
@@ -706,14 +700,8 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
             db.refresh(sku)
             if sku.stock_quantity - sku.reserved_quantity <= 0:
                 enqueue_sku_out_of_stock(db, sku)
-        # New reserve generation: bump seq and drop prior unreserve ack so cancel releases live hold.
+        # New reserve generation: unreserve journal is keyed by seq, so the new hold can be released.
         _bump_order_inv_seq(db, order_id)
-        stale_unreserve = _find_idempotency(db, "unreserve", order_id)
-        if stale_unreserve is not None:
-            db.delete(stale_unreserve)
-        stale_seq = _find_idempotency(db, "unreserve_ack_seq", order_id)
-        if stale_seq is not None:
-            db.delete(stale_seq)
         # Track reserve idempotency keys per order so unreserve can tombstone them.
         meta = _find_idempotency(db, "reserve_order", order_id)
         keys: list[str] = []
@@ -774,12 +762,15 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
 def unreserve(db: Session, payload: UnreserveRequest) -> dict:
     """Releases reserved quantities; idempotent per order_id. Quantities are summed per SKU.
 
-    Per-order ``seq`` (bumped on reserve): same-seq replay returns the saved 200 without releasing
-    again (partial unreserve safe). If seq grew, the stale ack is cleared and live holds are released.
+    Every applied request is journaled per (order_id, reserve generation ``seq``, normalized items).
+    Normalized = quantities summed per SKU and sorted, so reordering / splitting lines is the same
+    request. A repeat of ANY already-applied request of the current generation — even after other
+    partial unreserves of the same order — replays the saved 200 and never releases twice.
+    A new successful reserve bumps ``seq`` and starts a fresh journal (a new hold can be released).
     """
-    req_hash = _hash_payload(payload.model_dump(mode="json"))
     requested = _aggregate_items(payload.items)
     order_id = str(payload.order_id)
+    req_hash = _hash_payload({"order_id": order_id, "items": sorted(requested.items())})
 
     def compute():
         skus = _lock_skus(db, sorted(requested))
@@ -804,13 +795,11 @@ def unreserve(db: Session, payload: UnreserveRequest) -> dict:
                 reservations[sku_id] = reservation
         # Already fully released for every line → idempotent 200 (nothing to free).
         if held_by_sku and all(h == 0 for h in held_by_sku.values()):
-            seq = _order_inv_seq(db, order_id)
             body = {
                 "order_id": order_id,
                 "status": "UNRESERVED",
                 "processed_at": datetime.now(timezone.utc).isoformat(),
             }
-            _store_unreserve_ack_seq(db, order_id, seq)
             return body, 200
         if problems:
             raise HTTPException(
@@ -853,8 +842,6 @@ def unreserve(db: Session, payload: UnreserveRequest) -> dict:
                     )
                     rec.status_code = 409
             db.delete(meta)
-        seq = _order_inv_seq(db, order_id)
-        _store_unreserve_ack_seq(db, order_id, seq)
         db.flush()
         return {
             "order_id": order_id,
@@ -864,19 +851,9 @@ def unreserve(db: Session, payload: UnreserveRequest) -> dict:
 
     with _INVENTORY_LOCK:
         current_seq = _order_inv_seq(db, order_id)
-        existing = _find_idempotency(db, "unreserve", order_id)
-        if existing is not None:
-            ack_seq = _unreserve_ack_seq(db, order_id)
-            # Exact same request on same generation → replay (no second release).
-            if ack_seq is not None and ack_seq == current_seq and existing.request_hash == req_hash:
-                return _replay(existing, req_hash)[0]
-            # Seq grew, legacy ack, or different payload on same seq → drop ack and apply live.
-            db.delete(existing)
-            stale_seq = _find_idempotency(db, "unreserve_ack_seq", order_id)
-            if stale_seq is not None:
-                db.delete(stale_seq)
-            db.flush()
-        body, _ = _idempotent(db, "unreserve", order_id, req_hash, compute)
+        # Fixed-width key (sha256) — fits idempotency_records.key on any engine.
+        journal_key = _hash_payload({"order_id": order_id, "seq": current_seq, "request": req_hash})
+        body, _ = _idempotent(db, "unreserve_req", journal_key, req_hash, compute)
     return body
 
 

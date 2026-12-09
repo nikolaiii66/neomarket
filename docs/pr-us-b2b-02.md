@@ -49,3 +49,8 @@ GHA: workflow `b2b-tests`. Локально: `cd services/b2b && python3 -m pyte
 ```
 
 `PRODUCT_EDITED` дополнительно содержит `payload.json_before`. Outbox хранит тело события; после коммита relay (`app/outbox.py`) доставляет его, `202`/`409` считаются доставкой, при сбое событие остаётся pending и повторяется с тем же `idempotency_key`.
+
+## Pass 15 — SKU added while ON_MODERATION restarts the review
+
+The status stays `ON_MODERATION`, but the card under review changed: B2B bumps the product version (`updated_at`, always strictly increasing) and emits `PRODUCT_EDITED` (json_before/json_after). Moderation returns the ticket to `PENDING`; an approve of the version without the new SKU gets 409. Same reason as canon `flows/b2b-flows.md:262` — a new SKU must not reach the storefront without moderation.
+Tests: `test_second_sku_keeps_on_moderation_and_restarts_review`, `test_stale_approve_after_sku_added_during_review_is_refused`, e2e `test_second_sku_during_review_restarts_review_and_old_approve_is_refused`.

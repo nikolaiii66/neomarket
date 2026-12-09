@@ -30,3 +30,8 @@ GHA: `b2b-tests`, `b2c-tests`.
 ### OpenAPI
 
 Соответствует `neomarket-protocols` `b2b/openapi.yaml` → `/api/v1/inventory/reserve` и `/unreserve`. Отдельный protocols-PR не нужен.
+
+## Pass 15 — partial unreserve replay is idempotent per order
+
+The unreserve journal key is `(order_id, reservation generation, normalized request)`; items are summed per SKU and sorted before hashing, so a replay after another operation, with reordered or split lines, returns the stored result and never releases twice. A new reserve starts a new generation.
+Tests: `test_partial_unreserve_replay_after_other_operation_does_not_release_twice`, `test_partial_unreserve_replay_with_reordered_or_split_items_does_not_release_twice`.
