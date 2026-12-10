@@ -581,30 +581,40 @@ def _inventory_problem(sku_id: str, reason: str, requested: int, available: int)
     return {"sku_id": sku_id, "reason": reason, "requested": requested, "available": available}
 
 
-def _order_inv_seq(db: Session, order_id: str) -> int:
-    row = _find_idempotency(db, "order_inv_seq", order_id)
+def _sku_gen_key(order_id: str, sku_id: str) -> str:
+    # Fixed-width (sha256 hex = 64) key — fits idempotency_records.key on any engine.
+    return _hash_payload({"order_id": order_id, "sku_id": sku_id})
+
+
+def _order_sku_gen(db: Session, order_id: str, sku_id: str) -> int:
+    """Reserve generation of one (order, SKU) hold; bumped only by a reserve of that SKU."""
+    row = _find_idempotency(db, "order_sku_gen", _sku_gen_key(order_id, sku_id))
     if row is None:
         return 0
     try:
-        return int(json.loads(row.response_json).get("seq", 0))
+        return int(json.loads(row.response_json).get("gen", 0))
     except (TypeError, ValueError, AttributeError):
         return 0
 
 
-def _bump_order_inv_seq(db: Session, order_id: str) -> int:
-    """Bump per-order inventory generation so a new reserve invalidates prior unreserve acks."""
-    current = _order_inv_seq(db, order_id)
-    nxt = current + 1
-    existing = _find_idempotency(db, "order_inv_seq", order_id)
+def _bump_order_sku_gen(db: Session, order_id: str, sku_id: str) -> int:
+    """A new reserve of this SKU for this order starts a fresh unreserve journal for that SKU only.
+
+    Reserving OTHER SKUs of the same order leaves this generation untouched, so a replay of an
+    already-applied unreserve of this SKU still hits its saved result and never releases twice.
+    """
+    key = _sku_gen_key(order_id, sku_id)
+    nxt = _order_sku_gen(db, order_id, sku_id) + 1
+    existing = _find_idempotency(db, "order_sku_gen", key)
     if existing is not None:
         db.delete(existing)
         db.flush()
     db.add(
         IdempotencyRecord(
-            scope="order_inv_seq",
-            key=order_id,
-            request_hash="seq",
-            response_json=json.dumps({"seq": nxt}),
+            scope="order_sku_gen",
+            key=key,
+            request_hash="gen",
+            response_json=json.dumps({"gen": nxt}),
             status_code=200,
         )
     )
@@ -635,7 +645,9 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
     """All-or-nothing reserve: quantities are summed per SKU and checked against one available balance.
 
     Idempotent by ``idempotency_key`` (SQLite: BEGIN IMMEDIATE via db engine; other engines: unique key).
-    Notes for operators: unreserve ack is bound to ``order_inv_seq`` (TTL/replay via IdempotencyRecord);
+    Every decided outcome is stored under the key — success AND the stock/blocked 409 — so a copy of the
+    request that reaches B2B late (after the caller timed out and released) can never create a hold.
+    Notes for operators: unreserve ack is bound to per-(order, SKU) ``order_sku_gen`` (IdempotencyRecord);
     SKU_OUT_OF_STOCK outbox rows retry until B2C accepts — do not drop on transient 5xx.
     """
     req_hash = _hash_payload(payload.model_dump(mode="json"))
@@ -666,7 +678,9 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
                     _inventory_problem(sku_id, _stock_shortfall_reason(available), quantity, available)
                 )
         if problems:
-            raise _reserve_conflict(problems)
+            # Decided before any stock mutation → stored under the key like a success: a duplicate or
+            # late-arriving copy of this request gets the same 409 and can never reserve afterwards.
+            return _reserve_conflict(problems).detail, 409
 
         for sku_id, quantity in requested.items():
             guarded = db.execute(
@@ -700,8 +714,10 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
             db.refresh(sku)
             if sku.stock_quantity - sku.reserved_quantity <= 0:
                 enqueue_sku_out_of_stock(db, sku)
-        # New reserve generation: unreserve journal is keyed by seq, so the new hold can be released.
-        _bump_order_inv_seq(db, order_id)
+        # New hold generation per reserved SKU: a later unreserve of THIS SKU is a new operation,
+        # while journaled unreserves of the order's other SKUs keep their saved results.
+        for sku_id in requested:
+            _bump_order_sku_gen(db, order_id, sku_id)
         # Track reserve idempotency keys per order so unreserve can tombstone them.
         meta = _find_idempotency(db, "reserve_order", order_id)
         keys: list[str] = []
@@ -755,6 +771,8 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
         )
         if status == 409 and isinstance(body, dict) and body.get("code") == "RESERVE_RELEASED":
             raise _err(409, "RESERVE_RELEASED", body.get("message") or "Reservation was released")
+        if status == 409:
+            raise HTTPException(status_code=409, detail=body)
     safe_dispatch_pending_b2c_events(db)
     return body
 
@@ -762,11 +780,12 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
 def unreserve(db: Session, payload: UnreserveRequest) -> dict:
     """Releases reserved quantities; idempotent per order_id. Quantities are summed per SKU.
 
-    Every applied request is journaled per (order_id, reserve generation ``seq``, normalized items).
-    Normalized = quantities summed per SKU and sorted, so reordering / splitting lines is the same
-    request. A repeat of ANY already-applied request of the current generation — even after other
-    partial unreserves of the same order — replays the saved 200 and never releases twice.
-    A new successful reserve bumps ``seq`` and starts a fresh journal (a new hold can be released).
+    Every applied request is journaled per (order_id, normalized items, reserve generation of EACH
+    SKU in the request). Normalized = quantities summed per SKU and sorted, so reordering / splitting
+    lines is the same request. A repeat of an already-applied request replays the saved 200 and never
+    releases twice — after other partial unreserves of the order and after additional reserves of
+    OTHER SKUs of the order alike. Only a new reserve of a SKU in the request bumps that SKU's
+    generation, so a hold created after the release can still be released.
     """
     requested = _aggregate_items(payload.items)
     order_id = str(payload.order_id)
@@ -850,9 +869,11 @@ def unreserve(db: Session, payload: UnreserveRequest) -> dict:
         }, 200
 
     with _INVENTORY_LOCK:
-        current_seq = _order_inv_seq(db, order_id)
+        gens = {sku_id: _order_sku_gen(db, order_id, sku_id) for sku_id in sorted(requested)}
         # Fixed-width key (sha256) — fits idempotency_records.key on any engine.
-        journal_key = _hash_payload({"order_id": order_id, "seq": current_seq, "request": req_hash})
+        journal_key = _hash_payload(
+            {"order_id": order_id, "gens": sorted(gens.items()), "request": req_hash}
+        )
         body, _ = _idempotent(db, "unreserve_req", journal_key, req_hash, compute)
     return body
 

@@ -684,3 +684,94 @@ def test_cancel_completes_when_every_line_reports_reservation_not_found(
     set_b2b_client(B2BClient())
     body = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers).json()
     assert body["status"] == "CANCELLED"
+
+
+class _StatefulB2BInventory:
+    """Mirrors B2B POST /inventory/unreserve: all-or-nothing; 409 lists only problem lines with ``available``."""
+
+    def __init__(self, holds):
+        self.holds = dict(holds)
+        self.up = True
+        self.sent = []
+
+    def post(self, url, json=None, headers=None, timeout=None):
+        assert url.endswith("/api/v1/inventory/unreserve"), url
+        self.sent.append(json["items"])
+        if not self.up:
+            return httpx.Response(503, json={"code": "down"})
+        requested = {}
+        for item in json["items"]:
+            requested[item["sku_id"]] = requested.get(item["sku_id"], 0) + int(item["quantity"])
+        problems = []
+        for sku_id, qty in requested.items():
+            held = self.holds.get(sku_id, 0)
+            if held == 0:
+                problems.append({"sku_id": sku_id, "reason": "RESERVATION_NOT_FOUND", "requested": qty, "available": 0})
+            elif held < qty:
+                problems.append({"sku_id": sku_id, "reason": "RESERVATION_MISMATCH", "requested": qty, "available": held})
+        if all(self.holds.get(s, 0) == 0 for s in requested):
+            return httpx.Response(200, json={"order_id": json["order_id"], "status": "UNRESERVED"})
+        if problems:
+            return httpx.Response(
+                409, json={"code": "unreserve_conflict", "message": "mismatch", "details": {"skus": problems}}
+            )
+        for sku_id, qty in requested.items():
+            self.holds[sku_id] -= qty
+        return httpx.Response(200, json={"order_id": json["order_id"], "status": "UNRESERVED"})
+
+
+def test_background_cancel_retry_releases_remainder_of_partially_released_line(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, monkeypatch
+):
+    """Cancel fails (B2B down); meanwhile part of one line's hold was already released in B2B.
+
+    The background retry must release exactly what is still held and finish the cancel — not resend the
+    full quantities forever (B2B answers RESERVATION_MISMATCH to those) and leave the rest reserved.
+    """
+    from app.services import process_pending_cancel_retries
+
+    order, sku_a, sku_b = _seed_two_line_order(db_session, buyer_id, address, payment_method, seeded_catalog)
+    b2b = _StatefulB2BInventory({sku_a.id: 1, sku_b.id: 2})
+    monkeypatch.setattr(httpx, "post", b2b.post)
+    monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
+    set_b2b_client(B2BClient())
+
+    b2b.up = False
+    body = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers).json()
+    assert body["status"] == "CANCEL_PENDING"
+
+    # One unit of line B was already released in B2B; B2B is reachable again.
+    b2b.holds[sku_b.id] = 1
+    b2b.up = True
+    db_session.expire_all()
+    db_session.get(Order, order.id).cancel_next_retry_at = None
+    db_session.commit()
+
+    assert order.id in process_pending_cancel_retries(db_session, B2BClient())
+    db_session.expire_all()
+    assert db_session.get(Order, order.id).status == "CANCELLED"
+    assert b2b.holds == {sku_a.id: 0, sku_b.id: 0}
+    assert sorted((i["sku_id"], i["quantity"]) for i in b2b.sent[-1]) == sorted([(sku_a.id, 1), (sku_b.id, 1)])
+
+
+def test_cancel_retry_with_unusable_mismatch_stays_pending(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, monkeypatch
+):
+    """MISMATCH without a usable ``available`` gives no safe quantity to release → stays CANCEL_PENDING."""
+    order, sku_a, sku_b = _seed_two_line_order(db_session, buyer_id, address, payment_method, seeded_catalog)
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        return httpx.Response(
+            409,
+            json={
+                "code": "unreserve_conflict",
+                "message": "mismatch",
+                "details": {"skus": [{"sku_id": sku_b.id, "reason": "RESERVATION_MISMATCH", "requested": 2}]},
+            },
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
+    set_b2b_client(B2BClient())
+    body = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers).json()
+    assert body["status"] == "CANCEL_PENDING"

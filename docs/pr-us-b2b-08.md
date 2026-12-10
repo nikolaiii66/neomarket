@@ -35,3 +35,9 @@ GHA: `b2b-tests`, `b2c-tests`.
 
 The unreserve journal key is `(order_id, reservation generation, normalized request)`; items are summed per SKU and sorted before hashing, so a replay after another operation, with reordered or split lines, returns the stored result and never releases twice. A new reserve starts a new generation.
 Tests: `test_partial_unreserve_replay_after_other_operation_does_not_release_twice`, `test_partial_unreserve_replay_with_reordered_or_split_items_does_not_release_twice`.
+
+## Pass 16 — reserve generation per SKU; reserve refusals are stored under the key
+
+The unreserve journal key is `(order_id, normalized request, reserve generation of each SKU in the request)`. Only a reserve of a SKU bumps that SKU's generation, so an extra reserve of OTHER positions of the same order no longer turns a replay of an applied unreserve into a new operation, while a hold re-created for the same SKU after its release can still be released.
+A reserve refused with 409 before any stock change (`OUT_OF_STOCK` / `INSUFFICIENT_STOCK` / `PRODUCT_BLOCKED`) is now stored under its `idempotency_key` like a success: a duplicate or late copy of that request gets the same 409 and can never reserve afterwards (B2C uses this to fence releases, see ORD-01).
+Tests: `test_partial_unreserve_replay_after_reserve_of_other_skus_does_not_release_twice`, `test_unreserve_still_releases_hold_created_by_new_reserve_of_same_sku`.

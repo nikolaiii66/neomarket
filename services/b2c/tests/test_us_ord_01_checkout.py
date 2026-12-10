@@ -1345,12 +1345,12 @@ def test_loser_after_winner_commit_mid_flight_no_extra_reserve(
     real_perform = services._perform_reserve
     stall_once = {"armed": True}
 
-    def mid_flight_perform(db, b2b, idempotency_key, oid, reserve_items):
+    def mid_flight_perform(db, b2b, idempotency_key, oid, reserve_items, *rest):
         if stall_once["armed"]:
             stall_once["armed"] = False
             entered.wait(timeout=10)
             assert release_loser.wait(timeout=20), "winner never released loser"
-        return real_perform(db, b2b, idempotency_key, oid, reserve_items)
+        return real_perform(db, b2b, idempotency_key, oid, reserve_items, *rest)
 
     monkeypatch.setattr(services, "_perform_reserve", mid_flight_perform)
     outcomes: dict[str, object] = {}
@@ -1418,7 +1418,12 @@ def test_concurrent_same_key_does_not_overwrite_held_snapshot(
 
     paid = checkout(client, auth_headers, address, payment_method, key=key)
     assert paid.status_code == 201, paid.text
-    assert paid.json()["items"][0]["product_title"] == "winner-title"
+    # Same quantities as the held snapshot → the hold is reused; the order carries what THIS request
+    # confirmed (current B2B title/price), never data copied from another attempt's snapshot.
+    line = paid.json()["items"][0]
+    assert line["quantity"] == qty
+    assert line["product_title"] != "winner-title"
+    assert line["unit_price"] == winner_snap[0]["unit_price"]
 
 
 def test_cart_changed_between_attempts_order_matches_reserve(
@@ -1553,3 +1558,227 @@ def test_compensation_after_uncertain_commit_never_releases_paid_order_hold(
     assert b2b_catalog.unreserve_calls == []
     replay = checkout(client, auth_headers, address, payment_method, key=key)
     assert replay.status_code in (200, 201) and replay.json()["id"] == order_id
+
+
+# --- Pass 16: arbiter remarks of 10 Dec -------------------------------------------------------------
+
+
+def _leave_live_hold_after_failed_write(client, auth_headers, address, payment_method, b2b_catalog, monkeypatch, key, **extra):
+    """First attempt reserves, the order write fails and the release is not confirmed → hold stays tracked."""
+    from fastapi import HTTPException
+    from sqlalchemy.orm import Session
+
+    real_commit = Session.commit
+    blow_once = {"armed": True}
+
+    def flaky_commit(self):
+        if blow_once["armed"] and any(isinstance(obj, Order) for obj in self.new):
+            blow_once["armed"] = False
+            raise RuntimeError("order write failed")
+        return real_commit(self)
+
+    real_unreserve = b2b_catalog.unreserve
+
+    def down(*, order_id, items):
+        raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "down"})
+
+    monkeypatch.setattr(Session, "commit", flaky_commit)
+    b2b_catalog.unreserve = down  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="order write failed"):
+        checkout(client, auth_headers, address, payment_method, key=key, **extra)
+    b2b_catalog.unreserve = real_unreserve  # type: ignore[method-assign]
+    monkeypatch.setattr(Session, "commit", real_commit)
+
+
+def test_reserve_completed_late_by_b2b_is_still_released(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session
+):
+    """B2C times out on reserve, releases, and only THEN B2B applies the queued request: no orphan hold."""
+    from fastapi import HTTPException
+
+    from app.services import _order_id_for, process_pending_reserve_releases
+
+    key = str(uuid.uuid4())
+    sku = cart_with_item["sku"]
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+    real_reserve = b2b_catalog.reserve
+    queued: list[dict] = []
+
+    def timeout_but_queued(*, order_id, idempotency_key, items):
+        if not queued:
+            queued.append({"order_id": order_id, "idempotency_key": idempotency_key, "items": items})
+            raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "timeout"})
+        return real_reserve(order_id=order_id, idempotency_key=idempotency_key, items=items)
+
+    b2b_catalog.reserve = timeout_but_queued  # type: ignore[method-assign]
+    assert checkout(client, auth_headers, address, payment_method, key=key).status_code == 503
+
+    # Worker releases before B2B has processed the queued reserve.
+    released = process_pending_reserve_releases(db_session, b2b_catalog)
+    assert order_id in released
+    assert db_session.get(PendingReserveRelease, order_id) is None
+
+    # The queued request now reaches B2B (late completion).
+    late = real_reserve(**queued[0])
+    assert not late.get("reserved"), late
+    db_session.expire_all()
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == 0
+    assert db_session.get(Order, order_id) is None
+
+
+def test_parallel_retries_after_release_reserve_once(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session
+):
+    """Two same-key attempts both learn the previous hold was released: ONE new hold, ONE order.
+
+    Deterministic interleaving: our attempt gets RESERVE_RELEASED for epoch 0; at that moment the
+    parallel attempt (which saw the same tombstone) has already moved to the next epoch and reserved.
+    """
+    from app.models import ReserveKeyEpoch
+    from app.services import _order_id_for
+
+    key = str(uuid.uuid4())
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+    stale_key = _b2b_idempotency_key(key, order_id, 0)
+    b2b_catalog._released_keys.add(stale_key)  # hold of epoch 0 was released in B2B
+
+    real_reserve = b2b_catalog.reserve
+    peer_session = sessionmaker(bind=db_session.get_bind(), autoflush=False, autocommit=False)
+    peer_done = {"done": False}
+
+    def reserve(*, order_id, idempotency_key, items):
+        result = real_reserve(order_id=order_id, idempotency_key=idempotency_key, items=items)
+        if idempotency_key == stale_key and not peer_done["done"]:
+            peer_done["done"] = True
+            with peer_session() as s:  # the parallel attempt: epoch 0 → 1, reserve under epoch 1
+                s.merge(ReserveKeyEpoch(order_id=order_id, epoch=1))
+                s.commit()
+            real_reserve(order_id=order_id, idempotency_key=_b2b_idempotency_key(key, order_id, 1), items=items)
+        return result
+
+    b2b_catalog.reserve = reserve  # type: ignore[method-assign]
+    response = checkout(client, auth_headers, address, payment_method, key=key)
+    assert response.status_code == 201, response.text
+    assert response.json()["id"] == order_id
+    db_session.expire_all()
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty  # one hold: our attempt joined the peer's epoch-1 key
+    keys = {c["idempotency_key"] for c in b2b_catalog.reserve_calls if c["order_id"] == order_id}
+    assert _b2b_idempotency_key(key, order_id, 2) not in keys
+
+
+def test_retry_after_failure_orders_newly_confirmed_quantities(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, monkeypatch
+):
+    """Retry with a changed, re-confirmed cart: hold AND order follow the new confirmation, not the old attempt."""
+    key = str(uuid.uuid4())
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    before_active = sku.active_quantity
+    _leave_live_hold_after_failed_write(client, auth_headers, address, payment_method, b2b_catalog, monkeypatch, key)
+    db_session.expire_all()
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty  # old attempt's hold is still live
+
+    line = db_session.scalar(select(CartItem).where(CartItem.sku_id == sku.id))
+    line.quantity = qty + 1
+    db_session.commit()
+    confirmed = snapshot_of(cart_with_item, quantity=qty + 1)
+    response = checkout(client, auth_headers, address, payment_method, key=key, items_snapshot=confirmed)
+    assert response.status_code == 201, response.text
+    ordered = sum(i["quantity"] for i in response.json()["items"] if i["sku_id"] == sku.id)
+    assert ordered == qty + 1
+    db_session.expire_all()
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty + 1
+    assert sku.active_quantity == before_active - (qty + 1)
+
+
+def test_retry_after_failure_orders_newly_confirmed_price(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, monkeypatch
+):
+    """Same quantities, new price confirmed in the retry's snapshot: the order uses the confirmed price."""
+    key = str(uuid.uuid4())
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    _leave_live_hold_after_failed_write(client, auth_headers, address, payment_method, b2b_catalog, monkeypatch, key)
+
+    db_session.expire_all()
+    db_session.refresh(sku)
+    new_price = int(sku.price) + 100
+    sku.price = new_price
+    db_session.commit()
+    confirmed = snapshot_of(cart_with_item, unit_price=new_price)
+    response = checkout(client, auth_headers, address, payment_method, key=key, items_snapshot=confirmed)
+    assert response.status_code == 201, response.text
+    item = response.json()["items"][0]
+    assert item["unit_price"] == new_price
+    assert item["quantity"] == qty
+    db_session.expire_all()
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty
+
+
+def test_parallel_retry_with_changed_cart_returns_created_order(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, monkeypatch
+):
+    """Unchanged request, cart changed meanwhile, the peer created the order first → same order, not 409."""
+    import threading
+
+    import app.services as services
+    from app.services import _order_id_for
+
+    key = str(uuid.uuid4())
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+
+    # Like real B2B: the same reserve key with a different item set is refused (idempotency conflict).
+    real_reserve = b2b_catalog.reserve
+    seen: dict[str, list] = {}
+
+    def strict_reserve(*, order_id, idempotency_key, items):
+        canon = sorted((i["sku_id"], int(i["quantity"])) for i in items)
+        if seen.setdefault(idempotency_key, canon) != canon:
+            return {"reserved": False, "failed_items": [{"sku_id": canon[0][0], "reason": "IDEMPOTENCY_CONFLICT"}]}
+        return real_reserve(order_id=order_id, idempotency_key=idempotency_key, items=items)
+
+    b2b_catalog.reserve = strict_reserve  # type: ignore[method-assign]
+
+    # The buyer changed the cart: the in-flight retry already read quantity qty+1.
+    line = db_session.scalar(select(CartItem).where(CartItem.sku_id == sku.id))
+    line.quantity = qty + 1
+    db_session.commit()
+
+    real_record = services._record_pending_reserve
+    paused = {"armed": True}
+    Session2 = sessionmaker(bind=db_session.get_bind(), autoflush=False, autocommit=False)
+
+    def record(db, oid, items):
+        if paused["armed"]:
+            paused["armed"] = False
+            # Meanwhile the first attempt (which saw the cart before the change) creates the order.
+            with Session2() as s:
+                s.scalar(select(CartItem).where(CartItem.sku_id == sku.id)).quantity = qty
+                s.commit()
+            winner: dict = {}
+            t = threading.Thread(
+                target=lambda: winner.setdefault(
+                    "r", checkout(client, auth_headers, address, payment_method, key=key)
+                )
+            )
+            t.start()
+            t.join(timeout=30)
+            assert winner["r"].status_code == 201, winner["r"].text
+        return real_record(db, oid, items)
+
+    monkeypatch.setattr(services, "_record_pending_reserve", record)
+    loser = checkout(client, auth_headers, address, payment_method, key=key)
+    assert loser.status_code == 201, loser.text
+    assert loser.json()["id"] == order_id
+    db_session.expire_all()
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty

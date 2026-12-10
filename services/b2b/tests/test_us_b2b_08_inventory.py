@@ -664,3 +664,57 @@ def test_partial_unreserve_replay_with_reordered_or_split_items_does_not_release
     assert reordered.json() == first.json() == split.json()
     assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 1, 4)
     assert _sku_state(client, auth_headers, b["product_id"], b["id"]) == (5, 2, 3)
+
+
+def test_partial_unreserve_replay_after_reserve_of_other_skus_does_not_release_twice(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """Extra reserve of OTHER SKUs of the same order must not turn a replay of an applied unreserve into a new one."""
+    a = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    b = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    order_id = str(uuid4())
+    assert _reserve(client, b2c_headers, [(a["id"], 3)], order_id=order_id).status_code == 200
+
+    req_a = {"order_id": order_id, "items": [{"sku_id": a["id"], "quantity": 1}]}
+    first = client.post(UNRESERVE, headers=b2c_headers, json=req_a)
+    assert first.status_code == 200
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 2, 3)
+
+    # Composition of the order's hold changes: another SKU is reserved for the same order.
+    assert _reserve(client, b2c_headers, [(b["id"], 2)], order_id=order_id).status_code == 200
+    assert _sku_state(client, auth_headers, b["product_id"], b["id"]) == (5, 2, 3)
+
+    replay = client.post(UNRESERVE, headers=b2c_headers, json=req_a)
+    assert replay.status_code == 200
+    assert replay.json() == first.json()
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 2, 3)
+    assert _sku_state(client, auth_headers, b["product_id"], b["id"]) == (5, 2, 3)
+
+    # A mixed replay is also unaffected by the other SKU's reserve.
+    mixed = {"order_id": order_id, "items": [{"sku_id": a["id"], "quantity": 1}, {"sku_id": b["id"], "quantity": 1}]}
+    m1 = client.post(UNRESERVE, headers=b2c_headers, json=mixed)
+    assert m1.status_code == 200
+    assert _reserve(client, b2c_headers, [(b["id"], 1)], order_id=order_id).status_code == 200
+    # b's hold was re-reserved → the mixed request touching b is a NEW operation (new hold can be released) ...
+    # ... but a plain replay of the a-only request still replays.
+    assert client.post(UNRESERVE, headers=b2c_headers, json=req_a).json() == first.json()
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 1, 4)
+    assert _sku_state(client, auth_headers, b["product_id"], b["id"]) == (5, 2, 3)
+
+
+def test_unreserve_still_releases_hold_created_by_new_reserve_of_same_sku(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """After full release, a new reserve of the same SKU is a new hold; the next unreserve releases it."""
+    a = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    b = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    order_id = str(uuid4())
+    assert _reserve(client, b2c_headers, [(a["id"], 2), (b["id"], 1)], order_id=order_id).status_code == 200
+    req = {"order_id": order_id, "items": [{"sku_id": a["id"], "quantity": 2}]}
+    assert client.post(UNRESERVE, headers=b2c_headers, json=req).status_code == 200
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 0, 5)
+    assert _reserve(client, b2c_headers, [(a["id"], 2)], order_id=order_id).status_code == 200
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 2, 3)
+    assert client.post(UNRESERVE, headers=b2c_headers, json=req).status_code == 200
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 0, 5)
+    assert _sku_state(client, auth_headers, b["product_id"], b["id"]) == (5, 1, 4)

@@ -926,3 +926,60 @@ def test_old_undelivered_approve_is_not_resent_for_reissued_card_with_new_versio
         )
     ).all()
     assert leftover == []
+
+
+@pytest.mark.parametrize("route", ["ticket", "product"])
+def test_started_approve_is_refused_after_edit_and_reissue_to_same_moderator(
+    client, db_session, b2b_recipient, monkeypatch, route
+) -> None:
+    """Approve already read the card; meanwhile the seller edits and the card is issued AGAIN to the
+    same moderator (new version, new claim). The started approve belongs to the interrupted review:
+    canon «Товар изменился (EDITED) во время review» → 409, and nothing is sent to B2B.
+    """
+    import app.services as services
+    from datetime import datetime, timedelta, timezone
+
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    product_id = card.product_id
+    real_execute = services._execute_decision
+    interleaved = {"done": False}
+
+    def edit_and_reissue_then_continue(db, card_obj, **kwargs):
+        if not interleaved["done"]:
+            interleaved["done"] = True
+            v2 = (datetime.now(timezone.utc) + timedelta(seconds=5)).isoformat().replace("+00:00", "Z")
+            services.handle_product_event(
+                db,
+                {
+                    "event_type": "EDITED",
+                    "idempotency_key": str(uuid.uuid4()),
+                    "product_id": product_id,
+                    "payload": {
+                        "product_id": product_id,
+                        "json_after": {"skus": [{"id": str(uuid.uuid4())}], "title": "Edited", "updated_at": v2},
+                    },
+                },
+            )
+            reissued = services.claim_next(db, moderator_id=moderator_id)
+            assert reissued is not None and reissued.id == card_obj.id
+            assert reissued.status == ModerationCard.Status.IN_REVIEW
+            assert reissued.assigned_moderator_id == moderator_id
+        return real_execute(db, card_obj, **kwargs)
+
+    monkeypatch.setattr(services, "_execute_decision", edit_and_reissue_then_continue)
+    url = f"/api/v1/tickets/{card.id}/approve" if route == "ticket" else f"/api/v1/products/{product_id}/approve"
+    response = client.post(url, json={}, headers=moderator_headers(moderator_id))
+
+    assert response.status_code == 409, response.text
+    assert b2b_recipient.calls == []
+    db_session.expire_all()
+    fresh = db_session.get(ModerationCard, card.id)
+    assert fresh.status == ModerationCard.Status.IN_REVIEW  # the new review is untouched
+    assert fresh.decision_lease is None
+
+    # A NEW approve in the new review (after the moderator looked at v2) goes through as usual.
+    b2b_recipient.status_code = 204
+    again = client.post(url, json={}, headers=moderator_headers(moderator_id))
+    assert again.status_code == 200, again.text
+    assert b2b_recipient.calls[-1]["json"]["expected_updated_at"] == fresh.json_after["updated_at"]

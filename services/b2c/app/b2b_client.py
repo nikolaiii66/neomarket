@@ -228,16 +228,20 @@ class HttpB2BCatalogApi:
     def unreserve(self, *, order_id: str, items: list[dict[str, Any]]) -> None:
         """Release the order's hold in B2B; returns only when NO line of the order is still held.
 
-        B2B 409 lists only the problem lines. ``RESERVATION_NOT_FOUND`` for every requested line means
-        the hold is already gone (idempotent success). If only some lines are NOT_FOUND, the others are
-        still held: re-send just those lines (a different, normalized request for B2B) and require 200.
-        Any other reason (e.g. ``RESERVATION_MISMATCH``) means stock is still held → 503, caller retries.
+        B2B unreserve is all-or-nothing and its 409 lists only the problem lines (``details.skus`` with
+        the quantity still ``available`` in the order's hold). The request is narrowed to what B2B
+        actually still holds and re-sent until B2B answers 200:
+        * ``RESERVATION_NOT_FOUND`` — nothing of that line is held any more → drop the line;
+        * ``RESERVATION_MISMATCH`` with ``0 < available < requested`` — part of the line was already
+          released (e.g. by an earlier partial unreserve) → release exactly the remaining ``available``.
+        Every requested line NOT_FOUND = hold already gone (idempotent success). Anything else (unknown
+        reason, unusable body, transport error) means stock may still be held → 503, caller retries.
         """
         pending: dict[str, int] = {}
         for item in items:
             sku_id = str(item["sku_id"])
             pending[sku_id] = pending.get(sku_id, 0) + int(item["quantity"])
-        for _ in range(2):
+        for _ in range(3):
             body = {"order_id": order_id, "items": [{"sku_id": k, "quantity": v} for k, v in pending.items()]}
             response = self._post_inventory("/api/v1/inventory/unreserve", body)
             if response.status_code == 200:
@@ -245,17 +249,29 @@ class HttpB2BCatalogApi:
             if response.status_code != 409:
                 raise _b2b_unavailable()
             problems = _unreserve_problems(response)
-            if problems is None or any(r != "RESERVATION_NOT_FOUND" for r in problems.values()):
+            if problems is None:
                 raise _b2b_unavailable()
-            still_held = {k: v for k, v in pending.items() if k not in problems}
-            if not still_held:
+            narrowed = dict(pending)
+            for sku_id, (reason, available) in problems.items():
+                if sku_id not in narrowed:
+                    raise _b2b_unavailable()
+                if reason == "RESERVATION_NOT_FOUND":
+                    narrowed.pop(sku_id)
+                elif reason == "RESERVATION_MISMATCH" and available is not None and 0 < available < narrowed[sku_id]:
+                    narrowed[sku_id] = available
+                else:
+                    raise _b2b_unavailable()
+            if not narrowed:
                 return
-            pending = still_held
+            pending = narrowed
         raise _b2b_unavailable()
 
 
-def _unreserve_problems(response: httpx.Response) -> dict[str, str] | None:
-    """``{sku_id: reason}`` from a B2B unreserve 409 (``details.skus``); None if the body is unusable."""
+def _unreserve_problems(response: httpx.Response) -> dict[str, tuple[str, int | None]] | None:
+    """``{sku_id: (reason, available)}`` from a B2B unreserve 409 (``details.skus``); None if unusable.
+
+    ``available`` is the quantity B2B still holds for that line of the order (None if absent/invalid).
+    """
     try:
         body = response.json()
     except ValueError:
@@ -268,11 +284,13 @@ def _unreserve_problems(response: httpx.Response) -> dict[str, str] | None:
     skus = details.get("skus")
     if not isinstance(skus, list) or not skus:
         return None
-    out: dict[str, str] = {}
+    out: dict[str, tuple[str, int | None]] = {}
     for p in skus:
         if not isinstance(p, dict) or not p.get("sku_id"):
             return None
-        out[str(p["sku_id"])] = str(p.get("reason") or "")
+        raw = p.get("available")
+        available = raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else None
+        out[str(p["sku_id"])] = (str(p.get("reason") or ""), available)
     return out
 
 

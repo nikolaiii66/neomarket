@@ -6,7 +6,7 @@ from uuid import UUID
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import and_, exists, or_, select, update
+from sqlalchemy import and_, exists, or_, select, true, update
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -428,8 +428,20 @@ def _decision_in_progress_error(*, via_ticket: bool, current_status: str) -> HTT
     )
 
 
-def _acquire_decision_lease(db: Session, card: ModerationCard, event_id: str) -> bool:
-    """CAS: lease NULL or expired. Takeover clears stale inflight. Commits so peers see it."""
+def _review_clause(review: dict | None):
+    """SQL guard: the card is still in the SAME review (same claim) the decision was started for."""
+    if review is None:
+        return true()
+    claimed = review.get("claimed_at_dt")
+    if claimed is None:
+        return ModerationCard.claimed_at.is_(None)
+    return ModerationCard.claimed_at == claimed
+
+
+def _acquire_decision_lease(
+    db: Session, card: ModerationCard, event_id: str, review: dict | None = None
+) -> bool:
+    """CAS: lease NULL or expired, same review. Takeover clears stale inflight. Commits so peers see it."""
     now = _now()
     expires = _lease_expiry(now)
     prev_lease = card.decision_lease
@@ -438,6 +450,7 @@ def _acquire_decision_lease(db: Session, card: ModerationCard, event_id: str) ->
         .where(
             ModerationCard.id == card.id,
             ModerationCard.status == ModerationCard.Status.IN_REVIEW,
+            _review_clause(review),
             or_(
                 ModerationCard.decision_lease.is_(None),
                 ModerationCard.decision_lease_expires_at.is_(None),
@@ -490,6 +503,7 @@ def _finalize_card_after_delivery(
     moderator_id: str,
     approve: bool,
     via_ticket: bool,
+    review: dict | None = None,
 ) -> None:
     """Txn2 after B2B 2xx: CAS IN_REVIEW → final status + mark delivered. Card was never finalized early."""
     card_id = card.id
@@ -501,6 +515,7 @@ def _finalize_card_after_delivery(
             ModerationCard.status == ModerationCard.Status.IN_REVIEW,
             ModerationCard.assigned_moderator_id == moderator_id,
             ModerationCard.decision_lease == event_id,
+            _review_clause(review),
         )
         .values(
             status=target_status,
@@ -573,6 +588,7 @@ def _deliver_and_finalize(
     moderator_id: str,
     approve: bool,
     via_ticket: bool,
+    review: dict | None = None,
 ) -> None:
     """HTTP after outbound row is committed (card still IN_REVIEW). Finalize only on 2xx/204."""
     request_payload = {k: v for k, v in (event.payload or {}).items() if not str(k).startswith("_")}
@@ -603,6 +619,7 @@ def _deliver_and_finalize(
         moderator_id=moderator_id,
         approve=approve,
         via_ticket=via_ticket,
+        review=review,
     )
 
 
@@ -673,6 +690,22 @@ def _review_identity(card: ModerationCard) -> dict:
     }
 
 
+def _capture_review(card: ModerationCard) -> dict:
+    """Snapshot of the review at the moment the decision request read the card (start of the request)."""
+    return {"identity": _review_identity(card), "claimed_at_dt": card.claimed_at}
+
+
+def _review_interrupted_error() -> HTTPException:
+    # Canon moderation-flows.md «Товар изменился (EDITED) во время review»: 409 for the interrupted review,
+    # even if the card was issued again to the same moderator meanwhile.
+    return _http_error(
+        409,
+        "PRODUCT_CHANGED",
+        "Product was changed during review; reload the card and review it again",
+        details={"reason": "REVIEW_INTERRUPTED"},
+    )
+
+
 def _execute_decision(
     db: Session,
     card: ModerationCard,
@@ -686,15 +719,25 @@ def _execute_decision(
     field_reports: list,
     approve: bool,
     via_ticket: bool,
+    review: dict | None = None,
 ) -> None:
-    """IN_REVIEW until B2B 2xx. Fresh lease → immediate 409 DECISION_IN_PROGRESS (no sleep)."""
+    """IN_REVIEW until B2B 2xx. Fresh lease → immediate 409 DECISION_IN_PROGRESS (no sleep).
+
+    ``review`` is the review the request started in (``_capture_review``). Every step — the re-read,
+    the lease CAS and the final CAS — requires the card to still be in THAT review: an edit followed
+    by a new issue of the card (even to the same moderator) interrupts it → 409, nothing is sent.
+    """
     from uuid import uuid4 as _uuid4
 
     card_id = card.id
+    if review is None:
+        review = _capture_review(card)
     for _attempt in range(2):
         db.refresh(card)
         _assert_decision_preconditions(card, moderator_id, approve=approve, via_ticket=via_ticket)
-        payload = {**payload, "_review": _review_identity(card)}
+        if _review_identity(card) != review["identity"]:
+            raise _review_interrupted_error()
+        payload = {**payload, "_review": review["identity"]}
 
         existing = _find_undelivered_event(db, card)
         if (
@@ -708,10 +751,12 @@ def _execute_decision(
             raise _decision_in_progress_error(via_ticket=via_ticket, current_status=card.status)
 
         lease_token = str(_uuid4())
-        if not _acquire_decision_lease(db, card, lease_token):
+        if not _acquire_decision_lease(db, card, lease_token, review):
             db.expire_all()
             db.refresh(card)
             _assert_decision_preconditions(card, moderator_id, approve=approve, via_ticket=via_ticket)
+            if _review_identity(card) != review["identity"]:
+                raise _review_interrupted_error()
             if card.decision_lease is not None and not _lease_is_expired(card):
                 raise _decision_in_progress_error(via_ticket=via_ticket, current_status=card.status)
             continue
@@ -771,6 +816,7 @@ def _execute_decision(
                 moderator_id=moderator_id,
                 approve=approve,
                 via_ticket=via_ticket,
+                review=review,
             )
             return
         except HTTPException:
@@ -812,6 +858,7 @@ def approve_card(
         get_card_by_id(db, ticket_id) if ticket_id else get_card_by_product(db, product_id or ""),
         via_ticket=via_ticket,
     )
+    review = _capture_review(card)  # the review this approve belongs to
     _assert_decision_preconditions(card, moderator_id, approve=True, via_ticket=via_ticket)
     if not has_skus(card.json_after or {}):
         raise _http_error(409, "NO_SKUS", "Product has no SKUs, cannot approve")
@@ -836,6 +883,7 @@ def approve_card(
         field_reports=[],
         approve=True,
         via_ticket=via_ticket,
+        review=review,
     )
 
     if protocol_response:
@@ -878,6 +926,7 @@ def decline_card(
         get_card_by_id(db, ticket_id) if ticket_id else get_card_by_product(db, product_id or ""),
         via_ticket=via_ticket,
     )
+    review = _capture_review(card)  # the review this decision belongs to
     _assert_decision_preconditions(card, moderator_id, via_ticket=via_ticket)
 
     reason = resolve_blocking_reason(db, payload)
@@ -917,6 +966,7 @@ def decline_card(
         field_reports=field_reports,
         approve=False,
         via_ticket=via_ticket,
+        review=review,
     )
 
     if protocol_response:

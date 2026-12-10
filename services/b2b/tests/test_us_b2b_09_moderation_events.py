@@ -648,6 +648,12 @@ import pytest as _pytest
         "٢٠٢٤-01-01T12:00:00Z",  # non-ASCII (Arabic-Indic) digits
         "2024-01-01T12:00:00.５Z",  # fullwidth digit in the fraction
         "2024-01-01 12:00:00Z",  # space instead of T
+        "2024-01-01T12:00:00Z\n",  # trailing newline: the whole string must be a date-time
+        "2024-01-01T12:00:00Z ",  # trailing space
+        "2026-03-15T23:59:60Z",  # 23:59:60 UTC, but not at the end of a month
+        "2024-12-31T23:59:60Z",  # month end, but IERS announced no leap second there
+        "2026-12-07T23:59:60Z",  # not a month end
+        "1970-12-31T23:59:60Z",  # before leap seconds existed (UTC leap seconds start 1972)
     ],
 )
 def test_occurred_at_outside_rfc3339_returns_400_and_product_unchanged(
@@ -669,6 +675,9 @@ def test_occurred_at_outside_rfc3339_returns_400_and_product_unchanged(
     [
         "2016-12-31T23:59:60Z",  # real leap second
         "2017-01-01T02:59:60+03:00",  # same instant written with an offset
+        "1972-06-30T23:59:60Z",  # first leap second
+        "2015-06-30T23:59:60.5Z",  # leap second with a fraction
+        "2024-01-01T12:00:00-00:00",  # unknown local offset (RFC 3339 §4.3)
         "2024-01-01t12:00:00.123456789z",  # lowercase t/z and >6 fraction digits are valid RFC 3339
     ],
 )
