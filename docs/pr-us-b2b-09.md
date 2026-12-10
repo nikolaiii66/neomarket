@@ -27,3 +27,8 @@ GHA: `b2b-tests`, `b2c-tests`.
 
 One parser (`app/timeutil.parse_rfc3339`) in B2B, B2C and Moderation: ASCII digits only, offset hour ≤ 23 / minute ≤ 59, `T`/`Z` in any case, any fraction length, and second `60` only at 23:59:60 UTC (a real leap second). Everything else → 400 `VALIDATION_ERROR`, product unchanged.
 Tests: `test_occurred_at_outside_rfc3339_returns_400_and_product_unchanged`, `test_valid_rfc3339_occurred_at_including_leap_second_is_accepted`.
+
+## Pass 16 — RFC 3339 checked as a whole string; leap seconds only where they occur
+
+`parse_rfc3339` (same module in all three services) matches the whole string (`fullmatch`: a trailing newline or space is a 400). A leap second `:60` is accepted only at 23:59:60 UTC at the end of a month in which one occurs (RFC 3339 §5.7 / Appendix D): up to the last month end already decided by IERS Bulletin C, exactly the 27 IERS dates (1972-06-30 … 2016-12-31); for months not yet announced, only a month end. Mid-month or non-IERS 23:59:60, and any `:60` before 1972, are 400 and leave the product unchanged.
+Tests: new cases in `test_occurred_at_outside_rfc3339_returns_400_and_product_unchanged` and `test_valid_rfc3339_occurred_at_including_leap_second_is_accepted`.
