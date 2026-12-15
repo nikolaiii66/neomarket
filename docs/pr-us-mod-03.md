@@ -15,3 +15,8 @@ Tests: `test_old_undelivered_approve_is_not_resent_for_reissued_card_with_new_ve
 
 Approve/decline capture the review (reviewed version, claim time, moderator) when the request first reads the card. The re-read inside the decision, the decision-lease CAS and the final CAS all require the card to still be in THAT review (`claimed_at` in the WHERE clause). If the seller edited the product and the card was issued again — even to the same moderator — the started request gets 409 `PRODUCT_CHANGED` (`REVIEW_INTERRUPTED`, canon «Товар изменился (EDITED) во время review») and nothing is sent to B2B; a new approve in the new review works as usual.
 Test: `test_started_approve_is_refused_after_edit_and_reissue_to_same_moderator` (ticket and product routes).
+
+## Pass 17 — edit between saving the decision and its re-read
+
+* After the decision row is committed the service re-reads card and row by id (`_reread_bound_decision`) instead of refreshing ORM objects. If a seller edit reset the review and deleted the undelivered row → 409 `PRODUCT_CHANGED` (`REVIEW_INTERRUPTED`); if the product was deleted → 404. Nothing is sent to B2B; cleanup of the lease / inflight flag works by ids.
+Test: `test_edit_between_saving_decision_and_its_reread_returns_409_and_sends_nothing` (EDITED / DELETED × ticket / product route).

@@ -628,13 +628,17 @@ def test_cancel_not_completed_while_b2b_409_lists_only_some_lines(
     order, sku_a, sku_b = _seed_two_line_order(db_session, buyer_id, address, payment_method, seeded_catalog)
     sent = []
     second_answer = {"status": 503}
+    b_released = {"done": False}
 
     def fake_post(url, json=None, headers=None, timeout=None):
         sent.append(json["items"])
         skus = {i["sku_id"] for i in json["items"]}
         if sku_a.id in skus:
+            if b_released["done"]:  # nothing of the order is held any more → B2B answers 200
+                return httpx.Response(200, json={"order_id": json["order_id"], "status": "UNRESERVED"})
             return _not_found_for(sku_a.id, 1)  # line A: no live hold; line B still held
         if second_answer["status"] == 200:
+            b_released["done"] = True
             return httpx.Response(200, json={"order_id": json["order_id"], "status": "UNRESERVED"})
         return httpx.Response(503, json={"code": "down"})
 
@@ -655,7 +659,9 @@ def test_cancel_not_completed_while_b2b_409_lists_only_some_lines(
     retry_cancel_unreserve(db_session, B2BClient(), order.id)
     db_session.expire_all()
     assert db_session.get(Order, order.id).status == "CANCELLED"
-    assert sent[-1] == [{"sku_id": sku_b.id, "quantity": 2}]
+    # The held line was released, then the full request confirmed nothing of the order is held.
+    assert sent[-2] == [{"sku_id": sku_b.id, "quantity": 2}]
+    assert sorted((i["sku_id"], i["quantity"]) for i in sent[-1]) == sorted([(sku_a.id, 1), (sku_b.id, 2)])
 
 
 def test_cancel_completes_when_every_line_reports_reservation_not_found(
@@ -687,12 +693,20 @@ def test_cancel_completes_when_every_line_reports_reservation_not_found(
 
 
 class _StatefulB2BInventory:
-    """Mirrors B2B POST /inventory/unreserve: all-or-nothing; 409 lists only problem lines with ``available``."""
+    """Mirrors B2B POST /inventory/unreserve, including its idempotency journal.
+
+    All-or-nothing; 409 lists only problem lines with ``available``. Like B2B, an applied keyless request
+    is journaled per line by its normalized body: repeating an identical body replays the saved 200 and
+    releases nothing (no reserves happen here, so a line's hold never gets a new generation). A request
+    with ``idempotency_key`` is journaled under that key instead.
+    """
 
     def __init__(self, holds):
         self.holds = dict(holds)
         self.up = True
         self.sent = []
+        self._applied_lines = {}
+        self._applied_keys = {}
 
     def post(self, url, json=None, headers=None, timeout=None):
         assert url.endswith("/api/v1/inventory/unreserve"), url
@@ -702,22 +716,37 @@ class _StatefulB2BInventory:
         requested = {}
         for item in json["items"]:
             requested[item["sku_id"]] = requested.get(item["sku_id"], 0) + int(item["quantity"])
+        body_key = tuple(sorted(requested.items()))
+        key = json.get("idempotency_key")
+        if key is not None:
+            if key in self._applied_keys:
+                return httpx.Response(200, json=self._applied_keys[key])
+            lines = dict(requested)
+        else:
+            lines = {s: q for s, q in requested.items() if (s, body_key) not in self._applied_lines}
+            if not lines:
+                return httpx.Response(200, json=self._applied_lines[(min(requested), body_key)])
         problems = []
-        for sku_id, qty in requested.items():
+        for sku_id, qty in lines.items():
             held = self.holds.get(sku_id, 0)
             if held == 0:
                 problems.append({"sku_id": sku_id, "reason": "RESERVATION_NOT_FOUND", "requested": qty, "available": 0})
             elif held < qty:
                 problems.append({"sku_id": sku_id, "reason": "RESERVATION_MISMATCH", "requested": qty, "available": held})
-        if all(self.holds.get(s, 0) == 0 for s in requested):
-            return httpx.Response(200, json={"order_id": json["order_id"], "status": "UNRESERVED"})
-        if problems:
-            return httpx.Response(
-                409, json={"code": "unreserve_conflict", "message": "mismatch", "details": {"skus": problems}}
-            )
-        for sku_id, qty in requested.items():
-            self.holds[sku_id] -= qty
-        return httpx.Response(200, json={"order_id": json["order_id"], "status": "UNRESERVED"})
+        saved = {"order_id": json["order_id"], "status": "UNRESERVED", "processed_at": f"t{len(self.sent)}"}
+        if not all(self.holds.get(s, 0) == 0 for s in lines):
+            if problems:
+                return httpx.Response(
+                    409, json={"code": "unreserve_conflict", "message": "mismatch", "details": {"skus": problems}}
+                )
+            for sku_id, qty in lines.items():
+                self.holds[sku_id] -= qty
+        if key is not None:
+            self._applied_keys[key] = saved
+        else:
+            for sku_id in lines:
+                self._applied_lines[(sku_id, body_key)] = saved
+        return httpx.Response(200, json=saved)
 
 
 def test_background_cancel_retry_releases_remainder_of_partially_released_line(
@@ -751,7 +780,8 @@ def test_background_cancel_retry_releases_remainder_of_partially_released_line(
     db_session.expire_all()
     assert db_session.get(Order, order.id).status == "CANCELLED"
     assert b2b.holds == {sku_a.id: 0, sku_b.id: 0}
-    assert sorted((i["sku_id"], i["quantity"]) for i in b2b.sent[-1]) == sorted([(sku_a.id, 1), (sku_b.id, 1)])
+    assert sorted((i["sku_id"], i["quantity"]) for i in b2b.sent[-2]) == sorted([(sku_a.id, 1), (sku_b.id, 1)])
+    assert sorted((i["sku_id"], i["quantity"]) for i in b2b.sent[-1]) == sorted([(sku_a.id, 1), (sku_b.id, 2)])
 
 
 def test_cancel_retry_with_unusable_mismatch_stays_pending(
@@ -775,3 +805,61 @@ def test_cancel_retry_with_unusable_mismatch_stays_pending(
     set_b2b_client(B2BClient())
     body = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers).json()
     assert body["status"] == "CANCEL_PENDING"
+
+
+def test_cancel_releases_remainder_equal_to_an_earlier_release_that_b2b_journaled(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, monkeypatch
+):
+    """B2B already released part of the hold and saved that 200; the remainder equals the released part.
+
+    Order holds A:1, B:2. Earlier releases {A:1} and {B:1} were applied and journaled by B2B. The cancel's
+    narrowed request "release the remaining B:1" has the same body as the earlier {B:1}: sent as is, B2B
+    would answer with the saved confirmation and release nothing. The order may become CANCELLED only once
+    B2B holds nothing for it.
+    """
+    order, sku_a, sku_b = _seed_two_line_order(db_session, buyer_id, address, payment_method, seeded_catalog)
+    b2b = _StatefulB2BInventory({sku_a.id: 1, sku_b.id: 2})
+    earlier_b = {"order_id": order.id, "items": [{"sku_id": sku_b.id, "quantity": 1}]}
+    assert b2b.post("http://b2b.test/api/v1/inventory/unreserve", json={"order_id": order.id, "items": [{"sku_id": sku_a.id, "quantity": 1}]}).status_code == 200
+    first_b = b2b.post("http://b2b.test/api/v1/inventory/unreserve", json=earlier_b)
+    assert first_b.status_code == 200
+    assert b2b.holds == {sku_a.id: 0, sku_b.id: 1}
+    # The B2B journal really replays that body: the same keyless request releases nothing.
+    assert b2b.post("http://b2b.test/api/v1/inventory/unreserve", json=earlier_b).json() == first_b.json()
+    assert b2b.holds == {sku_a.id: 0, sku_b.id: 1}
+
+    monkeypatch.setattr(httpx, "post", b2b.post)
+    monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
+    set_b2b_client(B2BClient())
+    body = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers).json()
+
+    assert body["status"] == "CANCELLED"
+    assert b2b.holds == {sku_a.id: 0, sku_b.id: 0}
+    # Sent: full request (409) → remainder B:1 as a new release → full request again confirms nothing is held.
+    assert b2b.sent[-2] == [{"sku_id": sku_b.id, "quantity": 1}]
+    assert sorted((i["sku_id"], i["quantity"]) for i in b2b.sent[-1]) == sorted([(sku_a.id, 1), (sku_b.id, 2)])
+    db_session.expire_all()
+    assert db_session.get(Order, order.id).status == "CANCELLED"
+
+
+def test_cancel_stays_pending_while_b2b_answers_remainder_with_old_confirmation(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, monkeypatch
+):
+    """If the remainder request is still answered with a saved confirmation and B2B keeps holding stock,
+    the next check sees the hold → the order must not be CANCELLED (stays CANCEL_PENDING)."""
+    order, sku_a, sku_b = _seed_two_line_order(db_session, buyer_id, address, payment_method, seeded_catalog)
+    b2b = _StatefulB2BInventory({sku_a.id: 0, sku_b.id: 1})
+    original_post = b2b.post
+
+    def stale_post(url, json=None, headers=None, timeout=None):
+        if json.get("idempotency_key") is not None:  # B2B ignores the key and replays an old 200
+            b2b.sent.append(json["items"])
+            return httpx.Response(200, json={"order_id": json["order_id"], "status": "UNRESERVED"})
+        return original_post(url, json=json, headers=headers, timeout=timeout)
+
+    monkeypatch.setattr(httpx, "post", stale_post)
+    monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
+    set_b2b_client(B2BClient())
+    body = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers).json()
+    assert body["status"] == "CANCEL_PENDING"
+    assert b2b.holds[sku_b.id] == 1

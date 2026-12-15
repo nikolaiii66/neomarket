@@ -21,3 +21,9 @@ Tests: `test_retry_after_failure_with_changed_cart_reserves_and_orders_the_same_
 * **Confirmed lines.** The order is always written from the lines THIS request confirmed (cart priced by the B2B read that passed the snapshot check). If an earlier failed attempt with the same key still holds other quantities, that hold is released (fenced) and exactly the confirmed quantities are reserved; a hold of a still-running attempt is waited for.
 * **Unchanged retry after the order exists.** A fresh pending row re-reads the order before taking new stock, and every reserve failure re-checks for the created order, so the same request gets that order instead of a warehouse refusal produced by a changed cart.
 Tests: `test_reserve_completed_late_by_b2b_is_still_released`, `test_parallel_retries_after_release_reserve_once`, `test_retry_after_failure_orders_newly_confirmed_quantities`, `test_retry_after_failure_orders_newly_confirmed_price`, `test_parallel_retry_with_changed_cart_returns_created_order`.
+
+## Pass 17 — late success answer for a released hold
+
+* Before `PAID` the attempt re-sends the reserve key whose answer it got. B2B replays the stored success only while that hold was never released (any unreserve of the order tombstones the key → `RESERVE_RELEASED`). The order row then consumes the HELD pending row of exactly that epoch in the same transaction; a release must claim that row first, so no release can slip in between the check and `PAID`.
+* If the hold is gone, the epoch is retired (CAS) and ONE new hold is taken under the next key, tracked by a HELD row; if stock is gone, the checkout fails without an order.
+Test: `test_late_reserve_success_for_released_hold_never_pays_without_live_hold` (stock available → one live hold of the order's quantity; sold out → no order, no hold).

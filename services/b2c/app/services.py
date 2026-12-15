@@ -723,7 +723,7 @@ def create_order(
                 return _wait_for_same_key_order(db, idempotency_key, buyer_id, req_hash)
 
     try:
-        _perform_reserve(db, b2b, idempotency_key, order_id, reserve_items, line_snapshot)
+        confirmed_epoch = _perform_reserve(db, b2b, idempotency_key, order_id, reserve_items, line_snapshot)
     except HTTPException as exc:
         detail = exc.detail if isinstance(exc.detail, dict) else {}
         if exc.status_code == 409 and detail.get("code") == "RESERVE_FAILED":
@@ -738,7 +738,28 @@ def create_order(
         _mark_pending_reserve_due(db, order_id)
         raise
 
-    remembered_epoch = _reserve_epoch(db, order_id)
+    def _reserve_again() -> tuple[dict, int] | None:
+        """Take ONE new hold under the current epoch's key, tracked by a HELD row; None → claim again."""
+        nonlocal confirmed_epoch
+        again = _record_pending_reserve(db, order_id, line_snapshot)
+        if again in {"CONFLICT", "RELEASING", "NEWER"} or (
+            again == "IN_FLIGHT"
+            and _reserve_items_from_snapshot(_saved_line_snapshot(db, order_id, line_snapshot)) != reserve_items
+        ):
+            # A peer owns the new epoch's hold with its own lines — its order is the answer.
+            return _wait_for_same_key_order(db, idempotency_key, buyer_id, req_hash)
+        try:
+            confirmed_epoch = _perform_reserve(db, b2b, idempotency_key, order_id, reserve_items, line_snapshot)
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            if exc.status_code == 409 and detail.get("code") == "RESERVE_FAILED":
+                if again == "OK":
+                    _clear_pending_reserve(db, order_id)
+                return _replay_or(exc)
+            _mark_pending_reserve_due(db, order_id)
+            return _replay_or(exc)
+        return None
+
     claim_retries = 0
     while True:
         now = datetime.now(timezone.utc)
@@ -746,6 +767,32 @@ def create_order(
         if pending is not None and pending.state == PendingReserveRelease.STATE_RELEASING:
             db.rollback()
             return _wait_for_same_key_order(db, idempotency_key, buyer_id, req_hash)
+        # A "reserved" answer may be a LATE answer: B2B created the hold, the worker released it, and
+        # only then did the answer reach us. It proves nothing about the hold now. Ask B2B again with
+        # the very key that answer belongs to: B2B replays the success only while that hold was never
+        # released (any unreserve of the order tombstones the key → RESERVE_RELEASED). The order row
+        # below then consumes the HELD row of exactly that epoch in the same transaction, and a release
+        # has to claim that row first — so no release can slip in between this check and PAID.
+        try:
+            live = _hold_is_live(b2b, order_id, confirmed_epoch, reserve_items)
+        except HTTPException as exc:
+            _mark_pending_reserve_due(db, order_id)
+            return _replay_or(exc)
+        if not live:
+            db.rollback()
+            replay = _replay_if_created(db, idempotency_key, buyer_id, req_hash)
+            if replay is not None:
+                return replay
+            if claim_retries >= 1:
+                _mark_pending_reserve_due(db, order_id)
+                raise _b2b_unavailable_err()
+            claim_retries += 1
+            # The confirmed hold is gone: retire its epoch (CAS) and reserve once under the next key.
+            _bump_reserve_epoch(db, order_id, sync_pending=True, from_epoch=confirmed_epoch)
+            outcome = _reserve_again()
+            if outcome is not None:
+                return outcome
+            continue
         # The hold has exactly our quantities (checked above / guarded by the epoch claim below);
         # order rows carry the prices this request confirmed.
         lines = line_snapshot
@@ -797,8 +844,9 @@ def create_order(
             .where(
                 PendingReserveRelease.order_id == order_id,
                 PendingReserveRelease.state == PendingReserveRelease.STATE_HELD,
-                # Only the hold WE reserved: a row re-recorded after a release belongs to a newer epoch.
-                PendingReserveRelease.epoch == remembered_epoch,
+                # Only the hold WE got (and just re-confirmed) — the epoch of the key B2B answered for.
+                # A row re-recorded after a release belongs to a newer epoch.
+                PendingReserveRelease.epoch == confirmed_epoch,
             )
             .execution_options(synchronize_session=False)
         )
@@ -812,30 +860,14 @@ def create_order(
             if pending_now is not None and pending_now.state == PendingReserveRelease.STATE_RELEASING:
                 return _wait_for_same_key_order(db, idempotency_key, buyer_id, req_hash)
             current_epoch = _reserve_epoch(db, order_id)
-            if current_epoch > remembered_epoch:
+            if current_epoch > confirmed_epoch:
                 # Epoch grew (confirmed release elsewhere) — safe to reserve once under the new epoch.
                 if claim_retries >= 1:
                     raise _err(409, "RESERVE_FAILED", "Could not reserve stock for the order")
                 claim_retries += 1
-                again = _record_pending_reserve(db, order_id, line_snapshot)
-                if again in {"CONFLICT", "RELEASING", "NEWER"} or (
-                    again == "IN_FLIGHT"
-                    and _reserve_items_from_snapshot(_saved_line_snapshot(db, order_id, line_snapshot))
-                    != reserve_items
-                ):
-                    # A peer owns the new epoch's hold with its own lines — its order is the answer.
-                    return _wait_for_same_key_order(db, idempotency_key, buyer_id, req_hash)
-                try:
-                    _perform_reserve(db, b2b, idempotency_key, order_id, reserve_items, line_snapshot)
-                except HTTPException as exc:
-                    detail = exc.detail if isinstance(exc.detail, dict) else {}
-                    if exc.status_code == 409 and detail.get("code") == "RESERVE_FAILED":
-                        if again == "OK":
-                            _clear_pending_reserve(db, order_id)
-                        return _replay_or(exc)
-                    _mark_pending_reserve_due(db, order_id)
-                    return _replay_or(exc)
-                remembered_epoch = _reserve_epoch(db, order_id)
+                outcome = _reserve_again()
+                if outcome is not None:
+                    return outcome
                 continue
             return _wait_for_same_key_order(db, idempotency_key, buyer_id, req_hash)
         try:
@@ -848,7 +880,7 @@ def create_order(
                 raise
             # Delete pending only if same epoch as our attempt; other epoch → overdue for worker.
             pending_left = db.get(PendingReserveRelease, order_id)
-            if pending_left is not None and int(pending_left.epoch or 0) == remembered_epoch:
+            if pending_left is not None and int(pending_left.epoch or 0) == confirmed_epoch:
                 _clear_pending_reserve(db, order_id)
             elif pending_left is not None:
                 _mark_pending_reserve_due(db, order_id)
@@ -866,7 +898,8 @@ def _perform_reserve(
     order_id: str,
     reserve_items: list[dict],
     lines: list[dict] | None = None,
-) -> None:
+) -> int:
+    """Reserve in B2B under the current epoch's key; returns the epoch whose key B2B confirmed."""
     epoch = _reserve_epoch(db, order_id)
     reserve_key = _b2b_idempotency_key(idempotency_key, order_id, epoch)
     reserve_result = b2b.reserve(
@@ -906,6 +939,17 @@ def _perform_reserve(
             "Could not reserve stock for the order",
             details={"failed_items": reserve_result.get("failed_items", [])},
         )
+    return epoch
+
+
+def _hold_is_live(b2b: B2BClient, order_id: str, epoch: int, items: list[dict]) -> bool:
+    """True only if B2B still holds what the reserve key of ``epoch`` reserved.
+
+    Re-sends that key: B2B replays its stored success while the hold is intact and answers
+    ``RESERVE_RELEASED`` once any unreserve of the order happened after it. Raises 503 on no answer.
+    """
+    result = b2b.reserve(order_id=order_id, idempotency_key=_b2b_idempotency_key("", order_id, epoch), items=items)
+    return bool(result.get("reserved"))
 
 
 def _b2b_unavailable_err() -> HTTPException:

@@ -983,3 +983,74 @@ def test_started_approve_is_refused_after_edit_and_reissue_to_same_moderator(
     again = client.post(url, json={}, headers=moderator_headers(moderator_id))
     assert again.status_code == 200, again.text
     assert b2b_recipient.calls[-1]["json"]["expected_updated_at"] == fresh.json_after["updated_at"]
+
+
+@pytest.mark.parametrize("route", ["ticket", "product"])
+@pytest.mark.parametrize("seller_event", ["EDITED", "DELETED"])
+def test_edit_between_saving_decision_and_its_reread_returns_409_and_sends_nothing(
+    client, db_session, b2b_recipient, route, seller_event
+) -> None:
+    """The decision row is committed; BEFORE the service re-reads it for sending, the seller edits the
+    product (EDITED deletes the undelivered row and resets the review) — or deletes it.
+
+    Canon «Товар изменился (EDITED) во время review»: the approve gets 409 (404 if the product is gone),
+    never a 500, and the old decision is not sent to B2B.
+    """
+    from sqlalchemy import event as sa_event
+    from sqlalchemy.orm import sessionmaker
+
+    import app.services as services
+
+    moderator_id = str(uuid.uuid4())
+    card = make_card(db_session, moderator_id=moderator_id)
+    card_id, product_id = card.id, card.product_id
+    peer = sessionmaker(bind=db_session.get_bind(), autoflush=False, autocommit=False)
+    state = {"armed": False, "done": False}
+
+    def after_flush(session, flush_context):
+        if session is db_session and not state["done"]:
+            if any(isinstance(obj, OutgoingModerationEvent) for obj in session.new):
+                state["armed"] = True  # this transaction saves the decision row
+
+    def after_commit(session):
+        if session is db_session and state["armed"] and not state["done"]:
+            state["done"] = True  # decision row is committed; the re-read has not happened yet
+            with peer() as s:
+                services.handle_product_event(
+                    s,
+                    {
+                        "event_type": seller_event,
+                        "idempotency_key": str(uuid.uuid4()),
+                        "product_id": product_id,
+                        "payload": {
+                            "product_id": product_id,
+                            "json_after": {"skus": [{"id": str(uuid.uuid4())}], "title": "Edited", "updated_at": "2030-01-01T00:00:00Z"},
+                        },
+                    },
+                )
+
+    sa_event.listen(db_session, "after_flush", after_flush)
+    sa_event.listen(db_session, "after_commit", after_commit)
+    try:
+        url = f"/api/v1/tickets/{card_id}/approve" if route == "ticket" else f"/api/v1/products/{product_id}/approve"
+        response = client.post(url, json={}, headers=moderator_headers(moderator_id))
+    finally:
+        sa_event.remove(db_session, "after_flush", after_flush)
+        sa_event.remove(db_session, "after_commit", after_commit)
+
+    assert state["done"], "the seller event must land between saving the decision and its re-read"
+    assert b2b_recipient.calls == []  # the old decision never left Moderation
+    db_session.expire_all()
+    remaining = db_session.scalars(
+        select(OutgoingModerationEvent).where(OutgoingModerationEvent.card_id == card_id)
+    ).all()
+    assert remaining == []
+    if seller_event == "EDITED":
+        assert response.status_code == 409, response.text
+        assert response.json()["code"] == "PRODUCT_CHANGED"
+        fresh = db_session.get(ModerationCard, card_id)
+        assert fresh.status == ModerationCard.Status.PENDING  # back in the queue for a new review
+        assert fresh.decision_lease is None
+    else:
+        assert response.status_code == 404, response.text
+        assert db_session.get(ModerationCard, card_id) is None

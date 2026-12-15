@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Protocol
 from urllib.parse import urljoin
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import httpx
 from fastapi import HTTPException
@@ -236,16 +236,40 @@ class HttpB2BCatalogApi:
           released (e.g. by an earlier partial unreserve) → release exactly the remaining ``available``.
         Every requested line NOT_FOUND = hold already gone (idempotent success). Anything else (unknown
         reason, unusable body, transport error) means stock may still be held → 503, caller retries.
+
+        A narrowed request is a NEW release, not a repeat of anything sent before: it carries its own
+        fresh ``idempotency_key``. Without it B2B (journal keyed by the request body) would answer a
+        narrowed body that happens to equal an earlier release — e.g. "release the remaining 1 of B"
+        after an earlier "release 1 of B" — with that earlier saved 200 and release nothing, and the
+        order would be marked CANCELLED while stock is still held. B2B never releases more than the
+        order holds, so a fresh key per narrowed send cannot over-release on a lost-response retry.
+
+        Success is only ever concluded from B2B's answer to the FULL original request: a 200 to a
+        narrowed send is followed by the original request again, which B2B answers with 200 only when
+        nothing of the order is held any more (otherwise its 409 shows what is still held and narrowing
+        continues). So even a confirmation that released nothing cannot complete the caller's cancel.
         """
         pending: dict[str, int] = {}
         for item in items:
             sku_id = str(item["sku_id"])
             pending[sku_id] = pending.get(sku_id, 0) + int(item["quantity"])
-        for _ in range(3):
-            body = {"order_id": order_id, "items": [{"sku_id": k, "quantity": v} for k, v in pending.items()]}
+        original = dict(pending)
+        narrowed_send = False
+        for _ in range(5):
+            body: dict[str, Any] = {
+                "order_id": order_id,
+                "items": [{"sku_id": k, "quantity": v} for k, v in pending.items()],
+            }
+            if narrowed_send:
+                body["idempotency_key"] = str(uuid4())
             response = self._post_inventory("/api/v1/inventory/unreserve", body)
             if response.status_code == 200:
-                return
+                if not narrowed_send:
+                    return
+                # The narrowed remainder was accepted — confirm with the original request that the order's
+                # hold is really gone before reporting success.
+                pending, narrowed_send = dict(original), False
+                continue
             if response.status_code != 409:
                 raise _b2b_unavailable()
             problems = _unreserve_problems(response)
@@ -264,6 +288,7 @@ class HttpB2BCatalogApi:
             if not narrowed:
                 return
             pending = narrowed
+            narrowed_send = True
         raise _b2b_unavailable()
 
 
