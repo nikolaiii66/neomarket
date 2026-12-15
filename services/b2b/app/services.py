@@ -780,23 +780,35 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
 def unreserve(db: Session, payload: UnreserveRequest) -> dict:
     """Releases reserved quantities; idempotent per order_id. Quantities are summed per SKU.
 
-    Every applied request is journaled per (order_id, normalized items, reserve generation of EACH
-    SKU in the request). Normalized = quantities summed per SKU and sorted, so reordering / splitting
-    lines is the same request. A repeat of an already-applied request replays the saved 200 and never
-    releases twice — after other partial unreserves of the order and after additional reserves of
-    OTHER SKUs of the order alike. Only a new reserve of a SKU in the request bumps that SKU's
-    generation, so a hold created after the release can still be released.
+    Journal (keyless request, the protocol shape): every applied request is recorded PER LINE —
+    one record per (order_id, SKU, reserve generation of that SKU, normalized request). Normalized =
+    quantities summed per SKU and sorted, so reordering / splitting lines is the same request. On a
+    repeat each line is decided on its own:
+    * the line's SKU has not been reserved again since the request was applied → that line is a
+      replay and is NOT released again (after other partial unreserves of the order and after new
+      reserves of OTHER SKUs of the order alike);
+    * the line's SKU got a new reserve (its generation moved) → the hold is new, so that line is
+      released again.
+    A repeat of a two-SKU request after a new reserve of only the first SKU therefore releases only
+    the first SKU's new hold; the second SKU's hold does not change. A full replay (no line moved)
+    returns the saved 200.
+
+    Optional ``idempotency_key`` (extension; the protocol body is unchanged and the key may be
+    omitted): the request is journaled under (order_id, key) instead, so two DIFFERENT operations with
+    identical bodies — e.g. releasing the remaining 2 units after an earlier release of 2 units — are
+    not mistaken for a replay of each other. The same key replays the saved 200; the same key with a
+    different body → 409 idempotency_conflict. Either way B2B never releases more than the order holds.
     """
     requested = _aggregate_items(payload.items)
     order_id = str(payload.order_id)
     req_hash = _hash_payload({"order_id": order_id, "items": sorted(requested.items())})
 
-    def compute():
-        skus = _lock_skus(db, sorted(requested))
+    def compute(lines: dict[str, int]):
+        skus = _lock_skus(db, sorted(lines))
         problems = []
         reservations: dict[str, Reservation] = {}
         held_by_sku: dict[str, int] = {}
-        for sku_id, quantity in requested.items():
+        for sku_id, quantity in lines.items():
             reservation = db.scalar(
                 select(Reservation).where(
                     Reservation.order_id == order_id,
@@ -830,7 +842,7 @@ def unreserve(db: Session, payload: UnreserveRequest) -> dict:
                 },
             )
 
-        for sku_id, quantity in requested.items():
+        for sku_id, quantity in lines.items():
             guarded = db.execute(
                 update(SKU)
                 .where(SKU.id == sku_id, SKU.reserved_quantity >= quantity)
@@ -869,13 +881,49 @@ def unreserve(db: Session, payload: UnreserveRequest) -> dict:
         }, 200
 
     with _INVENTORY_LOCK:
-        gens = {sku_id: _order_sku_gen(db, order_id, sku_id) for sku_id in sorted(requested)}
-        # Fixed-width key (sha256) — fits idempotency_records.key on any engine.
-        journal_key = _hash_payload(
-            {"order_id": order_id, "gens": sorted(gens.items()), "request": req_hash}
-        )
-        body, _ = _idempotent(db, "unreserve_req", journal_key, req_hash, compute)
-    return body
+        if payload.idempotency_key is not None:
+            key_journal = _hash_payload({"order_id": order_id, "idempotency_key": str(payload.idempotency_key)})
+            body, _ = _idempotent(db, "unreserve_key", key_journal, req_hash, lambda: compute(requested))
+            return body
+        for _ in range(3):
+            gens = {sku_id: _order_sku_gen(db, order_id, sku_id) for sku_id in sorted(requested)}
+            # Fixed-width keys (sha256) — fit idempotency_records.key on any engine.
+            line_keys = {
+                sku_id: _hash_payload(
+                    {"order_id": order_id, "sku_id": sku_id, "gen": gen, "request": req_hash}
+                )
+                for sku_id, gen in gens.items()
+            }
+            applied = {sku_id: _find_idempotency(db, "unreserve_line", key) for sku_id, key in line_keys.items()}
+            fresh = {sku_id: requested[sku_id] for sku_id in sorted(requested) if applied[sku_id] is None}
+            if not fresh:
+                # Every line of this request was already applied to the hold it still refers to.
+                return json.loads(applied[min(applied)].response_json)
+            try:
+                body, status = compute(fresh)
+            except HTTPException:
+                db.rollback()
+                raise
+            response_json = json.dumps(body, default=str)
+            for sku_id in fresh:
+                db.add(
+                    IdempotencyRecord(
+                        scope="unreserve_line",
+                        key=line_keys[sku_id],
+                        request_hash=req_hash,
+                        response_json=response_json,
+                        status_code=status,
+                    )
+                )
+            try:
+                db.commit()
+            except IntegrityError:
+                # A concurrent copy of this request recorded (some of) the lines first; our stock change is
+                # rolled back with it. Re-evaluate: lines it applied replay, the rest are applied now.
+                db.rollback()
+                continue
+            return body
+        raise _err(409, "unreserve_conflict", "Concurrent unreserve of the same lines; retry")
 
 
 def _fetch_catalog_reason(reason_id: str) -> tuple[str, str] | None:

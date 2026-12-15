@@ -163,6 +163,9 @@ class ReserveRequest(BaseModel):
 class UnreserveRequest(BaseModel):
     order_id: UUID
     items: list[InventoryItem] = Field(min_length=1)
+    # Optional extension (not required by the protocol): journal this release under (order_id, key)
+    # instead of the request body, so two different releases with identical bodies stay distinct.
+    idempotency_key: UUID | None = None
 
 
 class InventoryOrderResponse(BaseModel):

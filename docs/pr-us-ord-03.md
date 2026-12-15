@@ -13,3 +13,9 @@ Tests: `test_cancel_not_completed_while_b2b_409_lists_only_some_lines`, `test_ca
 
 B2B's unreserve 409 lists each problem line with the quantity still `available` in the order's hold. The B2C client narrows the request to what B2B still holds and re-sends it: `RESERVATION_NOT_FOUND` drops the line, `RESERVATION_MISMATCH` with `0 < available < requested` releases exactly `available`. So when part of a line was already released, the background retry frees the remainder and the order becomes `CANCELLED`. A mismatch without a usable `available`, or any other reason, keeps `CANCEL_PENDING`.
 Tests: `test_background_cancel_retry_releases_remainder_of_partially_released_line`, `test_cancel_retry_with_unusable_mismatch_stays_pending`.
+
+## Pass 17 — remainder equal to an earlier release
+
+* A narrowed request ("release what is still held") is a new release: B2C sends it with its own fresh `idempotency_key`, so B2B cannot answer it with the saved confirmation of an earlier release that had the same body.
+* Success is concluded only from B2B's answer to the **full original** request: after a narrowed 200 the original request is sent again; B2B answers 200 to it only when nothing of the order is held. Otherwise its 409 shows what is still held and the order stays `CANCEL_PENDING` for the worker.
+Tests: `test_cancel_releases_remainder_equal_to_an_earlier_release_that_b2b_journaled`, `test_cancel_stays_pending_while_b2b_answers_remainder_with_old_confirmation`; e2e on live B2B + B2C: `e2e/test_order_cancel_b2b.py::test_cancel_releases_remainder_equal_to_earlier_release_saved_by_b2b`.

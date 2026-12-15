@@ -718,3 +718,71 @@ def test_unreserve_still_releases_hold_created_by_new_reserve_of_same_sku(
     assert client.post(UNRESERVE, headers=b2c_headers, json=req).status_code == 200
     assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 0, 5)
     assert _sku_state(client, auth_headers, b["product_id"], b["id"]) == (5, 1, 4)
+
+
+def test_two_sku_unreserve_replay_after_new_reserve_of_first_sku_keeps_second_hold(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """Unreserve A+B in one request, reserve again only A, replay the WHOLE A+B request.
+
+    B's hold has not changed since the request was applied → B is a replay and must not be released
+    again. A has a new hold (new reserve after the release) → only that new hold is released.
+    """
+    a = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    b = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    order_id = str(uuid4())
+    assert _reserve(client, b2c_headers, [(a["id"], 3), (b["id"], 3)], order_id=order_id).status_code == 200
+
+    both = {"order_id": order_id, "items": [{"sku_id": a["id"], "quantity": 1}, {"sku_id": b["id"], "quantity": 1}]}
+    first = client.post(UNRESERVE, headers=b2c_headers, json=both)
+    assert first.status_code == 200
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 2, 3)
+    assert _sku_state(client, auth_headers, b["product_id"], b["id"]) == (5, 2, 3)
+
+    # New reserve of the FIRST position only.
+    assert _reserve(client, b2c_headers, [(a["id"], 1)], order_id=order_id).status_code == 200
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 3, 2)
+
+    replay = client.post(UNRESERVE, headers=b2c_headers, json=both)
+    assert replay.status_code == 200
+    assert _sku_state(client, auth_headers, b["product_id"], b["id"]) == (5, 2, 3)  # second position unchanged
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 2, 3)  # only the new hold of A
+
+    # Further replays (also reordered) change nothing at all.
+    reordered = {"order_id": order_id, "items": list(reversed(both["items"]))}
+    for body in (both, reordered):
+        assert client.post(UNRESERVE, headers=b2c_headers, json=body).status_code == 200
+        assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 2, 3)
+        assert _sku_state(client, auth_headers, b["product_id"], b["id"]) == (5, 2, 3)
+
+
+def test_unreserve_idempotency_key_separates_identical_bodies(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """Releasing the remaining 2 of 4 after an earlier release of 2: a keyless body {A:2} is a replay of the
+    earlier release, a body with its own idempotency_key is a new release; its replay changes nothing."""
+    a = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    order_id = str(uuid4())
+    assert _reserve(client, b2c_headers, [(a["id"], 4)], order_id=order_id).status_code == 200
+    half = {"order_id": order_id, "items": [{"sku_id": a["id"], "quantity": 2}]}
+    assert client.post(UNRESERVE, headers=b2c_headers, json=half).status_code == 200
+    assert client.post(UNRESERVE, headers=b2c_headers, json=half).status_code == 200  # keyless replay
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 2, 3)
+
+    keyed = {**half, "idempotency_key": str(uuid4())}
+    applied = client.post(UNRESERVE, headers=b2c_headers, json=keyed)
+    assert applied.status_code == 200 and applied.json()["status"] == "UNRESERVED"
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 0, 5)
+    replay = client.post(UNRESERVE, headers=b2c_headers, json=keyed)
+    assert replay.status_code == 200 and replay.json() == applied.json()
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 0, 5)
+
+    reused = client.post(
+        UNRESERVE, headers=b2c_headers, json={**keyed, "items": [{"sku_id": a["id"], "quantity": 1}]}
+    )
+    assert reused.status_code == 409
+    # A key never releases more than the order holds.
+    over = {**half, "idempotency_key": str(uuid4())}
+    assert _reserve(client, b2c_headers, [(a["id"], 1)], order_id=order_id).status_code == 200
+    assert client.post(UNRESERVE, headers=b2c_headers, json=over).status_code == 409
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 1, 4)

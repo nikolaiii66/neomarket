@@ -161,7 +161,9 @@ def test_checkout_reserves_stock_in_b2b_with_order_id_and_key(
     key = str(uuid.uuid4())
     response = checkout(client, auth_headers, address, payment_method, key=key)
     assert response.status_code == 201
-    assert len(b2b_catalog.reserve_calls) == 1
+    # One reserve, then the same key once more to confirm that hold is still live before PAID.
+    assert len(b2b_catalog.reserve_calls) == 2
+    assert b2b_catalog.reserve_calls[0] == b2b_catalog.reserve_calls[1]
     call = b2b_catalog.reserve_calls[0]
     order_id = response.json()["id"]
     assert call["order_id"] == order_id
@@ -367,7 +369,7 @@ def test_matching_items_snapshot_creates_the_order(
         client, auth_headers, address, payment_method, items_snapshot=snapshot_of(cart_with_item)
     )
     assert response.status_code == 201
-    assert len(b2b_catalog.reserve_calls) == 1
+    assert len({c["idempotency_key"] for c in b2b_catalog.reserve_calls}) == 1  # reserve + live-hold check
 
 
 @pytest.mark.parametrize("status", ["CREATED", "ON_MODERATION", "BLOCKED", "HARD_BLOCKED"])
@@ -435,6 +437,7 @@ def test_concurrent_replay_returns_the_order_created_by_the_winner(
     winner_id = str(uuid.uuid4())
 
     def parallel_request_commits_first():
+        b2b_catalog.before_reserve = None  # the parallel commit happens once
         db_session.add(
             Order(
                 id=winner_id,
@@ -469,7 +472,7 @@ def test_checkout_order_id_is_stable_for_the_same_buyer_and_key(
     assert checkout(client, auth_headers, address, payment_method, key=key).status_code == 503
     b2b_catalog.reserve_outage = False
     assert checkout(client, auth_headers, address, payment_method, key=key).status_code == 201
-    first, second = b2b_catalog.reserve_calls
+    first, second = b2b_catalog.reserve_calls[0], b2b_catalog.reserve_calls[1]
     assert first["order_id"] == second["order_id"]
     assert first["idempotency_key"] == second["idempotency_key"]
 
@@ -1782,3 +1785,81 @@ def test_parallel_retry_with_changed_cart_returns_created_order(
     db_session.expire_all()
     db_session.refresh(sku)
     assert sku.reserved_quantity == qty
+
+
+@pytest.mark.parametrize("stock_after_release", ["available", "sold_out"])
+def test_late_reserve_success_for_released_hold_never_pays_without_live_hold(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, stock_after_release
+):
+    """Late SUCCESS answer to a reserve whose hold was released in the meantime.
+
+    Order of events: B2B creates the hold for our reserve (epoch 0) → the background worker releases it
+    (fenced, epoch → 1) → a retry with the same key starts a new reservation (HELD row of epoch 1, its
+    reserve not sent yet) → only now does our first attempt receive its "reserved" answer. That answer
+    belongs to the released hold; it must not turn the order PAID unless a live hold backs exactly its
+    lines. With stock still available the attempt takes ONE new hold; if the stock was sold meanwhile it
+    must fail without an order.
+    """
+    from app.services import _order_id_for, process_pending_reserve_releases
+
+    key = str(uuid.uuid4())
+    sku = cart_with_item["sku"]
+    qty = cart_with_item["item"].quantity
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+    first_key = _b2b_idempotency_key(key, order_id, 0)
+    real_reserve = b2b_catalog.reserve
+    peer_session = sessionmaker(bind=db_session.get_bind(), autoflush=False, autocommit=False)
+    interleaved = {"done": False}
+
+    def reserve(*, order_id, idempotency_key, items):
+        result = real_reserve(order_id=order_id, idempotency_key=idempotency_key, items=items)
+        if idempotency_key == first_key and result.get("reserved") and not interleaved["done"]:
+            interleaved["done"] = True
+            with peer_session() as s:
+                row = s.get(PendingReserveRelease, order_id)
+                assert row is not None and row.state == PendingReserveRelease.STATE_HELD and row.epoch == 0
+                saved_items = row.items_json
+                row.release_after = datetime(2000, 1, 1)  # due: the worker releases this hold now
+                s.commit()
+                assert order_id in process_pending_reserve_releases(s, b2b_catalog)
+                assert s.get(PendingReserveRelease, order_id) is None
+                # A same-key retry starts a NEW reservation: it records its HELD row for epoch 1 ...
+                s.add(
+                    PendingReserveRelease(
+                        order_id=order_id,
+                        items_json=saved_items,
+                        epoch=1,
+                        state=PendingReserveRelease.STATE_HELD,
+                        attempts=0,
+                        release_after=datetime(2100, 1, 1),
+                        created_at=datetime(2026, 1, 1),
+                    )
+                )
+                s.commit()
+            if stock_after_release == "sold_out":
+                b2b_catalog.stock[sku.id] = 0  # another buyer took the released units
+            # ... and only now does the first attempt get B2B's answer to its original request.
+        return result
+
+    b2b_catalog.reserve = reserve  # type: ignore[method-assign]
+    response = checkout(client, auth_headers, address, payment_method, key=key)
+    assert interleaved["done"]
+    db_session.expire_all()
+    db_session.refresh(sku)
+    hold = sum((b2b_catalog._order_holds.get(order_id) or {}).values())
+    order = db_session.get(Order, order_id)
+
+    if stock_after_release == "available":
+        assert response.status_code == 201, response.text
+        assert order is not None and order.status == "PAID"
+        assert hold == qty  # PAID is backed by ONE live hold with the order's quantity
+        assert sku.reserved_quantity == qty
+        assert sum(i.quantity for i in order.items) == qty
+        epochs = [c["idempotency_key"] for c in b2b_catalog.reserve_calls if c["order_id"] == order_id]
+        assert _b2b_idempotency_key(key, order_id, 1) in epochs
+        assert _b2b_idempotency_key(key, order_id, 2) not in epochs
+    else:
+        assert response.status_code in {409, 503}, response.text
+        assert order is None  # the late answer did not make anything PAID
+        assert hold == 0
+        assert sku.reserved_quantity == 0

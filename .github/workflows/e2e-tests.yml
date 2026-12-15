@@ -31,6 +31,8 @@ jobs:
         run: python -m pytest -q e2e/test_moderation_to_storefront.py -k "concurrent_seller_edit_and_approve_never_publishes_unseen_title"
       - name: Run US-B2B-02 second SKU during review e2e
         run: python -m pytest -q e2e/test_moderation_to_storefront.py -k "second_sku_during_review_restarts_review_and_old_approve_is_refused"
+      - name: Run US-ORD-03 cancel releases the whole B2B hold e2e
+        run: python -m pytest -q e2e/test_order_cancel_b2b.py -k "cancel_releases_remainder_equal_to_earlier_release_saved_by_b2b"
       - name: Run full e2e suite
         run: python -m pytest -q e2e
 

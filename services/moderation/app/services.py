@@ -706,6 +706,51 @@ def _review_interrupted_error() -> HTTPException:
     )
 
 
+def _reread_bound_decision(
+    db: Session, card_id: str, event_id: str, review: dict, *, via_ticket: bool
+) -> OutgoingModerationEvent:
+    """Re-read the card and the just-saved decision row before anything is sent to B2B.
+
+    Between saving the decision and this re-read a seller edit (EDITED) can reset the review and delete
+    the undelivered row, and a DELETED event can remove the card. Neither may surface as a 500 or let
+    the old decision go out: the interrupted review → 409 PRODUCT_CHANGED (REVIEW_INTERRUPTED), a
+    deleted card → 404, and no B2B call is made.
+    """
+    db.expire_all()
+    card = db.get(ModerationCard, card_id)
+    if card is None:
+        raise _http_error(404, _decision_codes(via_ticket=via_ticket)["not_found"], "Product not found")
+    event = db.get(OutgoingModerationEvent, event_id)
+    if (
+        event is None
+        or card.status != ModerationCard.Status.IN_REVIEW
+        or card.decision_lease != event_id
+        or _review_identity(card) != review["identity"]
+    ):
+        raise _review_interrupted_error()
+    return event
+
+
+def _cleanup_decision_attempt(db: Session, card_id: str, lease_token: str, event_id: str | None) -> None:
+    """Undo this attempt's lease / inflight mark by ids (the ORM rows may already be gone)."""
+    try:
+        db.rollback()
+        for token in (lease_token, event_id):
+            if token is None:
+                continue
+            db.execute(
+                update(ModerationCard)
+                .where(ModerationCard.id == card_id, ModerationCard.decision_lease == token)
+                .values(decision_lease=None, decision_lease_expires_at=None, updated_at=_now())
+                .execution_options(synchronize_session=False)
+            )
+        if event_id is not None:
+            _set_event_inflight(db, event_id, inflight=False)
+        db.commit()
+    except Exception:
+        db.rollback()
+
+
 def _execute_decision(
     db: Session,
     card: ModerationCard,
@@ -762,6 +807,7 @@ def _execute_decision(
             continue
 
         event: OutgoingModerationEvent | None = None
+        event_id: str | None = None
         try:
             # Re-read undelivered under the lease.
             existing = _find_undelivered_event(db, card)
@@ -775,13 +821,14 @@ def _execute_decision(
                 raise _hard_block_pending_error(card, existing)
             if existing is not None and _same_decision(existing, event_type, payload):
                 event = existing
+                event_id = event.id
                 _set_event_inflight(db, event.id, inflight=True)
                 if not _bind_lease_to_event(db, card, lease_token, event.id):
                     event = None  # rolled back: inflight=True is undone, nothing to clean up
                     raise _abort_lost_bind(db, card_id, moderator_id, approve=approve, via_ticket=via_ticket)
+                event_id = event.id
                 db.commit()
-                db.refresh(event)
-                db.refresh(card)
+                event = _reread_bound_decision(db, card_id, event_id, review, via_ticket=via_ticket)
                 if _is_hard_block_event(event):
                     # J2: finalize from the body B2B saw, not from this request.
                     decision_comment, blocking_reason_id, field_reports = _decision_from_saved(event)
@@ -801,9 +848,11 @@ def _execute_decision(
                     # I1: EDITED cleared lease between acquire and bind — abort, no B2B HTTP.
                     event = None  # rolled back together with the insert
                     raise _abort_lost_bind(db, card_id, moderator_id, approve=approve, via_ticket=via_ticket)
+                event_id = event.id
                 db.commit()
-                db.refresh(event)
-                db.refresh(card)
+                # The decision is saved. A seller edit may land right here (before the re-read) and
+                # delete this undelivered row together with the review it belonged to.
+                event = _reread_bound_decision(db, card_id, event_id, review, via_ticket=via_ticket)
 
             _deliver_and_finalize(
                 db,
@@ -820,24 +869,10 @@ def _execute_decision(
             )
             return
         except HTTPException:
-            try:
-                _release_decision_lease(db, card, lease_token)
-                if event is not None:
-                    _set_event_inflight(db, event.id, inflight=False)
-                    _release_decision_lease(db, card, event.id)
-                db.commit()
-            except Exception:
-                db.rollback()
+            _cleanup_decision_attempt(db, card_id, lease_token, event_id if event is not None else None)
             raise
         except Exception:
-            try:
-                _release_decision_lease(db, card, lease_token)
-                if event is not None:
-                    _set_event_inflight(db, event.id, inflight=False)
-                    _release_decision_lease(db, card, event.id)
-                db.commit()
-            except Exception:
-                db.rollback()
+            _cleanup_decision_attempt(db, card_id, lease_token, event_id if event is not None else None)
             raise
 
     _assert_decision_preconditions(card, moderator_id, approve=approve, via_ticket=via_ticket)
