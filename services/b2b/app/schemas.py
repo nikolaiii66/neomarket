@@ -166,6 +166,19 @@ class UnreserveRequest(BaseModel):
     # Optional extension (not required by the protocol): journal this release under (order_id, key)
     # instead of the request body, so two different releases with identical bodies stay distinct.
     idempotency_key: UUID | None = None
+    # Optional extension: release exactly what the reserve with this idempotency_key still holds for the
+    # order, and nothing else. The key is closed for good, so any copy of either request is harmless.
+    reserve_idempotency_key: UUID | None = None
+
+
+class OrderHold(BaseModel):
+    reserve_idempotency_key: UUID
+    items: list[InventoryItem]
+
+
+class OrderHoldsResponse(BaseModel):
+    order_id: UUID
+    holds: list[OrderHold]
 
 
 class InventoryOrderResponse(BaseModel):

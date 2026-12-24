@@ -19,3 +19,12 @@ Tests: `test_background_cancel_retry_releases_remainder_of_partially_released_li
 * A narrowed request ("release what is still held") is a new release: B2C sends it with its own fresh `idempotency_key`, so B2B cannot answer it with the saved confirmation of an earlier release that had the same body.
 * Success is concluded only from B2B's answer to the **full original** request: after a narrowed 200 the original request is sent again; B2B answers 200 to it only when nothing of the order is held. Otherwise its 409 shows what is still held and the order stays `CANCEL_PENDING` for the worker.
 Tests: `test_cancel_releases_remainder_equal_to_an_earlier_release_that_b2b_journaled`, `test_cancel_stays_pending_while_b2b_answers_remainder_with_old_confirmation`; e2e on live B2B + B2C: `e2e/test_order_cancel_b2b.py::test_cancel_releases_remainder_equal_to_earlier_release_saved_by_b2b`.
+
+## Pass 18 — CANCELLED only when the warehouse holds nothing for the order
+
+Supersedes how pass 17 concluded success (B2B's answer to the full original request).
+
+* After each release B2C **reads** what B2B still holds for the order and releases exactly that — also units beyond the order's quantities and SKUs the order does not contain. `CANCELLED` is written only after B2B reports no hold.
+* If a release fails or the hold cannot be read, the order stays `CANCEL_PENDING` and the background retry finishes it.
+
+Tests: `test_cancel_releases_units_held_beyond_the_order`, `test_cancel_with_extra_hold_stays_pending_until_nothing_is_held`; on live B2B + B2C: `e2e/test_order_cancel_b2b.py::test_cancel_releases_units_b2b_holds_beyond_the_order`.

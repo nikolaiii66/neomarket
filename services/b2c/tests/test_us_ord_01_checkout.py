@@ -161,9 +161,7 @@ def test_checkout_reserves_stock_in_b2b_with_order_id_and_key(
     key = str(uuid.uuid4())
     response = checkout(client, auth_headers, address, payment_method, key=key)
     assert response.status_code == 201
-    # One reserve, then the same key once more to confirm that hold is still live before PAID.
-    assert len(b2b_catalog.reserve_calls) == 2
-    assert b2b_catalog.reserve_calls[0] == b2b_catalog.reserve_calls[1]
+    assert len(b2b_catalog.reserve_calls) == 1  # checking the hold before PAID is a read, not a second reserve
     call = b2b_catalog.reserve_calls[0]
     order_id = response.json()["id"]
     assert call["order_id"] == order_id
@@ -177,6 +175,14 @@ def test_checkout_reserves_stock_in_b2b_with_order_id_and_key(
 def _http_b2b(monkeypatch, b2b_catalog, reserve):
     """Default B2BClient (real HTTP adapter) whose httpx calls land on the fake B2B or fail like the network."""
     sent = []
+    holds: dict[str, list[dict]] = {}
+
+    def fake_get(url, headers=None, timeout=None, params=None):
+        assert url.startswith("http://b2b.test/api/v1/inventory/orders/") and url.endswith("/holds"), url
+        order_id = url.split("/")[-2]
+        return httpx.Response(200, json={"order_id": order_id, "holds": holds.get(order_id, [])})
+
+    monkeypatch.setattr(httpx, "get", fake_get)
 
     def fake_post(url, json=None, headers=None, timeout=None):
         sent.append({"url": url, "json": json, "headers": headers})
@@ -185,7 +191,12 @@ def _http_b2b(monkeypatch, b2b_catalog, reserve):
         ):
             return httpx.Response(200, json=b2b_catalog.cart_batch_products(json["product_ids"]))
         if url.endswith("/api/v1/inventory/reserve"):
-            return reserve(json)
+            response = reserve(json)
+            if response.status_code == 200:
+                holds[json["order_id"]] = [
+                    {"reserve_idempotency_key": json["idempotency_key"], "items": json["items"]}
+                ]
+            return response
         raise AssertionError(url)
 
     monkeypatch.setattr(httpx, "post", fake_post)
@@ -369,7 +380,7 @@ def test_matching_items_snapshot_creates_the_order(
         client, auth_headers, address, payment_method, items_snapshot=snapshot_of(cart_with_item)
     )
     assert response.status_code == 201
-    assert len({c["idempotency_key"] for c in b2b_catalog.reserve_calls}) == 1  # reserve + live-hold check
+    assert len(b2b_catalog.reserve_calls) == 1
 
 
 @pytest.mark.parametrize("status", ["CREATED", "ON_MODERATION", "BLOCKED", "HARD_BLOCKED"])
@@ -1009,8 +1020,8 @@ def test_worker_stale_epoch_pending_does_not_unreserve_paid_order(
 
     real_unreserve = b2b_catalog.unreserve
 
-    def apply_then_503(*, order_id, items):
-        real_unreserve(order_id=order_id, items=items)
+    def apply_then_503(*, order_id, items, **kwargs):
+        real_unreserve(order_id=order_id, items=items, **kwargs)
         raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "ack lost"})
 
     monkeypatch.setattr(__import__("sqlalchemy.orm", fromlist=["Session"]).Session, "commit", flaky_commit)
@@ -1020,7 +1031,7 @@ def test_worker_stale_epoch_pending_does_not_unreserve_paid_order(
 
     db_session.expire_all()
     assert db_session.get(Order, order_id) is None
-    # Hold was freed by apply-then-503; epoch bumped in _release_reservation.
+    # Hold was freed by apply-then-503; the epoch moves once B2B confirms it.
     db_session.refresh(sku)
     assert sku.reserved_quantity == 0
 
@@ -1062,7 +1073,10 @@ def test_worker_stale_epoch_pending_does_not_unreserve_paid_order(
     assert order_id not in released
     db_session.refresh(sku)
     assert sku.reserved_quantity == qty
-    assert len(b2b_catalog.unreserve_calls) == unreserve_before
+    # Only the stale epoch's own reserve may be addressed; the order's hold is backed by epoch 1.
+    assert db_session.get(Order, order_id).reserve_epoch == 1
+    for call in b2b_catalog.unreserve_calls[unreserve_before:]:
+        assert call["reserve_key"] == _b2b_idempotency_key(key, order_id, 0)
     assert db_session.get(PendingReserveRelease, order_id) is None
 
 
@@ -1154,8 +1168,8 @@ def test_retry_after_lost_unreserve_response_uses_reserve_released(
 
     real_unreserve = b2b_catalog.unreserve
 
-    def apply_then_503(*, order_id, items):
-        real_unreserve(order_id=order_id, items=items)
+    def apply_then_503(*, order_id, items, **kwargs):
+        real_unreserve(order_id=order_id, items=items, **kwargs)
         raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "ack lost"})
 
     monkeypatch.setattr(Session, "commit", flaky_commit)
@@ -1498,8 +1512,8 @@ def test_retry_after_failure_with_changed_cart_reserves_and_orders_the_same_line
 
     real_unreserve = b2b_catalog.unreserve
 
-    def apply_then_503(*, order_id, items):
-        real_unreserve(order_id=order_id, items=items)
+    def apply_then_503(*, order_id, items, **kwargs):
+        real_unreserve(order_id=order_id, items=items, **kwargs)
         raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "ack lost"})
 
     monkeypatch.setattr(Session, "commit", flaky_commit)
@@ -1582,7 +1596,7 @@ def _leave_live_hold_after_failed_write(client, auth_headers, address, payment_m
 
     real_unreserve = b2b_catalog.unreserve
 
-    def down(*, order_id, items):
+    def down(*, order_id, items, **kwargs):
         raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "down"})
 
     monkeypatch.setattr(Session, "commit", flaky_commit)
@@ -1863,3 +1877,230 @@ def test_late_reserve_success_for_released_hold_never_pays_without_live_hold(
         assert order is None  # the late answer did not make anything PAID
         assert hold == 0
         assert sku.reserved_quantity == 0
+
+
+# --- A PAID order is backed by exactly its positions and quantities in the warehouse -----------------
+
+
+def _held(b2b_catalog, order_id):
+    return {s: q for s, q in (b2b_catalog._order_holds.get(order_id) or {}).items() if q}
+
+
+def _assert_paid_with_exact_hold(db_session, b2b_catalog, order_id, sku, qty):
+    db_session.expire_all()
+    order = db_session.get(Order, order_id)
+    assert order is not None and order.status == "PAID"
+    assert {i.sku_id: i.quantity for i in order.items} == {sku.id: qty}
+    assert _held(b2b_catalog, order_id) == {sku.id: qty}
+    db_session.refresh(sku)
+    assert sku.reserved_quantity == qty
+    assert db_session.get(PendingReserveRelease, order_id) is None
+
+
+def _unanswered_checkout(client, auth_headers, address, payment_method, b2b_catalog, key):
+    """B2B reserves, the answer is lost: 503 to the buyer, a live hold and no order."""
+    from fastapi import HTTPException
+
+    real_reserve = b2b_catalog.reserve
+
+    def answer_lost(**kwargs):
+        real_reserve(**kwargs)
+        raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "timeout"})
+
+    b2b_catalog.reserve = answer_lost  # type: ignore[method-assign]
+    assert checkout(client, auth_headers, address, payment_method, key=key).status_code == 503
+    b2b_catalog.reserve = real_reserve  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("copies", [1, 3])
+def test_late_release_of_previous_attempt_keeps_hold_of_paid_order(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, copies
+):
+    """The background release of an earlier attempt reaches B2B only after a retry was paid.
+
+    B2C got no answer to that release, so the hold must be treated as lost. When the delayed request (and
+    its copies) finally arrives, it must not take a single unit of the paid order's hold.
+    """
+    from fastapi import HTTPException
+
+    from app.services import _order_id_for, process_pending_reserve_releases
+
+    key = str(uuid.uuid4())
+    sku, qty = cart_with_item["sku"], cart_with_item["item"].quantity
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+    _unanswered_checkout(client, auth_headers, address, payment_method, b2b_catalog, key)
+    assert _held(b2b_catalog, order_id) == {sku.id: qty}
+
+    real_unreserve, delayed = b2b_catalog.unreserve, []
+
+    def stuck_on_the_way(**kwargs):
+        delayed.append(kwargs)
+        raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "timeout"})
+
+    b2b_catalog.unreserve = stuck_on_the_way  # type: ignore[method-assign]
+    assert process_pending_reserve_releases(db_session, b2b_catalog) == []
+    assert delayed
+    b2b_catalog.unreserve = real_unreserve  # type: ignore[method-assign]
+
+    response = checkout(client, auth_headers, address, payment_method, key=key)
+    assert response.status_code == 201, response.text
+    _assert_paid_with_exact_hold(db_session, b2b_catalog, order_id, sku, qty)
+
+    for _ in range(copies):
+        for request in delayed:
+            real_unreserve(**request)
+    _assert_paid_with_exact_hold(db_session, b2b_catalog, order_id, sku, qty)
+
+
+def test_release_applied_with_lost_answer_during_checkout_never_leaves_paid_order_without_hold(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, monkeypatch
+):
+    """B2B released the hold, the answer was lost — right between our check of the hold and PAID.
+
+    B2C cannot know the release was applied, but it knows one was sent: this hold may not back an order
+    any more. The attempt either pays with a new exact hold or creates no order at all.
+    """
+    from fastapi import HTTPException
+
+    from app import services as b2c_services
+    from app.services import _order_id_for, process_pending_reserve_releases
+
+    key = str(uuid.uuid4())
+    sku, qty = cart_with_item["sku"], cart_with_item["item"].quantity
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+    peer_session = sessionmaker(bind=db_session.get_bind(), autoflush=False, autocommit=False)
+    real_unreserve = b2b_catalog.unreserve
+    real_history = b2c_services.append_status_history
+    fired = {"done": False}
+
+    def applied_but_answer_lost(**kwargs):
+        real_unreserve(**kwargs)
+        raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "answer lost"})
+
+    def worker_runs_before_the_order_is_written(order, status):
+        if not fired["done"]:
+            fired["done"] = True
+            with peer_session() as s:
+                row = s.get(PendingReserveRelease, order_id)
+                assert row is not None and row.state == PendingReserveRelease.STATE_HELD
+                row.release_after = datetime(2000, 1, 1)
+                s.commit()
+                b2b_catalog.unreserve = applied_but_answer_lost
+                try:
+                    assert process_pending_reserve_releases(s, b2b_catalog) == []
+                finally:
+                    b2b_catalog.unreserve = real_unreserve
+            assert _held(b2b_catalog, order_id) == {}
+        return real_history(order, status)
+
+    monkeypatch.setattr(b2c_services, "append_status_history", worker_runs_before_the_order_is_written)
+    response = checkout(client, auth_headers, address, payment_method, key=key)
+    assert fired["done"]
+    db_session.expire_all()
+    if response.status_code == 201:
+        _assert_paid_with_exact_hold(db_session, b2b_catalog, order_id, sku, qty)
+    else:
+        assert response.status_code == 503, response.text
+        assert db_session.get(Order, order_id) is None
+        assert _held(b2b_catalog, order_id) == {}
+
+    # The same request again always ends in ONE paid order with its exact hold.
+    again = checkout(client, auth_headers, address, payment_method, key=key)
+    assert again.status_code == 201, again.text
+    _assert_paid_with_exact_hold(db_session, b2b_catalog, order_id, sku, qty)
+    process_pending_reserve_releases(db_session, b2b_catalog)
+    _assert_paid_with_exact_hold(db_session, b2b_catalog, order_id, sku, qty)
+
+
+def test_retry_after_warehouse_key_expired_leaves_single_hold(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session
+):
+    """B2B forgot the reserve key (TTL) while its units are still held. Even a warehouse that then takes
+    the same reserve a second time must not leave the order with a double hold."""
+    from app.services import _order_id_for
+
+    key = str(uuid.uuid4())
+    sku, qty = cart_with_item["sku"], cart_with_item["item"].quantity
+    before = sku.active_quantity
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+    _unanswered_checkout(client, auth_headers, address, payment_method, b2b_catalog, key)
+    b2b_catalog.expire_reserve_key(_b2b_idempotency_key(key, order_id, 0))
+
+    response = checkout(client, auth_headers, address, payment_method, key=key)
+    assert response.status_code == 201, response.text
+    _assert_paid_with_exact_hold(db_session, b2b_catalog, order_id, sku, qty)
+    assert sku.active_quantity == before - qty
+
+
+@pytest.mark.parametrize("foreign", ["extra_units_of_ordered_sku", "sku_not_in_order"])
+def test_checkout_releases_leftover_holds_of_the_order_before_paid(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, seeded_catalog, foreign
+):
+    """Units another reserve of this order id left in B2B are returned, not carried into PAID."""
+    from app.services import _order_id_for
+
+    key = str(uuid.uuid4())
+    sku, qty = cart_with_item["sku"], cart_with_item["item"].quantity
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+    other = sku if foreign == "extra_units_of_ordered_sku" else next(
+        s for s in seeded_catalog["skus"] if s.id != sku.id
+    )
+    b2b_catalog.reserve(
+        order_id=order_id, idempotency_key=str(uuid.uuid4()), items=[{"sku_id": other.id, "quantity": 1}]
+    )
+    response = checkout(client, auth_headers, address, payment_method, key=key)
+    assert response.status_code == 201, response.text
+    _assert_paid_with_exact_hold(db_session, b2b_catalog, order_id, sku, qty)
+
+
+def test_checkout_without_confirmed_hold_state_creates_no_order(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session, monkeypatch
+):
+    """B2B confirmed the reserve but cannot say what it holds → no PAID; the retry finishes the order."""
+    from fastapi import HTTPException
+
+    from app.services import _order_id_for
+
+    key = str(uuid.uuid4())
+    sku, qty = cart_with_item["sku"], cart_with_item["item"].quantity
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+
+    def down(order_id):
+        raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "down"})
+
+    with monkeypatch.context() as m:
+        m.setattr(b2b_catalog, "order_holds", down)
+        assert checkout(client, auth_headers, address, payment_method, key=key).status_code == 503
+    db_session.expire_all()
+    assert db_session.get(Order, order_id) is None
+
+    assert checkout(client, auth_headers, address, payment_method, key=key).status_code == 201
+    _assert_paid_with_exact_hold(db_session, b2b_catalog, order_id, sku, qty)
+
+
+def test_repeat_that_reserved_after_order_was_cancelled_is_released_by_worker(
+    client, auth_headers, cart_with_item, address, payment_method, b2b_catalog, db_session
+):
+    """A reserve that belongs to a retry, not to the existing order, is returned; the order's own is kept."""
+    from app.services import _order_id_for, process_pending_reserve_releases
+
+    key = str(uuid.uuid4())
+    sku, qty = cart_with_item["sku"], cart_with_item["item"].quantity
+    order_id = _order_id_for(cart_with_item["item"].user_id, key)
+    assert checkout(client, auth_headers, address, payment_method, key=key).status_code == 201
+    items = [{"sku_id": sku.id, "quantity": 1}]
+    b2b_catalog.reserve(order_id=order_id, idempotency_key=_b2b_idempotency_key(key, order_id, 1), items=items)
+    db_session.add(
+        PendingReserveRelease(
+            order_id=order_id,
+            items_json=json.dumps(items),
+            epoch=1,
+            state=PendingReserveRelease.STATE_HELD,
+            attempts=0,
+            release_after=datetime(2000, 1, 1),
+            created_at=datetime(2000, 1, 1),
+        )
+    )
+    db_session.commit()
+    process_pending_reserve_releases(db_session, b2b_catalog)
+    _assert_paid_with_exact_hold(db_session, b2b_catalog, order_id, sku, qty)

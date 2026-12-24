@@ -5,7 +5,7 @@ import json
 import re
 import threading
 from datetime import datetime, timedelta, timezone
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
 from fastapi import HTTPException
@@ -24,6 +24,7 @@ from app.models import (
     ProductCharacteristic,
     ProductImage,
     Reservation,
+    ReservationLot,
     SKU,
     SKUCharacteristic,
     SKUImage,
@@ -502,6 +503,8 @@ def _is_expired(record: IdempotencyRecord, ttl_seconds: int) -> bool:
 
 
 def _replay(record: IdempotencyRecord, request_hash: str):
+    if record.status_code == 409 and _load_json(record.response_json).get("code") == "RESERVE_RELEASED":
+        return json.loads(record.response_json), 409
     if record.request_hash != request_hash:
         raise _err(409, "idempotency_conflict", "Idempotency key reused with different payload")
     return json.loads(record.response_json), record.status_code
@@ -622,6 +625,100 @@ def _bump_order_sku_gen(db: Session, order_id: str, sku_id: str) -> int:
     return nxt
 
 
+def _load_json(raw: str) -> dict:
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _close_reserve_key(db: Session, reserve_key: str) -> None:
+    """Tombstone a reserve key: from now on a reserve with it answers RESERVE_RELEASED and holds nothing.
+
+    Written even when the key was never seen, so a reserve that is still on its way cannot apply later.
+    The tombstone does not expire (``reserve`` checks it before the key TTL).
+    """
+    body = json.dumps(
+        {
+            "code": "RESERVE_RELEASED",
+            "message": "Reservation was released; retry with a new idempotency key",
+        }
+    )
+    record = _find_idempotency(db, "reserve", reserve_key)
+    if record is None:
+        db.add(
+            IdempotencyRecord(
+                scope="reserve", key=reserve_key, request_hash="released", response_json=body, status_code=409
+            )
+        )
+    else:
+        record.response_json = body
+        record.status_code = 409
+    db.flush()
+
+
+def _live_lots(db: Session, order_id: str) -> list[ReservationLot]:
+    """Units the order still holds, by the reserve that took them; newest reserve first."""
+    lots = list(
+        db.scalars(
+            select(ReservationLot)
+            .where(ReservationLot.order_id == order_id, ReservationLot.remaining > 0)
+            .order_by(ReservationLot.gen.desc())
+            .execution_options(populate_existing=True)
+        ).all()
+    )
+    # Holds taken before lots existed: adopt the untracked part as one lot of the last known reserve key.
+    totals: dict[str, int] = {}
+    for lot in lots:
+        totals[lot.sku_id] = totals.get(lot.sku_id, 0) + lot.remaining
+    for reservation in db.scalars(
+        select(Reservation)
+        .where(Reservation.order_id == order_id, Reservation.active.is_(True))
+        .execution_options(populate_existing=True)
+    ).all():
+        untracked = reservation.quantity - totals.get(reservation.sku_id, 0)
+        if untracked > 0:
+            meta = _find_idempotency(db, "reserve_order", order_id)
+            keys = (_load_json(meta.response_json).get("keys") if meta is not None else None) or []
+            lot = ReservationLot(
+                order_id=order_id,
+                sku_id=reservation.sku_id,
+                reserve_key=str(keys[-1]) if keys else str(uuid5(NAMESPACE_URL, f"neomarket:hold:{order_id}")),
+                gen=_order_sku_gen(db, order_id, reservation.sku_id),
+                remaining=untracked,
+            )
+            db.add(lot)
+            db.flush()
+            lots.append(lot)
+    return lots
+
+
+def _release_lots(db: Session, order_id: str, takes: list[tuple[ReservationLot, int]]) -> None:
+    """Return the given units to stock and close every reserve key they came from."""
+    totals: dict[str, int] = {}
+    for lot, quantity in takes:
+        lot.remaining -= quantity
+        totals[lot.sku_id] = totals.get(lot.sku_id, 0) + quantity
+    for sku_id, quantity in sorted(totals.items()):
+        guarded = db.execute(
+            update(SKU)
+            .where(SKU.id == sku_id, SKU.reserved_quantity >= quantity)
+            .values(reserved_quantity=SKU.reserved_quantity - quantity)
+            .execution_options(synchronize_session=False)
+        )
+        if guarded.rowcount != 1:
+            raise _err(409, "unreserve_conflict", f"Reserved stock of SKU {sku_id} is lower than requested")
+        reservation = db.scalar(
+            select(Reservation).where(Reservation.order_id == order_id, Reservation.sku_id == sku_id)
+        )
+        reservation.quantity -= quantity
+        reservation.active = reservation.quantity > 0
+    for reserve_key in sorted({lot.reserve_key for lot, _ in takes}):
+        _close_reserve_key(db, reserve_key)
+    db.flush()
+
+
 def _stock_shortfall_reason(available: int) -> str:
     """Canon: zero balance is OUT_OF_STOCK; a positive but too-small balance is INSUFFICIENT_STOCK."""
     return "OUT_OF_STOCK" if available <= 0 else "INSUFFICIENT_STOCK"
@@ -641,13 +738,27 @@ def _reserve_conflict(problems: list[dict]) -> HTTPException:
     )
 
 
+def _key_holds_stock(db: Session, order_id: str, reserve_key: str) -> bool:
+    _live_lots(db, order_id)  # adopts units reserved before lots were tracked
+    return (
+        db.scalar(
+            select(ReservationLot.id)
+            .where(ReservationLot.reserve_key == reserve_key, ReservationLot.remaining > 0)
+            .limit(1)
+        )
+        is not None
+    )
+
+
 def reserve(db: Session, payload: ReserveRequest) -> dict:
     """All-or-nothing reserve: quantities are summed per SKU and checked against one available balance.
 
     Idempotent by ``idempotency_key`` (SQLite: BEGIN IMMEDIATE via db engine; other engines: unique key).
     Every decided outcome is stored under the key — success AND the stock/blocked 409 — so a copy of the
     request that reaches B2B late (after the caller timed out and released) can never create a hold.
-    Notes for operators: unreserve ack is bound to per-(order, SKU) ``order_sku_gen`` (IdempotencyRecord);
+    The units taken are recorded as ``ReservationLot`` rows under the key; while any of them is held the
+    key does not expire. A released key answers RESERVE_RELEASED for good.
+    Notes for operators:
     SKU_OUT_OF_STOCK outbox rows retry until B2C accepts — do not drop on transient 5xx.
     """
     req_hash = _hash_payload(payload.model_dump(mode="json"))
@@ -682,6 +793,7 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
             # late-arriving copy of this request gets the same 409 and can never reserve afterwards.
             return _reserve_conflict(problems).detail, 409
 
+        _live_lots(db, order_id)  # adopts units reserved before lots were tracked
         for sku_id, quantity in requested.items():
             guarded = db.execute(
                 update(SKU)
@@ -714,32 +826,18 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
             db.refresh(sku)
             if sku.stock_quantity - sku.reserved_quantity <= 0:
                 enqueue_sku_out_of_stock(db, sku)
-        # New hold generation per reserved SKU: a later unreserve of THIS SKU is a new operation,
-        # while journaled unreserves of the order's other SKUs keep their saved results.
-        for sku_id in requested:
-            _bump_order_sku_gen(db, order_id, sku_id)
-        # Track reserve idempotency keys per order so unreserve can tombstone them.
-        meta = _find_idempotency(db, "reserve_order", order_id)
-        keys: list[str] = []
-        if meta is not None:
-            try:
-                keys = list(json.loads(meta.response_json).get("keys") or [])
-            except (TypeError, ValueError, AttributeError):
-                keys = []
-            db.delete(meta)
-            db.flush()
-        key = str(payload.idempotency_key)
-        if key not in keys:
-            keys.append(key)
-        db.add(
-            IdempotencyRecord(
-                scope="reserve_order",
-                key=order_id,
-                request_hash="keys",
-                response_json=json.dumps({"keys": keys}),
-                status_code=200,
+        # Remember which units this very reserve took. A new generation per reserved SKU also tells a
+        # repeated unreserve which units appeared after it was applied.
+        for sku_id, quantity in requested.items():
+            db.add(
+                ReservationLot(
+                    order_id=order_id,
+                    sku_id=sku_id,
+                    reserve_key=str(payload.idempotency_key),
+                    gen=_bump_order_sku_gen(db, order_id, sku_id),
+                    remaining=quantity,
+                )
             )
-        )
         db.flush()
         return {
             "order_id": order_id,
@@ -750,10 +848,7 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
     with _INVENTORY_LOCK:
         existing = _find_idempotency(db, "reserve", str(payload.idempotency_key))
         if existing is not None and existing.status_code == 409:
-            try:
-                tomb = json.loads(existing.response_json)
-            except (TypeError, ValueError):
-                tomb = {}
+            tomb = _load_json(existing.response_json)
             if tomb.get("code") == "RESERVE_RELEASED":
                 raise _err(
                     409,
@@ -767,7 +862,10 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
             str(payload.idempotency_key),
             req_hash,
             compute,
-            ttl_seconds=settings.reserve_idempotency_ttl_seconds,
+            # The key expires, the stock it holds does not: while units of this reserve are still held, a
+            # repeat is the same reserve, however old the key is — never a second hold.
+            ttl_seconds=None if _key_holds_stock(db, order_id, str(payload.idempotency_key))
+            else settings.reserve_idempotency_ttl_seconds,
         )
         if status == 409 and isinstance(body, dict) and body.get("code") == "RESERVE_RELEASED":
             raise _err(409, "RESERVE_RELEASED", body.get("message") or "Reservation was released")
@@ -780,59 +878,48 @@ def reserve(db: Session, payload: ReserveRequest) -> dict:
 def unreserve(db: Session, payload: UnreserveRequest) -> dict:
     """Releases reserved quantities; idempotent per order_id. Quantities are summed per SKU.
 
-    Journal (keyless request, the protocol shape): every applied request is recorded PER LINE —
-    one record per (order_id, SKU, reserve generation of that SKU, normalized request). Normalized =
-    quantities summed per SKU and sorted, so reordering / splitting lines is the same request. On a
-    repeat each line is decided on its own:
-    * the line's SKU has not been reserved again since the request was applied → that line is a
-      replay and is NOT released again (after other partial unreserves of the order and after new
-      reserves of OTHER SKUs of the order alike);
-    * the line's SKU got a new reserve (its generation moved) → the hold is new, so that line is
-      released again.
-    A repeat of a two-SKU request after a new reserve of only the first SKU therefore releases only
-    the first SKU's new hold; the second SKU's hold does not change. A full replay (no line moved)
-    returns the saved 200.
+    A plain request (the protocol shape) is journaled PER LINE: one record per (order_id, SKU, reserve
+    generation of that SKU, normalized request). Normalized = quantities summed per SKU and sorted, so
+    reordering / splitting lines is the same request. A line applied for the first time needs its whole
+    quantity to be held, else 409. A line that was applied before only sees units reserved AFTER that:
+    * no new reserve of the SKU → nothing is released, a full replay returns the saved 200;
+    * the SKU was reserved again → at most those new units are released, never the units that were
+      already held when the request was applied. Release 2 of 3, reserve 1 more, repeat "release 2" →
+      only the 1 new unit goes, the 1 unit the request left behind stays held.
+    Units are taken from the newest reserve first, so older leftovers are never spent on newer requests.
 
-    Optional ``idempotency_key`` (extension; the protocol body is unchanged and the key may be
-    omitted): the request is journaled under (order_id, key) instead, so two DIFFERENT operations with
-    identical bodies — e.g. releasing the remaining 2 units after an earlier release of 2 units — are
-    not mistaken for a replay of each other. The same key replays the saved 200; the same key with a
-    different body → 409 idempotency_conflict. Either way B2B never releases more than the order holds.
+    Two optional extensions (the protocol body is unchanged, both may be omitted):
+    * ``reserve_idempotency_key`` — release what THAT reserve still holds and nothing else (see
+      ``_release_reserve``). A late copy cannot touch a newer reserve of the same order.
+    * ``idempotency_key`` — journal under (order_id, key) instead of the body, so two DIFFERENT releases
+      with identical bodies are not mistaken for a replay. Same key + different body → 409.
     """
     requested = _aggregate_items(payload.items)
     order_id = str(payload.order_id)
     req_hash = _hash_payload({"order_id": order_id, "items": sorted(requested.items())})
 
-    def compute(lines: dict[str, int]):
-        skus = _lock_skus(db, sorted(lines))
+    def compute(applied_gen: dict[str, int]):
+        """``applied_gen``: generation at which this request already released the line; absent = never."""
+        _lock_skus(db, sorted(requested))
+        lots = [lot for lot in _live_lots(db, order_id) if lot.sku_id in requested]
         problems = []
-        reservations: dict[str, Reservation] = {}
-        held_by_sku: dict[str, int] = {}
-        for sku_id, quantity in lines.items():
-            reservation = db.scalar(
-                select(Reservation).where(
-                    Reservation.order_id == order_id,
-                    Reservation.sku_id == sku_id,
-                    Reservation.active.is_(True),
-                )
-            )
-            held = reservation.quantity if reservation else 0
-            held_by_sku[sku_id] = held
-            if held == 0:
-                problems.append(_inventory_problem(sku_id, "RESERVATION_NOT_FOUND", quantity, held))
-            elif held < quantity:
-                problems.append(_inventory_problem(sku_id, "RESERVATION_MISMATCH", quantity, held))
-            else:
-                reservations[sku_id] = reservation
-        # Already fully released for every line → idempotent 200 (nothing to free).
-        if held_by_sku and all(h == 0 for h in held_by_sku.values()):
-            body = {
-                "order_id": order_id,
-                "status": "UNRESERVED",
-                "processed_at": datetime.now(timezone.utc).isoformat(),
-            }
-            return body, 200
-        if problems:
+        takes: list[tuple[ReservationLot, int]] = []
+        for sku_id, quantity in requested.items():
+            since = applied_gen.get(sku_id)
+            usable = [lot for lot in lots if lot.sku_id == sku_id and (since is None or lot.gen > since)]
+            held = sum(lot.remaining for lot in usable)
+            if since is None and held < quantity:
+                reason = "RESERVATION_MISMATCH" if held else "RESERVATION_NOT_FOUND"
+                problems.append(_inventory_problem(sku_id, reason, quantity, held))
+                continue
+            left = min(quantity, held)
+            for lot in usable:
+                take = min(left, lot.remaining)
+                if take > 0:
+                    takes.append((lot, take))
+                    left -= take
+        # Nothing of these SKUs is held at all → idempotent 200 (nothing to free).
+        if problems and lots:
             raise HTTPException(
                 status_code=409,
                 detail={
@@ -841,75 +928,36 @@ def unreserve(db: Session, payload: UnreserveRequest) -> dict:
                     "details": {"skus": problems},
                 },
             )
-
-        for sku_id, quantity in lines.items():
-            guarded = db.execute(
-                update(SKU)
-                .where(SKU.id == sku_id, SKU.reserved_quantity >= quantity)
-                .values(reserved_quantity=SKU.reserved_quantity - quantity)
-                .execution_options(synchronize_session=False)
-            )
-            if guarded.rowcount != 1:
-                raise _err(409, "unreserve_conflict", f"Reserved stock of SKU {sku_id} is lower than requested")
-            reservation = reservations[sku_id]
-            reservation.quantity -= quantity
-            if reservation.quantity == 0:
-                reservation.active = False
-        # Tombstone reserve idempotency keys for this order → replay yields RESERVE_RELEASED.
-        meta = _find_idempotency(db, "reserve_order", order_id)
-        if meta is not None:
-            try:
-                keys = list(json.loads(meta.response_json).get("keys") or [])
-            except (TypeError, ValueError, AttributeError):
-                keys = []
-            for key in keys:
-                rec = _find_idempotency(db, "reserve", key)
-                if rec is not None:
-                    rec.response_json = json.dumps(
-                        {
-                            "code": "RESERVE_RELEASED",
-                            "message": "Reservation was released; retry with a new idempotency key",
-                        }
-                    )
-                    rec.status_code = 409
-            db.delete(meta)
-        db.flush()
-        return {
-            "order_id": order_id,
-            "status": "UNRESERVED",
-            "processed_at": datetime.now(timezone.utc).isoformat(),
-        }, 200
+        if takes:
+            _release_lots(db, order_id, takes)
+        return _unreserved(order_id), 200
 
     with _INVENTORY_LOCK:
+        if payload.reserve_idempotency_key is not None:
+            return _release_reserve(db, order_id, str(payload.reserve_idempotency_key))
         if payload.idempotency_key is not None:
             key_journal = _hash_payload({"order_id": order_id, "idempotency_key": str(payload.idempotency_key)})
-            body, _ = _idempotent(db, "unreserve_key", key_journal, req_hash, lambda: compute(requested))
+            body, _ = _idempotent(db, "unreserve_key", key_journal, req_hash, lambda: compute({}))
             return body
         for _ in range(3):
             gens = {sku_id: _order_sku_gen(db, order_id, sku_id) for sku_id in sorted(requested)}
-            # Fixed-width keys (sha256) — fit idempotency_records.key on any engine.
-            line_keys = {
-                sku_id: _hash_payload(
-                    {"order_id": order_id, "sku_id": sku_id, "gen": gen, "request": req_hash}
-                )
-                for sku_id, gen in gens.items()
-            }
-            applied = {sku_id: _find_idempotency(db, "unreserve_line", key) for sku_id, key in line_keys.items()}
-            fresh = {sku_id: requested[sku_id] for sku_id in sorted(requested) if applied[sku_id] is None}
-            if not fresh:
-                # Every line of this request was already applied to the hold it still refers to.
-                return json.loads(applied[min(applied)].response_json)
+            applied = {sku_id: _last_applied_line(db, order_id, sku_id, gen, req_hash) for sku_id, gen in gens.items()}
+            if all(found is not None and found[0] == gens[sku_id] for sku_id, found in applied.items()):
+                # Every line was already applied and nothing was reserved since: a full replay.
+                return json.loads(applied[min(applied)][1].response_json)
             try:
-                body, status = compute(fresh)
+                body, status = compute({sku_id: found[0] for sku_id, found in applied.items() if found is not None})
             except HTTPException:
                 db.rollback()
                 raise
             response_json = json.dumps(body, default=str)
-            for sku_id in fresh:
+            for sku_id, gen in gens.items():
+                if applied[sku_id] is not None and applied[sku_id][0] == gen:
+                    continue
                 db.add(
                     IdempotencyRecord(
                         scope="unreserve_line",
-                        key=line_keys[sku_id],
+                        key=_unreserve_line_key(order_id, sku_id, gen, req_hash),
                         request_hash=req_hash,
                         response_json=response_json,
                         status_code=status,
@@ -919,11 +967,95 @@ def unreserve(db: Session, payload: UnreserveRequest) -> dict:
                 db.commit()
             except IntegrityError:
                 # A concurrent copy of this request recorded (some of) the lines first; our stock change is
-                # rolled back with it. Re-evaluate: lines it applied replay, the rest are applied now.
+                # rolled back with it. Re-evaluate against what it applied.
                 db.rollback()
                 continue
             return body
         raise _err(409, "unreserve_conflict", "Concurrent unreserve of the same lines; retry")
+
+
+def _unreserved(order_id: str) -> dict:
+    return {
+        "order_id": order_id,
+        "status": "UNRESERVED",
+        "processed_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _unreserve_line_key(order_id: str, sku_id: str, gen: int, req_hash: str) -> str:
+    # Fixed-width (sha256 hex) — fits idempotency_records.key on any engine.
+    return _hash_payload({"order_id": order_id, "sku_id": sku_id, "gen": gen, "request": req_hash})
+
+
+def _last_applied_line(
+    db: Session, order_id: str, sku_id: str, gen: int, req_hash: str
+) -> tuple[int, IdempotencyRecord] | None:
+    """Latest reserve generation of the SKU at which this very request was applied, with its record."""
+    by_key = {_unreserve_line_key(order_id, sku_id, g, req_hash): g for g in range(gen + 1)}
+    records = db.scalars(
+        select(IdempotencyRecord).where(
+            IdempotencyRecord.scope == "unreserve_line", IdempotencyRecord.key.in_(list(by_key))
+        )
+    ).all()
+    return max(((by_key[r.key], r) for r in records), key=lambda found: found[0], default=None)
+
+
+def _release_reserve(db: Session, order_id: str, reserve_key: str) -> dict:
+    """Release whatever the reserve made with ``reserve_key`` still holds, and close the key.
+
+    Never touches units taken by other reserves of the order. Naturally idempotent: a repeat or a late
+    copy finds nothing left under the key. An unknown key is closed too, so a reserve that is still on
+    its way to us can no longer create a hold.
+    """
+    for _ in range(3):
+        record = _find_idempotency(db, "reserve", reserve_key)
+        owner = _load_json(record.response_json).get("order_id") if record is not None else None
+        if owner is not None and owner != order_id:
+            raise _err(409, "idempotency_conflict", "reserve_idempotency_key belongs to another order")
+        try:
+            _lock_skus(db, sorted({lot.sku_id for lot in _live_lots(db, order_id)}))
+            lots = [lot for lot in _live_lots(db, order_id) if lot.reserve_key == reserve_key]
+            _release_lots(db, order_id, [(lot, lot.remaining) for lot in lots])
+            _close_reserve_key(db, reserve_key)
+            db.commit()
+        except HTTPException:
+            db.rollback()
+            raise
+        except IntegrityError:
+            # The reserve itself committed under this key meanwhile: re-read and release it.
+            db.rollback()
+            continue
+        return _unreserved(order_id)
+    raise _err(409, "unreserve_conflict", "Concurrent reserve with the same key; retry")
+
+
+def order_holds(db: Session, order_id: str) -> dict:
+    """What the warehouse holds for the order right now, per reserve key; empty list = nothing."""
+    for attempt in range(3):
+        try:
+            with _INVENTORY_LOCK:
+                lots = _live_lots(db, order_id)
+                db.commit()  # keeps adopted lots, if any
+            break
+        except IntegrityError:
+            # Another process adopted the same units first: read its result.
+            db.rollback()
+            if attempt == 2:
+                raise
+    holds: dict[str, dict[str, int]] = {}
+    for lot in lots:
+        items = holds.setdefault(lot.reserve_key, {})
+        items[lot.sku_id] = items.get(lot.sku_id, 0) + lot.remaining
+    return {
+        "order_id": order_id,
+        "holds": [
+            {
+                "reserve_idempotency_key": key,
+                "items": [{"sku_id": sku_id, "quantity": qty} for sku_id, qty in sorted(items.items())],
+            }
+            for key, items in sorted(holds.items())
+        ],
+    }
 
 
 def _fetch_catalog_reason(reason_id: str) -> tuple[str, str] | None:

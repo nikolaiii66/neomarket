@@ -10,6 +10,7 @@ from app.auth import require_seller, require_service_key
 from app.db import get_db
 from app.schemas import (
     ModerationEventRequest,
+    OrderHoldsResponse,
     ProductCreate,
     ProductOut,
     ProductPublicPage,
@@ -218,6 +219,16 @@ def inventory_unreserve(
     _: Annotated[str, Depends(service_b2c)],
 ):
     return services.unreserve(db, payload)
+
+
+@router.get("/api/v1/inventory/orders/{order_id}/holds", response_model=OrderHoldsResponse)
+def inventory_order_holds(
+    order_id: UUID,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[str, Depends(service_b2c)],
+):
+    # Extension to the protocol: read-only view of what the warehouse holds for the order right now.
+    return services.order_holds(db, str(order_id))
 
 
 @router.post("/api/v1/moderation/events", status_code=204, response_class=Response)

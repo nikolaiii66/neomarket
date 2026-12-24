@@ -77,10 +77,27 @@ class FakeB2BCatalog:
         self.fail_unreserve = False
         self.before_reserve = None
         self._reserve_results: dict[str, dict] = {}
-        self._unreserved_orders: set[str] = set()
-        self._order_holds: dict[str, dict[str, int]] = {}
+        # Units held per reserve call, oldest first (mirrors B2B reservation lots).
+        self._lots: list[dict] = []
         self._released_keys: set[str] = set()
         self._stock_lock = threading.Lock()
+
+    @property
+    def _order_holds(self) -> dict[str, dict[str, int]]:
+        """``{order_id: {sku_id: held units}}`` over all reserves of the order."""
+        totals: dict[str, dict[str, int]] = {}
+        for lot in self._lots:
+            order = totals.setdefault(lot["order_id"], {})
+            order[lot["sku_id"]] = order.get(lot["sku_id"], 0) + lot["qty"]
+        return totals
+
+    def add_hold(self, order_id, sku_id, qty, key=None):
+        """Units B2B already holds for the order, without touching the stock counters."""
+        self._lots.append({"order_id": order_id, "key": key or str(uuid.uuid4()), "sku_id": sku_id, "qty": qty})
+
+    def expire_reserve_key(self, idempotency_key):
+        """B2B forgot the stored answer of this key (TTL); the units it took may still be held."""
+        self._reserve_results.pop(idempotency_key, None)
 
     def _stock_session(self):
         """Short-lived session on the same bind — safe when another thread holds ``self.db``."""
@@ -234,7 +251,6 @@ class FakeB2BCatalog:
         if problems:
             return {"reserved": False, "failed_items": problems}
         with self._stock_lock:
-            hold = self._order_holds.setdefault(order_id, {})
             stock_db = self._stock_session()
             try:
                 for sku_id, qty in requested.items():
@@ -248,7 +264,9 @@ class FakeB2BCatalog:
                         remote["active_quantity"] = int(remote.get("active_quantity") or 0) - qty
                     if sku is not None:
                         sku.reserved_quantity += qty
-                    hold[sku_id] = hold.get(sku_id, 0) + qty
+                    self._lots.append(
+                        {"order_id": order_id, "key": idempotency_key, "sku_id": sku_id, "qty": qty}
+                    )
                 stock_db.commit()
             finally:
                 stock_db.close()
@@ -258,45 +276,50 @@ class FakeB2BCatalog:
                 pass
         result = {"reserved": True}
         self._reserve_results[idempotency_key] = result
-        # New live hold invalidates a prior unreserve ack for this order_id (mirrors B2B).
-        self._unreserved_orders.discard(order_id)
         return result
 
-    def unreserve(self, *, order_id, items):
-        self.unreserve_calls.append({"order_id": order_id, "items": items})
+    def order_holds(self, order_id):
+        """Mirrors B2B GET /inventory/orders/{id}/holds."""
+        self._fail_if_unavailable()
+        holds: dict[str, dict[str, int]] = {}
+        for lot in self._lots:
+            if lot["order_id"] == order_id and lot["qty"] > 0:
+                lines = holds.setdefault(lot["key"], {})
+                lines[lot["sku_id"]] = lines.get(lot["sku_id"], 0) + lot["qty"]
+        return holds
+
+    def unreserve(self, *, order_id, items, reserve_key=None):
+        """By key: frees exactly that reserve and closes the key (also an unknown one). Without a key:
+        frees everything held for the order (the client contract of a cancel)."""
+        call = {"order_id": order_id, "items": items}
+        if reserve_key is not None:
+            call["reserve_key"] = reserve_key
+        self.unreserve_calls.append(call)
         self._fail_if_unavailable()
         if self.fail_unreserve:
             from fastapi import HTTPException
 
             raise HTTPException(status_code=503, detail={"code": "B2B_UNAVAILABLE", "message": "unreserve down"})
-        # Stale ack only short-circuits when this order has no live hold (per-order, not global SKU qty).
-        hold = self._order_holds.get(order_id) or {}
-        held = any(qty > 0 for qty in hold.values())
-        if order_id in self._unreserved_orders and not held:
-            return  # B2B unreserve is idempotent per order_id when no live hold remains
         with self._stock_lock:
-            self._unreserved_orders.add(order_id)
-            # Tombstone reserve keys for this order (RESERVE_RELEASED on replay).
-            stale_keys = {c["idempotency_key"] for c in self.reserve_calls if c["order_id"] == order_id}
-            for key in stale_keys:
+            lots = [
+                lot
+                for lot in self._lots
+                if lot["order_id"] == order_id and (reserve_key is None or lot["key"] == reserve_key)
+            ]
+            for key in {lot["key"] for lot in lots} | ({reserve_key} if reserve_key is not None else set()):
                 self._reserve_results.pop(key, None)
                 self._released_keys.add(key)
             stock_db = self._stock_session()
             try:
-                for item in items:
-                    sku = stock_db.get(SKU, item["sku_id"])
-                    if sku is None:
-                        continue
-                    qty = int(item["quantity"])
-                    sku.reserved_quantity = max(0, sku.reserved_quantity - qty)
-                    if sku.id in self.stock:
-                        self.stock[sku.id] += qty
-                    else:
+                for lot in lots:
+                    qty, lot["qty"] = lot["qty"], 0
+                    sku = stock_db.get(SKU, lot["sku_id"])
+                    if sku is not None:
+                        sku.reserved_quantity -= qty
+                    if lot["sku_id"] in self.stock:
+                        self.stock[lot["sku_id"]] += qty
+                    elif sku is not None:
                         sku.active_quantity += qty
-                    if order_id in self._order_holds:
-                        self._order_holds[order_id][item["sku_id"]] = max(
-                            0, self._order_holds[order_id].get(item["sku_id"], 0) - qty
-                        )
                 stock_db.commit()
             finally:
                 stock_db.close()

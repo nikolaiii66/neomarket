@@ -97,8 +97,15 @@ class B2BCatalogApi(Protocol):
         Transport errors and unexpected statuses raise 503 B2B_UNAVAILABLE.
         """
 
-    def unreserve(self, *, order_id: str, items: list[dict[str, Any]]) -> None:
-        """POST /api/v1/inventory/unreserve; raises 503 B2B_UNAVAILABLE on any failure."""
+    def unreserve(self, *, order_id: str, items: list[dict[str, Any]], reserve_key: str | None = None) -> None:
+        """POST /api/v1/inventory/unreserve; raises 503 B2B_UNAVAILABLE unless B2B confirmed.
+
+        With ``reserve_key``: releases what that one reserve still holds and closes the key (no other
+        reserve of the order is touched). Without: returns only once B2B holds nothing for the order.
+        """
+
+    def order_holds(self, order_id: str) -> dict[str, dict[str, int]]:
+        """GET /api/v1/inventory/orders/{id}/holds: ``{reserve key: {sku_id: quantity}}`` held right now."""
 
 
 class HttpB2BCatalogApi:
@@ -225,98 +232,66 @@ class HttpB2BCatalogApi:
         if response.status_code == 404:
             return {"reserved": False, "failed_items": _failed_items(response, items)}
         raise _b2b_unavailable()
-    def unreserve(self, *, order_id: str, items: list[dict[str, Any]]) -> None:
-        """Release the order's hold in B2B; returns only when NO line of the order is still held.
 
-        B2B unreserve is all-or-nothing and its 409 lists only the problem lines (``details.skus`` with
-        the quantity still ``available`` in the order's hold). The request is narrowed to what B2B
-        actually still holds and re-sent until B2B answers 200:
-        * ``RESERVATION_NOT_FOUND`` — nothing of that line is held any more → drop the line;
-        * ``RESERVATION_MISMATCH`` with ``0 < available < requested`` — part of the line was already
-          released (e.g. by an earlier partial unreserve) → release exactly the remaining ``available``.
-        Every requested line NOT_FOUND = hold already gone (idempotent success). Anything else (unknown
-        reason, unusable body, transport error) means stock may still be held → 503, caller retries.
-
-        A narrowed request is a NEW release, not a repeat of anything sent before: it carries its own
-        fresh ``idempotency_key``. Without it B2B (journal keyed by the request body) would answer a
-        narrowed body that happens to equal an earlier release — e.g. "release the remaining 1 of B"
-        after an earlier "release 1 of B" — with that earlier saved 200 and release nothing, and the
-        order would be marked CANCELLED while stock is still held. B2B never releases more than the
-        order holds, so a fresh key per narrowed send cannot over-release on a lost-response retry.
-
-        Success is only ever concluded from B2B's answer to the FULL original request: a 200 to a
-        narrowed send is followed by the original request again, which B2B answers with 200 only when
-        nothing of the order is held any more (otherwise its 409 shows what is still held and narrowing
-        continues). So even a confirmation that released nothing cannot complete the caller's cancel.
-        """
-        pending: dict[str, int] = {}
-        for item in items:
-            sku_id = str(item["sku_id"])
-            pending[sku_id] = pending.get(sku_id, 0) + int(item["quantity"])
-        original = dict(pending)
-        narrowed_send = False
-        for _ in range(5):
-            body: dict[str, Any] = {
-                "order_id": order_id,
-                "items": [{"sku_id": k, "quantity": v} for k, v in pending.items()],
+    def order_holds(self, order_id: str) -> dict[str, dict[str, int]]:
+        try:
+            response = httpx.get(
+                settings.b2b_base_url.rstrip("/") + f"/api/v1/inventory/orders/{order_id}/holds",
+                headers={"X-Service-Key": settings.b2b_service_key},
+                timeout=settings.b2b_timeout_seconds,
+            )
+        except httpx.HTTPError as exc:
+            raise _b2b_unavailable() from exc
+        if response.status_code != 200:
+            raise _b2b_unavailable()
+        try:
+            return {
+                str(hold["reserve_idempotency_key"]): {
+                    str(item["sku_id"]): int(item["quantity"]) for item in hold["items"]
+                }
+                for hold in response.json()["holds"]
             }
-            if narrowed_send:
-                body["idempotency_key"] = str(uuid4())
+        except (ValueError, KeyError, TypeError):
+            # An answer we cannot read is not "nothing is held".
+            raise _b2b_unavailable() from None
+
+    def unreserve(self, *, order_id: str, items: list[dict[str, Any]], reserve_key: str | None = None) -> None:
+        """Release one reserve of the order (``reserve_key``) or everything B2B holds for it.
+
+        By key: B2B frees exactly the units that reserve took and closes the key, so a copy of this
+        request that arrives late cannot reach a newer reserve of the same order.
+
+        Whole order (cancel): the order's own lines are only the first request. Neither a 200 nor a 409
+        proves that the order holds nothing — the 200 may be a saved confirmation, or the warehouse may
+        hold MORE than the order says. So after every answer B2C reads what B2B still holds for the order
+        and releases exactly that, until B2B reports nothing. Each follow-up is a new release with its own
+        ``idempotency_key``, never mistaken for a repeat; B2B never releases more than the order holds.
+        Anything unconfirmed raises 503 and the caller retries.
+        """
+        body: dict[str, Any] = {"order_id": order_id, "items": items}
+        if reserve_key is not None:
+            response = self._post_inventory(
+                "/api/v1/inventory/unreserve", {**body, "reserve_idempotency_key": reserve_key}
+            )
+            if response.status_code != 200:
+                raise _b2b_unavailable()
+            return
+        for _ in range(5):
             response = self._post_inventory("/api/v1/inventory/unreserve", body)
-            if response.status_code == 200:
-                if not narrowed_send:
-                    return
-                # The narrowed remainder was accepted — confirm with the original request that the order's
-                # hold is really gone before reporting success.
-                pending, narrowed_send = dict(original), False
-                continue
-            if response.status_code != 409:
+            if response.status_code not in (200, 409):
                 raise _b2b_unavailable()
-            problems = _unreserve_problems(response)
-            if problems is None:
-                raise _b2b_unavailable()
-            narrowed = dict(pending)
-            for sku_id, (reason, available) in problems.items():
-                if sku_id not in narrowed:
-                    raise _b2b_unavailable()
-                if reason == "RESERVATION_NOT_FOUND":
-                    narrowed.pop(sku_id)
-                elif reason == "RESERVATION_MISMATCH" and available is not None and 0 < available < narrowed[sku_id]:
-                    narrowed[sku_id] = available
-                else:
-                    raise _b2b_unavailable()
-            if not narrowed:
+            held: dict[str, int] = {}
+            for lines in self.order_holds(order_id).values():
+                for sku_id, quantity in lines.items():
+                    held[sku_id] = held.get(sku_id, 0) + quantity
+            if not held:
                 return
-            pending = narrowed
-            narrowed_send = True
+            body = {
+                "order_id": order_id,
+                "items": [{"sku_id": sku_id, "quantity": held[sku_id]} for sku_id in sorted(held)],
+                "idempotency_key": str(uuid4()),
+            }
         raise _b2b_unavailable()
-
-
-def _unreserve_problems(response: httpx.Response) -> dict[str, tuple[str, int | None]] | None:
-    """``{sku_id: (reason, available)}`` from a B2B unreserve 409 (``details.skus``); None if unusable.
-
-    ``available`` is the quantity B2B still holds for that line of the order (None if absent/invalid).
-    """
-    try:
-        body = response.json()
-    except ValueError:
-        return None
-    if not isinstance(body, dict):
-        return None
-    details = body.get("details")
-    if not isinstance(details, dict):
-        return None
-    skus = details.get("skus")
-    if not isinstance(skus, list) or not skus:
-        return None
-    out: dict[str, tuple[str, int | None]] = {}
-    for p in skus:
-        if not isinstance(p, dict) or not p.get("sku_id"):
-            return None
-        raw = p.get("available")
-        available = raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else None
-        out[str(p["sku_id"])] = (str(p.get("reason") or ""), available)
-    return out
 
 
 def _failed_items(response: httpx.Response, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -630,9 +605,17 @@ class B2BClient:
         self.raise_if_unavailable()
         return self.catalog().reserve(order_id=order_id, idempotency_key=idempotency_key, items=items)
 
-    def unreserve(self, *, order_id: str, items: list[dict[str, Any]]) -> None:
+    def unreserve(self, *, order_id: str, items: list[dict[str, Any]], reserve_key: str | None = None) -> None:
         self.raise_if_unavailable()
-        self.catalog().unreserve(order_id=order_id, items=items)
+        if reserve_key is None:
+            self.catalog().unreserve(order_id=order_id, items=items)
+        else:
+            self.catalog().unreserve(order_id=order_id, items=items, reserve_key=reserve_key)
+
+    def order_holds(self, order_id: str) -> dict[str, dict[str, int]]:
+        """What B2B holds for the order right now: ``{reserve key: {sku_id: quantity}}``."""
+        self.raise_if_unavailable()
+        return self.catalog().order_holds(order_id)
 
 
 _default_client = B2BClient()

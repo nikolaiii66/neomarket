@@ -44,7 +44,7 @@ def _seed_order(db_session, buyer_id, address, payment_method, sku, product, sta
 
 
 def test_cancel_paid_order_transitions_to_cancelled(
-    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, b2b_catalog
 ):
     sku = seeded_catalog["skus"][0]
     product = seeded_catalog["products"][0]
@@ -52,6 +52,7 @@ def test_cancel_paid_order_transitions_to_cancelled(
     sku.reserved_quantity = 1
     sku.active_quantity = max(0, sku.active_quantity - 1)
     db_session.commit()
+    b2b_catalog.add_hold(order.id, sku.id, 1)
 
     response = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers)
     assert response.status_code == 200
@@ -246,6 +247,14 @@ def test_repeated_unreserve_for_same_order_does_not_increase_stock_twice(
     assert (sku.active_quantity, sku.reserved_quantity) == (before, 0)
 
 
+def _holds_response(url, held):
+    """B2B GET /inventory/orders/{id}/holds for ``{sku_id: quantity}`` held by one reserve."""
+    assert url.startswith("http://b2b.test/api/v1/inventory/orders/") and url.endswith("/holds"), url
+    items = [{"sku_id": s, "quantity": q} for s, q in held.items() if q > 0]
+    holds = [{"reserve_idempotency_key": str(uuid.uuid5(uuid.NAMESPACE_URL, url)), "items": items}] if items else []
+    return httpx.Response(200, json={"order_id": url.split("/")[-2], "holds": holds})
+
+
 def test_cancel_unreserves_via_b2b_http_endpoint(
     client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, monkeypatch
 ):
@@ -260,7 +269,14 @@ def test_cancel_unreserves_via_b2b_http_endpoint(
             200, json={"order_id": json["order_id"], "status": "UNRESERVED", "processed_at": "2026-01-01T00:00:00Z"}
         )
 
+    reads = []
+
+    def fake_get(url, headers=None, timeout=None):
+        reads.append((url, headers))
+        return _holds_response(url, {})
+
     monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(httpx, "get", fake_get)
     monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
     monkeypatch.setattr(settings, "b2b_service_key", "svc-key")
     set_b2b_client(B2BClient())
@@ -272,6 +288,10 @@ def test_cancel_unreserves_via_b2b_http_endpoint(
             "json": {"order_id": order.id, "items": [{"sku_id": sku.id, "quantity": 1}]},
             "headers": {"X-Service-Key": "svc-key"},
         }
+    ]
+    # CANCELLED only after B2B itself reported that it holds nothing for the order.
+    assert reads == [
+        (f"http://b2b.test/api/v1/inventory/orders/{order.id}/holds", {"X-Service-Key": "svc-key"})
     ]
 
 
@@ -289,6 +309,8 @@ def test_b2b_http_unreserve_failure_keeps_cancel_pending(
         return httpx.Response(500 if failure == "server_error" else 409, json={"code": "unreserve_conflict"})
 
     monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(httpx, "get", lambda url, **_: _holds_response(url, {sku.id: 1}))
+    monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
     set_b2b_client(B2BClient())
     response = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers)
     assert response.status_code == 200
@@ -634,8 +656,6 @@ def test_cancel_not_completed_while_b2b_409_lists_only_some_lines(
         sent.append(json["items"])
         skus = {i["sku_id"] for i in json["items"]}
         if sku_a.id in skus:
-            if b_released["done"]:  # nothing of the order is held any more → B2B answers 200
-                return httpx.Response(200, json={"order_id": json["order_id"], "status": "UNRESERVED"})
             return _not_found_for(sku_a.id, 1)  # line A: no live hold; line B still held
         if second_answer["status"] == 200:
             b_released["done"] = True
@@ -643,6 +663,7 @@ def test_cancel_not_completed_while_b2b_409_lists_only_some_lines(
         return httpx.Response(503, json={"code": "down"})
 
     monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(httpx, "get", lambda url, **_: _holds_response(url, {sku_b.id: 0 if b_released["done"] else 2}))
     monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
     set_b2b_client(B2BClient())
 
@@ -659,9 +680,7 @@ def test_cancel_not_completed_while_b2b_409_lists_only_some_lines(
     retry_cancel_unreserve(db_session, B2BClient(), order.id)
     db_session.expire_all()
     assert db_session.get(Order, order.id).status == "CANCELLED"
-    # The held line was released, then the full request confirmed nothing of the order is held.
-    assert sent[-2] == [{"sku_id": sku_b.id, "quantity": 2}]
-    assert sorted((i["sku_id"], i["quantity"]) for i in sent[-1]) == sorted([(sku_a.id, 1), (sku_b.id, 2)])
+    assert sent[-1] == [{"sku_id": sku_b.id, "quantity": 2}]  # exactly the line B2B still held
 
 
 def test_cancel_completes_when_every_line_reports_reservation_not_found(
@@ -686,6 +705,7 @@ def test_cancel_completes_when_every_line_reports_reservation_not_found(
         )
 
     monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(httpx, "get", lambda url, **_: _holds_response(url, {}))
     monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
     set_b2b_client(B2BClient())
     body = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers).json()
@@ -707,6 +727,10 @@ class _StatefulB2BInventory:
         self.sent = []
         self._applied_lines = {}
         self._applied_keys = {}
+
+    def get(self, url, headers=None, timeout=None):
+        """GET /inventory/orders/{id}/holds: what is really held, whatever was confirmed before."""
+        return _holds_response(url, self.holds) if self.up else httpx.Response(503, json={"code": "down"})
 
     def post(self, url, json=None, headers=None, timeout=None):
         assert url.endswith("/api/v1/inventory/unreserve"), url
@@ -762,6 +786,7 @@ def test_background_cancel_retry_releases_remainder_of_partially_released_line(
     order, sku_a, sku_b = _seed_two_line_order(db_session, buyer_id, address, payment_method, seeded_catalog)
     b2b = _StatefulB2BInventory({sku_a.id: 1, sku_b.id: 2})
     monkeypatch.setattr(httpx, "post", b2b.post)
+    monkeypatch.setattr(httpx, "get", b2b.get)
     monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
     set_b2b_client(B2BClient())
 
@@ -780,14 +805,13 @@ def test_background_cancel_retry_releases_remainder_of_partially_released_line(
     db_session.expire_all()
     assert db_session.get(Order, order.id).status == "CANCELLED"
     assert b2b.holds == {sku_a.id: 0, sku_b.id: 0}
-    assert sorted((i["sku_id"], i["quantity"]) for i in b2b.sent[-2]) == sorted([(sku_a.id, 1), (sku_b.id, 1)])
-    assert sorted((i["sku_id"], i["quantity"]) for i in b2b.sent[-1]) == sorted([(sku_a.id, 1), (sku_b.id, 2)])
+    assert sorted((i["sku_id"], i["quantity"]) for i in b2b.sent[-1]) == sorted([(sku_a.id, 1), (sku_b.id, 1)])
 
 
 def test_cancel_retry_with_unusable_mismatch_stays_pending(
     client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, monkeypatch
 ):
-    """MISMATCH without a usable ``available`` gives no safe quantity to release → stays CANCEL_PENDING."""
+    """B2B keeps refusing and still holds stock → stays CANCEL_PENDING."""
     order, sku_a, sku_b = _seed_two_line_order(db_session, buyer_id, address, payment_method, seeded_catalog)
 
     def fake_post(url, json=None, headers=None, timeout=None):
@@ -801,6 +825,7 @@ def test_cancel_retry_with_unusable_mismatch_stays_pending(
         )
 
     monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(httpx, "get", lambda url, **_: _holds_response(url, {sku_b.id: 1}))
     monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
     set_b2b_client(B2BClient())
     body = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers).json()
@@ -829,15 +854,15 @@ def test_cancel_releases_remainder_equal_to_an_earlier_release_that_b2b_journale
     assert b2b.holds == {sku_a.id: 0, sku_b.id: 1}
 
     monkeypatch.setattr(httpx, "post", b2b.post)
+    monkeypatch.setattr(httpx, "get", b2b.get)
     monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
     set_b2b_client(B2BClient())
     body = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers).json()
 
     assert body["status"] == "CANCELLED"
     assert b2b.holds == {sku_a.id: 0, sku_b.id: 0}
-    # Sent: full request (409) → remainder B:1 as a new release → full request again confirms nothing is held.
-    assert b2b.sent[-2] == [{"sku_id": sku_b.id, "quantity": 1}]
-    assert sorted((i["sku_id"], i["quantity"]) for i in b2b.sent[-1]) == sorted([(sku_a.id, 1), (sku_b.id, 2)])
+    # Sent: full request (409) → the remainder B2B reports, B:1, as a new release.
+    assert b2b.sent[-1] == [{"sku_id": sku_b.id, "quantity": 1}]
     db_session.expire_all()
     assert db_session.get(Order, order.id).status == "CANCELLED"
 
@@ -858,8 +883,77 @@ def test_cancel_stays_pending_while_b2b_answers_remainder_with_old_confirmation(
         return original_post(url, json=json, headers=headers, timeout=timeout)
 
     monkeypatch.setattr(httpx, "post", stale_post)
+    monkeypatch.setattr(httpx, "get", b2b.get)
     monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
     set_b2b_client(B2BClient())
     body = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers).json()
     assert body["status"] == "CANCEL_PENDING"
     assert b2b.holds[sku_b.id] == 1
+
+
+@pytest.mark.parametrize("extra", ["more_units_of_ordered_sku", "sku_not_in_order"])
+def test_cancel_releases_units_held_beyond_the_order(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, monkeypatch, extra
+):
+    """B2B holds MORE for the order than the order says. Releasing the order's own quantities is answered
+    with 200 but leaves stock held: CANCELLED may only be written once B2B reports nothing for the order."""
+    order, sku_a, sku_b = _seed_two_line_order(db_session, buyer_id, address, payment_method, seeded_catalog)
+    other = str(uuid.uuid4())
+    holds = {sku_a.id: 1, sku_b.id: 2}
+    if extra == "more_units_of_ordered_sku":
+        holds[sku_b.id] = 5
+    else:
+        holds[other] = 3
+    b2b = _StatefulB2BInventory(holds)
+    monkeypatch.setattr(httpx, "post", b2b.post)
+    monkeypatch.setattr(httpx, "get", b2b.get)
+    monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
+    set_b2b_client(B2BClient())
+
+    body = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers).json()
+    assert sum(b2b.holds.values()) == 0, "CANCELLED must mean that nothing is held"
+    assert body["status"] == "CANCELLED"
+    assert len(b2b.sent) == 2
+    assert b2b.sent[1] == [
+        {"sku_id": sku_b.id, "quantity": 3} if extra == "more_units_of_ordered_sku" else {"sku_id": other, "quantity": 3}
+    ]
+
+
+@pytest.mark.parametrize("obstacle", ["release_fails", "holds_unreadable"])
+def test_cancel_with_extra_hold_stays_pending_until_nothing_is_held(
+    client, auth_headers, db_session, buyer_id, address, payment_method, seeded_catalog, monkeypatch, obstacle
+):
+    """The extra units cannot be released (or B2B cannot say what it holds) → CANCEL_PENDING, never
+    CANCELLED with stock still held. The background retry finishes the cancel when B2B recovers."""
+    from app.services import process_pending_cancel_retries
+
+    order, sku_a, sku_b = _seed_two_line_order(db_session, buyer_id, address, payment_method, seeded_catalog)
+    b2b = _StatefulB2BInventory({sku_a.id: 1, sku_b.id: 4})
+    broken = {"on": True}
+
+    def post(url, json=None, headers=None, timeout=None):
+        if broken["on"] and obstacle == "release_fails" and len(b2b.sent) >= 1:
+            return httpx.Response(503, json={"code": "down"})
+        return b2b.post(url, json=json, headers=headers, timeout=timeout)
+
+    def get(url, headers=None, timeout=None):
+        if broken["on"] and obstacle == "holds_unreadable":
+            return httpx.Response(200, json={"unexpected": True})
+        return b2b.get(url)
+
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(httpx, "get", get)
+    monkeypatch.setattr(settings, "b2b_base_url", "http://b2b.test")
+    set_b2b_client(B2BClient())
+    body = client.post(f"/api/v1/orders/{order.id}/cancel", headers=auth_headers).json()
+    assert b2b.holds[sku_b.id] == 2  # the order's own 2 units went, 2 extra are still held
+    assert body["status"] == "CANCEL_PENDING"
+
+    broken["on"] = False
+    db_session.expire_all()
+    db_session.get(Order, order.id).cancel_next_retry_at = None
+    db_session.commit()
+    assert order.id in process_pending_cancel_retries(db_session, B2BClient())
+    assert sum(b2b.holds.values()) == 0
+    db_session.expire_all()
+    assert db_session.get(Order, order.id).status == "CANCELLED"
