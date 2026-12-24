@@ -100,3 +100,63 @@ def test_cancel_releases_remainder_equal_to_earlier_release_saved_by_b2b(stack):
     again = httpx.post(stack["b2c"] + f"/api/v1/orders/{order['id']}/cancel", headers=buyer)
     assert again.status_code == 409
     assert (_b2b_reserved(stack, sku_a), _b2b_reserved(stack, sku_b)) == (0, 0)
+
+
+def _paid_order(stack, lines: list[tuple[str, int]]) -> tuple[dict[str, str], str]:
+    buyer, address_id, method_id = _seed_buyer(stack)
+    for sku_id, qty in lines:
+        added = httpx.post(stack["b2c"] + "/api/v1/cart/items", headers=buyer, json={"sku_id": sku_id, "quantity": qty})
+        assert added.status_code == 200, added.text
+    created = httpx.post(
+        stack["b2c"] + "/api/v1/orders",
+        headers={**buyer, "Idempotency-Key": str(uuid.uuid4())},
+        json={"address_id": address_id, "payment_method_id": method_id},
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["status"] == "PAID"
+    return buyer, created.json()["id"]
+
+
+def _retry_cancels(stack) -> None:
+    with sqlite3.connect(stack["b2c_db"]) as conn:
+        conn.execute("UPDATE orders SET cancel_next_retry_at = NULL WHERE status = 'CANCEL_PENDING'")
+    response = httpx.post(
+        stack["b2c"] + "/api/v1/internal/orders/retry-cancels", headers={"X-Service-Key": "dev-service-key"}
+    )
+    assert response.status_code == 200, response.text
+
+
+def _order_status(stack, order_id: str) -> str:
+    with sqlite3.connect(stack["b2c_db"]) as conn:
+        return conn.execute("SELECT status FROM orders WHERE id = ?", (order_id,)).fetchone()[0]
+
+
+def test_cancel_releases_units_b2b_holds_beyond_the_order(stack):
+    """B2B holds 5 units and one more SKU for an order of 2: CANCELLED only when nothing is held."""
+    _, sku = _moderated_sku(stack, stock=9)
+    _, other = _moderated_sku(stack, stock=9)
+    buyer, order_id = _paid_order(stack, [(sku, 2)])
+    extra = httpx.post(
+        stack["b2b"] + "/api/v1/inventory/reserve",
+        headers=B2B_SERVICE,
+        json={
+            "idempotency_key": str(uuid.uuid4()),
+            "order_id": order_id,
+            "items": [{"sku_id": sku, "quantity": 3}, {"sku_id": other, "quantity": 1}],
+        },
+    )
+    assert extra.status_code == 200, extra.text
+    assert (_b2b_reserved(stack, sku), _b2b_reserved(stack, other)) == (5, 1)
+
+    # The release of the order's own 2 units succeeds, then B2C cannot learn what is still held.
+    stack["b2c_to_b2b"].hold_back("/inventory/orders/" + order_id + "/holds")
+    pending = httpx.post(stack["b2c"] + f"/api/v1/orders/{order_id}/cancel", headers=buyer)
+    assert pending.status_code == 200, pending.text
+    assert pending.json()["status"] == "CANCEL_PENDING"
+    assert _b2b_reserved(stack, sku) + _b2b_reserved(stack, other) > 0
+    assert stack["b2c_to_b2b"].all_faults_happened()
+    stack["b2c_to_b2b"].held.clear()
+
+    _retry_cancels(stack)
+    assert _order_status(stack, order_id) == "CANCELLED"
+    assert (_b2b_reserved(stack, sku), _b2b_reserved(stack, other)) == (0, 0)

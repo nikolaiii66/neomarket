@@ -247,6 +247,8 @@ class Order(Base):
     cancel_next_retry_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     idempotency_key: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True)
     idempotency_request_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # Which reserve (epoch of the B2B reserve key) backs this order; NULL for orders written before it existed.
+    reserve_epoch: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status_history_json: Mapped[str] = mapped_column(Text, default="[]")
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, onupdate=_now)
@@ -295,7 +297,8 @@ class PendingReserveRelease(Base):
     or after ``release_after`` for crashed processes). ``epoch`` matches ``ReserveKeyEpoch`` at
     record time so a late unreserve cannot free a newer PAID hold for the same order_id.
 
-    ``state``: ``HELD`` (checkout may claim) | ``RELEASING`` (worker owns the row; checkout waits).
+    ``state``: ``HELD`` (checkout may claim) → ``RELEASING`` (a release may have been sent; one-way — this
+    hold can never back an order again, the row goes away only after B2B confirmed the release).
     ``items_json`` is the pre-reserve B2B line snapshot used for order rows (not a post-reserve cart re-read).
     """
 

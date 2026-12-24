@@ -4,11 +4,11 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app import services
 from app.config import settings
-from app.models import IdempotencyRecord, OutboxEvent
+from app.models import IdempotencyRecord, OutboxEvent, ReservationLot
 from tests.helpers import create_product, create_sku, moderate_product
 
 
@@ -429,20 +429,53 @@ def test_reserve_zero_stock_returns_409_out_of_stock(
     ]
 
 
+def _age_key(db_session, key, hours=2):
+    record = db_session.scalar(
+        select(IdempotencyRecord).where(IdempotencyRecord.scope == "reserve", IdempotencyRecord.key == key)
+    )
+    record.created_at = datetime.now(timezone.utc) - timedelta(hours=hours)
+    db_session.commit()
+
+
 def test_reserve_idempotency_key_expires_after_ttl(
     client, auth_headers, category_id, moderation_headers, b2c_headers, db_session
 ):
+    """A key that holds nothing expires after the TTL: the stored refusal is decided anew."""
+    sku = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=1)
+    other_order, key, order_id = str(uuid4()), str(uuid4()), str(uuid4())
+    assert _reserve(client, b2c_headers, [(sku["id"], 1)], order_id=other_order).status_code == 200
+    assert _reserve(client, b2c_headers, [(sku["id"], 1)], order_id=order_id, key=key).status_code == 409
+    release = {"order_id": other_order, "items": [{"sku_id": sku["id"], "quantity": 1}]}
+    assert client.post(UNRESERVE, headers=b2c_headers, json=release).status_code == 200
+    # Within the TTL the refusal is replayed although the unit is free again.
+    assert _reserve(client, b2c_headers, [(sku["id"], 1)], order_id=order_id, key=key).status_code == 409
+
+    _age_key(db_session, key)
+    assert _reserve(client, b2c_headers, [(sku["id"], 1)], order_id=order_id, key=key).status_code == 200
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (1, 1, 0)
+
+
+def test_expired_reserve_key_with_live_hold_does_not_reserve_twice(
+    client, auth_headers, category_id, moderation_headers, b2c_headers, db_session
+):
+    """The key is older than its TTL but its units are still held: a repeat is not a second hold."""
     sku = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
     key, order_id = str(uuid4()), str(uuid4())
-    assert _reserve(client, b2c_headers, [(sku["id"], 1)], order_id=order_id, key=key).status_code == 200
-    assert _reserve(client, b2c_headers, [(sku["id"], 1)], order_id=order_id, key=key).status_code == 200
-    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"])[1] == 1  # replay within TTL
+    first = _reserve(client, b2c_headers, [(sku["id"], 2)], order_id=order_id, key=key)
+    assert first.status_code == 200
+    _age_key(db_session, key)
 
-    record = db_session.scalar(select(IdempotencyRecord).where(IdempotencyRecord.key == key))
-    record.created_at = datetime.now(timezone.utc) - timedelta(hours=2)
-    db_session.commit()
-    assert _reserve(client, b2c_headers, [(sku["id"], 1)], order_id=order_id, key=key).status_code == 200
-    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"])[1] == 2  # expired key is a new request
+    repeat = _reserve(client, b2c_headers, [(sku["id"], 2)], order_id=order_id, key=key)
+    assert repeat.status_code == 200 and repeat.json() == first.json()
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 2, 3)
+
+    # Released and expired: the old key never brings the hold back.
+    release = {"order_id": order_id, "items": [{"sku_id": sku["id"], "quantity": 2}]}
+    assert client.post(UNRESERVE, headers=b2c_headers, json=release).status_code == 200
+    _age_key(db_session, key)
+    late = _reserve(client, b2c_headers, [(sku["id"], 2)], order_id=order_id, key=key)
+    assert late.status_code == 409 and late.json()["code"] == "RESERVE_RELEASED"
+    assert _sku_state(client, auth_headers, sku["product_id"], sku["id"]) == (5, 0, 5)
 
 
 def test_reserve_same_key_different_payload_returns_409(
@@ -786,3 +819,132 @@ def test_unreserve_idempotency_key_separates_identical_bodies(
     assert _reserve(client, b2c_headers, [(a["id"], 1)], order_id=order_id).status_code == 200
     assert client.post(UNRESERVE, headers=b2c_headers, json=over).status_code == 409
     assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 1, 4)
+
+
+def _holds(client, b2c_headers, order_id):
+    response = client.get(f"/api/v1/inventory/orders/{order_id}/holds", headers=b2c_headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["order_id"] == order_id
+    return {
+        h["reserve_idempotency_key"]: {i["sku_id"]: i["quantity"] for i in h["items"]}
+        for h in response.json()["holds"]
+    }
+
+
+@pytest.mark.parametrize("released, added, left", [(2, 1, 1), (3, 1, 2), (3, 2, 2), (2, 2, 1), (1, 3, 5)])
+def test_unreserve_replay_after_smaller_new_reserve_keeps_previous_remainder(
+    client, auth_headers, category_id, moderation_headers, b2c_headers, released, added, left
+):
+    """Release part of a hold, reserve FEWER units than were released, repeat the old release.
+
+    The repeat may only see the units reserved after it was applied. The units it left behind the first
+    time stay held, whatever the new reserve's size. Further repeats change nothing.
+    """
+    held = {(2, 1): 3, (3, 1): 5, (3, 2): 5, (2, 2): 3, (1, 3): 4}[(released, added)]
+    a = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=10)
+    b = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=10)
+    order_id = str(uuid4())
+    assert _reserve(client, b2c_headers, [(a["id"], held), (b["id"], held)], order_id=order_id).status_code == 200
+    old = {"order_id": order_id, "items": [{"sku_id": s["id"], "quantity": released} for s in (a, b)]}
+    assert client.post(UNRESERVE, headers=b2c_headers, json=old).status_code == 200
+    remainder = held - released
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (10, remainder, 10 - remainder)
+
+    assert _reserve(client, b2c_headers, [(a["id"], added)], order_id=order_id).status_code == 200
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"])[1] == remainder + added
+
+    for _ in range(3):
+        assert client.post(UNRESERVE, headers=b2c_headers, json=old).status_code == 200
+        reserved_a = _sku_state(client, auth_headers, a["product_id"], a["id"])[1]
+        assert reserved_a == left
+        assert reserved_a >= remainder  # what the request left behind is never released by its repeat
+        # The SKU that got no new reserve does not change at all.
+        assert _sku_state(client, auth_headers, b["product_id"], b["id"])[1] == remainder
+
+
+def test_unreserve_replay_does_not_spend_remainder_after_another_release(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """New units are gone already (released by ANOTHER request) → the old repeat releases nothing."""
+    a = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=10)
+    order_id = str(uuid4())
+    body = lambda q: {"order_id": order_id, "items": [{"sku_id": a["id"], "quantity": q}]}  # noqa: E731
+    assert _reserve(client, b2c_headers, [(a["id"], 5)], order_id=order_id).status_code == 200
+    assert client.post(UNRESERVE, headers=b2c_headers, json=body(3)).status_code == 200
+    assert _reserve(client, b2c_headers, [(a["id"], 1)], order_id=order_id).status_code == 200
+    assert client.post(UNRESERVE, headers=b2c_headers, json=body(1)).status_code == 200
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (10, 2, 8)
+    assert client.post(UNRESERVE, headers=b2c_headers, json=body(3)).status_code == 200
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (10, 2, 8)
+
+
+def test_unreserve_by_reserve_key_releases_only_that_reserve(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """A late or repeated release of an old reserve does not touch the order's newer hold."""
+    a = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=10)
+    order_id, old_key, new_key = str(uuid4()), str(uuid4()), str(uuid4())
+    release_old = {
+        "order_id": order_id,
+        "items": [{"sku_id": a["id"], "quantity": 2}],
+        "reserve_idempotency_key": old_key,
+    }
+    assert _reserve(client, b2c_headers, [(a["id"], 2)], order_id=order_id, key=old_key).status_code == 200
+    assert _reserve(client, b2c_headers, [(a["id"], 2)], order_id=order_id, key=new_key).status_code == 200
+    assert _holds(client, b2c_headers, order_id) == {old_key: {a["id"]: 2}, new_key: {a["id"]: 2}}
+
+    for _ in range(3):
+        assert client.post(UNRESERVE, headers=b2c_headers, json=release_old).status_code == 200
+        assert _holds(client, b2c_headers, order_id) == {new_key: {a["id"]: 2}}
+        assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (10, 2, 8)
+    # The released key is closed, the live one still replays its success.
+    closed = _reserve(client, b2c_headers, [(a["id"], 2)], order_id=order_id, key=old_key)
+    assert closed.status_code == 409 and closed.json()["code"] == "RESERVE_RELEASED"
+    assert _reserve(client, b2c_headers, [(a["id"], 2)], order_id=order_id, key=new_key).status_code == 200
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (10, 2, 8)
+
+    foreign = {**release_old, "order_id": str(uuid4()), "reserve_idempotency_key": new_key}
+    assert client.post(UNRESERVE, headers=b2c_headers, json=foreign).status_code == 409
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (10, 2, 8)
+
+
+def test_unreserve_by_unknown_reserve_key_blocks_late_reserve(
+    client, auth_headers, category_id, moderation_headers, b2c_headers
+):
+    """The release overtakes its reserve: the reserve that arrives later must not create a hold."""
+    a = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    order_id, key = str(uuid4()), str(uuid4())
+    release = {
+        "order_id": order_id,
+        "items": [{"sku_id": a["id"], "quantity": 2}],
+        "reserve_idempotency_key": key,
+    }
+    assert client.post(UNRESERVE, headers=b2c_headers, json=release).status_code == 200
+    late = _reserve(client, b2c_headers, [(a["id"], 2)], order_id=order_id, key=key)
+    assert late.status_code == 409 and late.json()["code"] == "RESERVE_RELEASED"
+    assert _holds(client, b2c_headers, order_id) == {}
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 0, 5)
+
+
+def test_order_holds_requires_service_key_and_adopts_untracked_hold(
+    client, auth_headers, category_id, moderation_headers, b2c_headers, db_session
+):
+    """Holds taken before per-reserve tracking existed are reported and can still be released."""
+    a = _moderated_sku(client, auth_headers, category_id, moderation_headers, stock=5)
+    order_id = str(uuid4())
+    assert client.get(f"/api/v1/inventory/orders/{order_id}/holds").status_code == 401
+    assert _holds(client, b2c_headers, order_id) == {}
+    assert _reserve(client, b2c_headers, [(a["id"], 3)], order_id=order_id).status_code == 200
+    db_session.execute(delete(ReservationLot))
+    db_session.commit()
+
+    (legacy_key, items), = _holds(client, b2c_headers, order_id).items()
+    assert items == {a["id"]: 3}
+    release = {
+        "order_id": order_id,
+        "items": [{"sku_id": a["id"], "quantity": 3}],
+        "reserve_idempotency_key": legacy_key,
+    }
+    assert client.post(UNRESERVE, headers=b2c_headers, json=release).status_code == 200
+    assert _holds(client, b2c_headers, order_id) == {}
+    assert _sku_state(client, auth_headers, a["product_id"], a["id"]) == (5, 0, 5)

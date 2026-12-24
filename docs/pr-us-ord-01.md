@@ -27,3 +27,14 @@ Tests: `test_reserve_completed_late_by_b2b_is_still_released`, `test_parallel_re
 * Before `PAID` the attempt re-sends the reserve key whose answer it got. B2B replays the stored success only while that hold was never released (any unreserve of the order tombstones the key → `RESERVE_RELEASED`). The order row then consumes the HELD pending row of exactly that epoch in the same transaction; a release must claim that row first, so no release can slip in between the check and `PAID`.
 * If the hold is gone, the epoch is retired (CAS) and ONE new hold is taken under the next key, tracked by a HELD row; if stock is gone, the checkout fails without an order.
 Test: `test_late_reserve_success_for_released_hold_never_pays_without_live_hold` (stock available → one live hold of the order's quantity; sold out → no order, no hold).
+
+## Pass 18 — a PAID order is backed by exactly its positions and quantities
+
+Supersedes the "re-send the reserve key" check of pass 17.
+
+* Before `PAID` B2C **reads** what B2B holds for the order: exactly the order's lines under exactly the confirmed reserve key. Anything an earlier attempt left is released by its own key first; if B2B cannot answer, no order is written. The order stores the epoch of the reserve that backs it (`orders.reserve_epoch`).
+* Every background or compensating release is addressed to one reserve key, so a release that arrives late cannot reduce a newer hold.
+* HELD → RELEASING is one-way. If the answer to a release is lost, the hold is treated as gone: the row stays `RELEASING` until B2B confirms, and the next checkout attempt finishes that release and takes a new hold before `PAID`.
+* A retry after the warehouse key expired leaves one hold: B2B replays keys whose units are still held, and B2C does not accept a hold larger than the order.
+
+Tests (order status and warehouse hold are both checked): `test_late_release_of_previous_attempt_keeps_hold_of_paid_order`, `test_release_applied_with_lost_answer_during_checkout_never_leaves_paid_order_without_hold`, `test_retry_after_warehouse_key_expired_leaves_single_hold`, `test_checkout_releases_leftover_holds_of_the_order_before_paid`, `test_checkout_without_confirmed_hold_state_creates_no_order`, `test_repeat_that_reserved_after_order_was_cancelled_is_released_by_worker`; the three cases on live B2B + B2C over a faulty link: `e2e/test_order_checkout_b2b.py`.

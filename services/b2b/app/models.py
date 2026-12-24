@@ -186,3 +186,23 @@ class Reservation(Base):
     sku_id: Mapped[str] = mapped_column(String(36), ForeignKey("skus.id"), nullable=False)
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class ReservationLot(Base):
+    """What ONE reserve call added to an order's hold of one SKU, and how much of it is still held.
+
+    ``Reservation.quantity`` stays the order's total per SKU; lots say which reserve key each unit came
+    from. That is what lets a release hit exactly the reserve it was meant for, and a repeated release
+    see only units reserved after it was applied. ``gen`` numbers the reserves of one (order, SKU).
+    """
+
+    __tablename__ = "reservation_lots"
+    __table_args__ = (UniqueConstraint("order_id", "sku_id", "gen", name="uq_reservation_lot_gen"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    order_id: Mapped[str] = mapped_column(String(36), index=True, nullable=False)
+    sku_id: Mapped[str] = mapped_column(String(36), ForeignKey("skus.id"), nullable=False)
+    reserve_key: Mapped[str] = mapped_column(String(36), index=True, nullable=False)
+    gen: Mapped[int] = mapped_column(Integer, nullable=False)
+    remaining: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
